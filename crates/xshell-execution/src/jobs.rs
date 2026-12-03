@@ -569,3 +569,215 @@ fn elapsed(duration: Duration) -> String {
         format!("{} min {} s", seconds / 60, seconds % 60)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::{Child as StdChild, Command, Stdio};
+
+    /// A job in the table with no process behind it. Group 0 is never
+    /// signalled (see `kill_group`), so these are safe to shut down.
+    fn fake(jobs: &ShellJobs, kind: Kind) -> u32 {
+        jobs.insert("fake", kind, 0, CancellationFlag::default())
+    }
+
+    fn kept_output(jobs: &ShellJobs, id: u32) -> usize {
+        jobs.lock().jobs[&id].output.len()
+    }
+
+    /// `sleep 30` leading its own process group, killed and reaped on drop.
+    struct Sleeper(StdChild);
+
+    impl Sleeper {
+        fn start() -> Self {
+            Self(
+                Command::new("sleep")
+                    .arg("30")
+                    .process_group(0)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+
+        fn group(&self) -> i32 {
+            i32::try_from(self.0.id()).unwrap()
+        }
+
+        /// Whether the process was killed, waiting up to two seconds.
+        fn was_killed(&mut self) -> bool {
+            for _ in 0..200 {
+                if let Some(status) = self.0.try_wait().unwrap() {
+                    return status.signal() == Some(libc::SIGKILL);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        }
+    }
+
+    impl Drop for Sleeper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn only_so_many_background_jobs_run_at_once() {
+        let jobs = ShellJobs::new();
+        // Leftovers do not count against background jobs.
+        for _ in 0..MAX_LEFTOVERS {
+            fake(&jobs, Kind::Leftover);
+        }
+        let ids: Vec<u32> = (0..MAX_RUNNING_JOBS)
+            .map(|_| {
+                assert!(jobs.can_start().is_ok());
+                fake(&jobs, Kind::Background)
+            })
+            .collect();
+        let refused = jobs.can_start().unwrap_err();
+        assert!(
+            refused.contains(&format!(
+                "{MAX_RUNNING_JOBS} background jobs are already running"
+            )),
+            "{refused}"
+        );
+        // A job that ended frees its place.
+        jobs.finish(ids[0], End::Exited("0".into()));
+        assert!(jobs.can_start().is_ok());
+        // Nothing starts once the turn has ended.
+        jobs.shut_down();
+        assert_eq!(jobs.can_start().unwrap_err(), "the turn has ended");
+    }
+
+    #[tokio::test]
+    async fn only_so_many_leftover_groups_are_watched_and_the_rest_are_killed() {
+        let jobs = ShellJobs::new();
+        assert_eq!(jobs.adopt("no group", 0), None);
+        assert_eq!(jobs.adopt("init", 1), None);
+
+        let mut watched: Vec<(Sleeper, u32)> = (0..MAX_LEFTOVERS)
+            .map(|_| {
+                let sleeper = Sleeper::start();
+                let id = jobs.adopt("sleep 30 &", sleeper.group()).unwrap();
+                (sleeper, id)
+            })
+            .collect();
+        // One more than the limit is not adopted, and is killed instead of
+        // being left to run unwatched.
+        let mut extra = Sleeper::start();
+        assert_eq!(jobs.adopt("sleep 30 &", extra.group()), None);
+        assert!(extra.was_killed());
+        assert!(
+            watched
+                .iter()
+                .all(|(sleeper, _)| group_alive(sleeper.group()))
+        );
+
+        // A leftover that ended frees its place.
+        let (mut first, id) = watched.remove(0);
+        let killed = jobs.kill(id).await.unwrap();
+        assert!(killed.contains("leftover processes, killed"), "{killed}");
+        assert!(first.was_killed());
+        let replacement = Sleeper::start();
+        assert!(jobs.adopt("sleep 30 &", replacement.group()).is_some());
+
+        // The end of the turn kills every group still watched, and one
+        // offered afterwards.
+        jobs.shut_down();
+        for (sleeper, _) in &mut watched {
+            assert!(sleeper.was_killed());
+        }
+        let mut late = Sleeper::start();
+        assert_eq!(jobs.adopt("sleep 30 &", late.group()), None);
+        assert!(late.was_killed());
+        drop(replacement);
+    }
+
+    #[tokio::test]
+    async fn a_job_keeps_its_newest_output_and_a_read_shows_the_end_of_it() {
+        let jobs = ShellJobs::new();
+        let id = fake(&jobs, Kind::Background);
+        jobs.append(id, &vec![b'a'; JOB_OUTPUT_BYTES]);
+        jobs.append(id, b"newest");
+        assert_eq!(kept_output(&jobs, id), JOB_OUTPUT_BYTES);
+        let received = (JOB_OUTPUT_BYTES + 6) as u64;
+        assert_eq!(jobs.lock().jobs[&id].received, received);
+
+        let stop = CancellationFlag::default();
+        let text = jobs.output(id, Duration::ZERO, &stop).await.unwrap();
+        // The read shows the last `JOB_READ_BYTES` and says how much it left
+        // out, counting what the buffer had already dropped.
+        let skipped = received - JOB_READ_BYTES as u64;
+        assert!(
+            text.contains(&format!(
+                "[{skipped} earlier bytes of new output not shown]"
+            )),
+            "{}",
+            &text[..200]
+        );
+        assert!(text.ends_with("anewest\n"));
+        assert!(text.len() < JOB_READ_BYTES + 300);
+        // Read once: there is nothing new the second time.
+        let again = jobs.output(id, Duration::ZERO, &stop).await.unwrap();
+        assert!(again.ends_with("no new output\n"), "{again}");
+        assert!(jobs.output(id + 1, Duration::ZERO, &stop).await.is_err());
+
+        // An ended job whose output has all been read keeps none.
+        jobs.append(id, b"last words");
+        jobs.finish(id, End::Exited("0".into()));
+        assert!(kept_output(&jobs, id) > 0);
+        let text = jobs.output(id, Duration::ZERO, &stop).await.unwrap();
+        assert!(text.ends_with("last words\n"), "{text}");
+        assert_eq!(kept_output(&jobs, id), 0);
+    }
+
+    #[tokio::test]
+    async fn ended_jobs_keep_a_bounded_amount_of_output_oldest_freed_first() {
+        let jobs = ShellJobs::new();
+        let full = ENDED_OUTPUT_BYTES / JOB_OUTPUT_BYTES;
+        let ids: Vec<u32> = (0..=full)
+            .map(|_| {
+                let id = fake(&jobs, Kind::Background);
+                jobs.append(id, &vec![b'x'; JOB_OUTPUT_BYTES]);
+                id
+            })
+            .collect();
+        let running = fake(&jobs, Kind::Background);
+        jobs.append(running, &vec![b'y'; JOB_OUTPUT_BYTES]);
+
+        // Exactly the limit is kept in full.
+        for id in &ids[..full] {
+            jobs.finish(*id, End::Exited("0".into()));
+        }
+        assert!(
+            ids[..full]
+                .iter()
+                .all(|id| kept_output(&jobs, *id) == JOB_OUTPUT_BYTES)
+        );
+        // One more ended job is over it: the oldest gives up its output.
+        jobs.finish(ids[full], End::Exited("0".into()));
+        assert_eq!(kept_output(&jobs, ids[0]), 0);
+        assert!(
+            ids[1..]
+                .iter()
+                .all(|id| kept_output(&jobs, *id) == JOB_OUTPUT_BYTES)
+        );
+        // A running job's output is never freed for it.
+        assert_eq!(kept_output(&jobs, running), JOB_OUTPUT_BYTES);
+
+        // The job that lost its output says so when read.
+        let stop = CancellationFlag::default();
+        let text = jobs.output(ids[0], Duration::ZERO, &stop).await.unwrap();
+        assert!(
+            text.contains(&format!(
+                "[{JOB_OUTPUT_BYTES} earlier bytes of new output not shown]"
+            )),
+            "{text}"
+        );
+    }
+}

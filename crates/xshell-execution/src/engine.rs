@@ -2979,6 +2979,227 @@ mod tests {
         );
     }
 
+    fn edit_call(path: &str) -> ToolCall {
+        ToolCall {
+            id: "e".into(),
+            name: "edit_file".into(),
+            arguments: json!({"path": path, "old_string": "original", "new_string": "changed"}),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_only_subagent_cannot_write_or_edit() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path();
+        std::fs::write(root.join("notes.txt"), "original\n").unwrap();
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([
+                calls(vec![delegate_call("d", "task", None)]),
+                // The subagent asks for tools it was not offered.
+                calls(vec![write_call("made.txt"), edit_call("notes.txt")]),
+                answer("could not"),
+                answer("done"),
+            ]),
+            requests: Vec::new(),
+        };
+        let mut observer = recording_observer([]);
+        run_agent_turn(
+            &mut adapter,
+            &mut Vec::new(),
+            "go".into(),
+            root,
+            // Auto, so only the subagent's tool set stands in the way.
+            &TurnPolicy::new(ApprovalPolicy::Auto),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            offered(&adapter.requests[1]),
+            ["read_file", "list_directory"]
+        );
+        let child_results: Vec<_> = subagent_events(&observer.events, "delegate-1")
+            .into_iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::ToolResult { result, .. } => Some(result.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            child_results,
+            [
+                "tool error: write_file is not available to this agent",
+                "tool error: edit_file is not available to this agent"
+            ]
+        );
+        assert!(!root.join("made.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "original\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn writes_and_edits_to_a_blocked_path_are_refused_in_every_mode() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path();
+        std::fs::write(root.join("secret.txt"), "original\n").unwrap();
+        for approval in [
+            ApprovalPolicy::Ask,
+            ApprovalPolicy::Auto,
+            ApprovalPolicy::AutoSensitive,
+        ] {
+            let mut adapter = ScriptedAdapter {
+                responses: VecDeque::from([
+                    calls(vec![write_call("secret.txt"), edit_call("secret.txt")]),
+                    answer("done"),
+                ]),
+                requests: Vec::new(),
+            };
+            // An approval, were one asked for, would be granted.
+            let mut observer =
+                recording_observer([ApprovalDecision::Approve, ApprovalDecision::Approve]);
+            run_agent_turn(
+                &mut adapter,
+                &mut Vec::new(),
+                "go".into(),
+                root,
+                &TurnPolicy::new(approval)
+                    .with_blocked_paths(SensitivePaths::new(["secret.txt".to_owned()])),
+                &mut observer,
+            )
+            .await
+            .unwrap();
+
+            let results = tool_results(&observer.events);
+            assert_eq!(results.len(), 2, "{approval:?}");
+            for (call, result) in results {
+                assert!(result.contains("blocked"), "{approval:?} {call}: {result}");
+            }
+            assert!(
+                !observer
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, ExecutionEvent::ApprovalRequested { .. })),
+                "{approval:?} prompted for a blocked path"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("secret.txt")).unwrap(),
+                "original\n",
+                "{approval:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_denied_background_command_starts_no_job() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path();
+        let background = || ToolCall {
+            id: "b".into(),
+            name: "run_shell".into(),
+            arguments: json!({"command": "touch started; sleep 30", "background": true}),
+        };
+        for (approval, decisions) in [
+            (ApprovalPolicy::Off, vec![]),
+            (ApprovalPolicy::Ask, vec![ApprovalDecision::Deny]),
+        ] {
+            let started = std::time::Instant::now();
+            let events = one_call_turn(root, background(), approval, decisions).await;
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    ExecutionEvent::ToolDecision {
+                        decision: ApprovalDecision::Deny,
+                        ..
+                    }
+                )),
+                "{approval:?}"
+            );
+            // No job: the turn neither waits for one nor is told one ended.
+            assert!(
+                !events.iter().any(|event| matches!(
+                    event,
+                    ExecutionEvent::WaitingForJobs { .. } | ExecutionEvent::AutoContinued { .. }
+                )),
+                "{approval:?}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(10), "{approval:?}");
+            let result = tool_results(&events)[0].1;
+            assert!(!result.contains("job 1"), "{approval:?}: {result}");
+        }
+        // The command never ran, even briefly.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!root.join("started").exists());
+    }
+
+    #[tokio::test]
+    async fn a_job_that_ends_while_a_subagent_runs_is_reported_to_the_root_agent_only() {
+        let temporary = TempDir::new().unwrap();
+        let shell = |id: &str, command: &str, background: bool| ToolCall {
+            id: id.into(),
+            name: "run_shell".into(),
+            arguments: json!({"command": command, "background": background}),
+        };
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([
+                calls(vec![
+                    shell("job", "sleep 0.1; echo built", true),
+                    delegate_call("d", "task", Some("inherit")),
+                ]),
+                // The subagent's command outlasts the job, so the job has
+                // ended by the time the subagent gets this result.
+                calls(vec![shell("slow", "sleep 1", false)]),
+                answer("subagent done"),
+                calls(vec![ToolCall {
+                    id: "ls".into(),
+                    name: "list_directory".into(),
+                    arguments: json!({}),
+                }]),
+                answer("done"),
+            ]),
+            requests: Vec::new(),
+        };
+        let mut observer = recording_observer([]);
+        run_agent_turn(
+            &mut adapter,
+            &mut Vec::new(),
+            "go".into(),
+            temporary.path(),
+            &TurnPolicy::new(ApprovalPolicy::Auto),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+
+        let notice = "[xshell] job 1";
+        let child_results: Vec<_> = subagent_events(&observer.events, "delegate-1")
+            .into_iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::ToolResult { result, .. } => Some(result.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(child_results.len(), 1);
+        assert!(!child_results[0].contains(notice), "{}", child_results[0]);
+        // The root agent is told, once, in one of its own later results.
+        let root_results = tool_results(&observer.events);
+        let told: Vec<_> = root_results
+            .iter()
+            .filter(|(_, result)| result.contains(notice))
+            .collect();
+        assert_eq!(told.len(), 1, "{root_results:?}");
+        assert!(told[0].1.contains("exited with status 0"), "{}", told[0].1);
+        // Nothing was left to continue the turn for.
+        assert!(
+            !observer
+                .events
+                .iter()
+                .any(|event| matches!(event, ExecutionEvent::AutoContinued { .. }))
+        );
+    }
+
     fn calls(tool_calls: Vec<ToolCall>) -> AssistantResponse {
         AssistantResponse {
             tool_calls,
