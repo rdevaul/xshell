@@ -46,7 +46,11 @@ impl SigningIdentity {
                 .map_err(|_| anyhow::anyhow!("audit signing key must contain 32 bytes"))?;
             SigningKey::from_bytes(&bytes)
         } else {
-            let signing_key = SigningKey::generate(&mut OsRng);
+            // ed25519-dalek 3 takes a rand_core 0.10 generator; the key is
+            // 32 random bytes either way.
+            let mut secret = [0_u8; 32];
+            OsRng.fill_bytes(&mut secret);
+            let signing_key = SigningKey::from_bytes(&secret);
             let mut options = OpenOptions::new();
             options.write(true).create_new(true).mode(0o600);
             let mut file = options

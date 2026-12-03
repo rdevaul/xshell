@@ -1,7 +1,5 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use ed25519_dalek::SigningKey;
-use rand_core::OsRng;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -60,7 +58,7 @@ fn main() -> Result<()> {
 }
 
 fn generate_keypair(private_path: &Path, public_path: &Path) -> Result<()> {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = xshell_release::generate_signing_key();
     write_new(
         private_path,
         hex::encode(signing_key.to_bytes()).as_bytes(),
