@@ -137,6 +137,17 @@ impl VerifiedReleaseManifest {
     }
 }
 
+/// A new release signing key from the operating system's random source.
+///
+/// ed25519-dalek 3 takes a rand_core 0.10 generator; the key is 32 random
+/// bytes either way.
+pub fn generate_signing_key() -> SigningKey {
+    use rand_core::{OsRng, RngCore};
+    let mut secret = [0_u8; 32];
+    OsRng.fill_bytes(&mut secret);
+    SigningKey::from_bytes(&secret)
+}
+
 pub fn sign_manifest(
     body: ReleaseManifestBody,
     signing_key: &SigningKey,
@@ -329,7 +340,6 @@ async fn fetch_bounded(client: &reqwest::Client, url: &str, maximum: u64) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand_core::OsRng;
 
     fn body(bytes: &[u8]) -> ReleaseManifestBody {
         ReleaseManifestBody {
@@ -347,7 +357,7 @@ mod tests {
 
     #[test]
     fn signed_manifest_selects_and_verifies_an_artifact() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = generate_signing_key();
         let artifact_bytes = b"xshelld binary";
         let manifest = sign_manifest(body(artifact_bytes), &key).unwrap();
         let source = serde_json::to_vec_pretty(&manifest).unwrap();
@@ -361,8 +371,8 @@ mod tests {
 
     #[test]
     fn signature_and_artifact_tampering_fail_closed() {
-        let key = SigningKey::generate(&mut OsRng);
-        let other_key = SigningKey::generate(&mut OsRng);
+        let key = generate_signing_key();
+        let other_key = generate_signing_key();
         let manifest = sign_manifest(body(b"expected"), &key).unwrap();
         let source = serde_json::to_vec(&manifest).unwrap();
         assert!(
@@ -388,7 +398,7 @@ mod tests {
 
     #[test]
     fn rejects_duplicates_insecure_urls_and_wrong_release_identity() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = generate_signing_key();
         let mut duplicate = body(b"binary");
         duplicate.artifacts.push(duplicate.artifacts[0].clone());
         assert!(sign_manifest(duplicate, &key).is_err());
@@ -415,7 +425,7 @@ mod tests {
 
     #[test]
     fn release_source_resolves_version_and_validates_its_trust_anchor() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = generate_signing_key();
         let source = ReleaseSource {
             manifest_url: "https://example.test/releases/v{version}/xshell-release.json".into(),
             public_key: hex::encode(key.verifying_key().as_bytes()),
