@@ -32,7 +32,7 @@ ed25519-dalek = "3.0"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 libc = "0.2"
-nix = { version = "0.31", features = ["term"] }
+nix = { version = "0.32", features = ["term"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 serde = { version = "1.0", features = ["derive"] }
