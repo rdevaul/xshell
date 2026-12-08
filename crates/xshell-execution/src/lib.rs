@@ -21,10 +21,10 @@ pub use budget::{
     TurnLimits, TurnUsage, UsageMeasure, parse_duration,
 };
 pub use compaction::{
-    BYTES_PER_TOKEN, CompactionConfig, CompactionReport, Compactor, DEFAULT_RESERVE_OUTPUT_TOKENS,
-    MINIMUM_HISTORY_TOKENS, MaxBytesCompactor, ModelBudget, NoCompaction, REQUEST_OVERHEAD_TOKENS,
-    drop_tool_payloads, estimate_history_tokens, estimate_tokens, history_bytes, message_bytes,
-    tool_schema_overhead_tokens,
+    BYTES_PER_TOKEN, CompactionConfig, CompactionKind, CompactionReport, Compactor,
+    DEFAULT_RESERVE_OUTPUT_TOKENS, MINIMUM_HISTORY_TOKENS, MaxBytesCompactor, ModelBudget,
+    NoCompaction, REQUEST_OVERHEAD_TOKENS, drop_tool_payloads, estimate_history_tokens,
+    estimate_tokens, history_bytes, message_bytes, tool_schema_overhead_tokens,
 };
 pub use context::{
     ContextProvider, ContextRequest, MAX_TURN_CONTEXT_BYTES, TurnContext, resolve_turn_context,

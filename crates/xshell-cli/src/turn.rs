@@ -205,7 +205,7 @@ requested \"{requested}\" was not applied"
                         }
                         ExecutionEvent::HistoryCompacted { report } => {
                             print_compaction(&report);
-                            audit.append_execution(compaction_audit_event(&report))?;
+                            audit.append_execution(xshell_session::audit_compaction(&report))?;
                         }
                         ExecutionEvent::SubagentStarted { agent, task, tools } => {
                             print_subagent_started(&agent, &task, &tools);
@@ -618,7 +618,7 @@ impl TurnObserver for LocalObserver<'_> {
             }
             ExecutionEvent::HistoryCompacted { report } => {
                 print_compaction(&report);
-                self.audit.append(compaction_audit_event(&report))
+                self.audit.append(xshell_session::audit_compaction(&report))
             }
             ExecutionEvent::SubagentStarted { agent, task, tools } => {
                 print_subagent_started(&agent, &task, &tools);
@@ -789,6 +789,19 @@ pub(crate) fn print_compaction(report: &xshell_execution::CompactionReport) {
 }
 
 pub(crate) fn format_compaction(report: &xshell_execution::CompactionReport) -> String {
+    if report.kind == xshell_execution::CompactionKind::Provider {
+        // The provider's summary replaced the earlier conversation for the
+        // model; xshell's own history still has all of it.
+        let tokens = match (report.tokens_before, report.tokens_after) {
+            (Some(before), Some(after)) => format!(", {before} -> {after} prompt tokens"),
+            _ => String::new(),
+        };
+        return format!(
+            "xshell: conversation compacted by the provider ({}): the model now sees a summary \
+of the earlier conversation{tokens}",
+            report.compactor
+        );
+    }
     // `turns_removed == 0` with a size change means oversized tool results
     // were elided from the current turn instead of whole turns being dropped.
     let action = if report.turns_removed > 0 {
@@ -804,17 +817,6 @@ pub(crate) fn format_compaction(report: &xshell_execution::CompactionReport) -> 
         report.bytes_before,
         report.bytes_after
     )
-}
-
-pub(crate) fn compaction_audit_event(report: &xshell_execution::CompactionReport) -> AuditEvent {
-    AuditEvent::HistoryCompacted {
-        compactor: report.compactor.clone(),
-        messages_before: report.messages_before,
-        messages_after: report.messages_after,
-        bytes_before: report.bytes_before,
-        bytes_after: report.bytes_after,
-        turns_removed: report.turns_removed,
-    }
 }
 
 pub(crate) fn approval_decision_name(decision: ApprovalDecision) -> &'static str {
@@ -903,6 +905,32 @@ pub(crate) fn floor_char_boundary(value: &str, mut index: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_provider_compaction_is_described_as_a_summary_not_as_dropped_turns() {
+        let history = [xshell_core::ChatMessage::user("hello")];
+        let mut report = xshell_execution::CompactionReport::by_provider(
+            "anthropic",
+            &history,
+            xshell_core::ProviderCompaction {
+                tokens_before: Some(180_000),
+                tokens_after: Some(3030),
+            },
+        );
+        assert_eq!(
+            format_compaction(&report),
+            "xshell: conversation compacted by the provider (anthropic): the model now sees a \
+summary of the earlier conversation, 180000 -> 3030 prompt tokens"
+        );
+        report.tokens_before = None;
+        assert_eq!(
+            format_compaction(&report),
+            "xshell: conversation compacted by the provider (anthropic): the model now sees a \
+summary of the earlier conversation"
+        );
+        report.kind = xshell_execution::CompactionKind::Client;
+        assert!(format_compaction(&report).starts_with("xshell: history compacted (anthropic)"));
+    }
 
     #[test]
     fn approval_prompt_distinguishes_deny_from_abort() {

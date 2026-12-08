@@ -26,7 +26,9 @@ use std::path::PathBuf;
 ///   body (F14). Formats 1 to 9 are verified by re-encoding.
 /// - 11: adds `AuditEvent::TurnContext`.
 /// - 12: adds the `usage` field on `AuditEvent::AgentResponse`.
-pub const AUDIT_FORMAT_VERSION: u32 = 12;
+/// - 13: adds `kind`, `tokens_before` and `tokens_after` on
+///   `AuditEvent::HistoryCompacted`, and `compactions` on `AuditTokenUsage`.
+pub const AUDIT_FORMAT_VERSION: u32 = 13;
 pub const MIN_SUPPORTED_AUDIT_FORMAT_VERSION: u32 = 1;
 /// The first format whose hashes and signatures cover the stored body bytes.
 pub const STORED_BYTES_AUDIT_FORMAT_VERSION: u32 = 10;
@@ -49,11 +51,13 @@ pub const STORED_BYTES_AUDIT_FORMAT_VERSION: u32 = 10;
 ///   format 10 (F14).
 /// - 12: adds `TurnContext` (format 11).
 /// - 13: adds `usage` on `AgentResponse` (format 12).
+/// - 14: adds the provider-compaction fields on `HistoryCompacted` and
+///   `compactions` on the token usage (format 13).
 ///
 /// Tagged enum variants are not forward-compatible in serde, so mixed-version
 /// peers must fail at handshake. New fields are not either: an older service
 /// would drop them and sign a record without them.
-pub const AUDIT_PROTOCOL_VERSION: u32 = 13;
+pub const AUDIT_PROTOCOL_VERSION: u32 = 14;
 
 /// Tokens a provider reported for one model response. `input` excludes
 /// input read from or written to a prompt cache.
@@ -66,6 +70,10 @@ pub struct AuditTokenUsage {
     pub cache_write: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_write_1h: u64,
+    /// Compaction blocks the response carried, with or without a summary.
+    /// Skipped when zero, so earlier records hash unchanged.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub compactions: u64,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -80,6 +88,7 @@ impl From<xshell_core::TokenUsage> for AuditTokenUsage {
             cache_read: usage.cache_read,
             cache_write: usage.cache_write,
             cache_write_1h: usage.cache_write_1h,
+            compactions: usage.compactions,
         }
     }
 }
@@ -407,9 +416,16 @@ pub enum AuditEvent {
         data: String,
         dropped_bytes: u64,
     },
-    /// Older conversation turns were dropped (or summarized) to stay within
-    /// the configured history budget. Recorded so a reader of the trail knows
-    /// the model did not see the full transcript from this point on.
+    /// The conversation the model sees was shortened. Recorded so a reader
+    /// of the trail knows the model did not see the full transcript from
+    /// this point on.
+    ///
+    /// Without `kind`, xshell did it to stay within the configured history
+    /// budget: older turns were dropped or tool results elided. With `kind`
+    /// `"provider"`, the provider named by `compactor` summarized the earlier
+    /// conversation on its side: the message and byte counts are then equal,
+    /// since xshell's stored history is unchanged, and the token counts are
+    /// the prompt before and after, when the provider reported them.
     HistoryCompacted {
         compactor: String,
         messages_before: usize,
@@ -417,6 +433,14 @@ pub enum AuditEvent {
         bytes_before: usize,
         bytes_after: usize,
         turns_removed: usize,
+        /// Skipped when absent, as are the token counts, so records written
+        /// before format 13 re-serialize, and therefore hash, unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_before: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_after: Option<u64>,
     },
     /// A `delegate_task` call started a subagent. Turns run sequentially, so
     /// every record up to the matching `SubagentFinished` belongs to `agent`;

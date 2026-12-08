@@ -383,6 +383,7 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
             finish_reason,
             provider_blocks: None,
             usage,
+            compaction: None,
         })
     }
 }

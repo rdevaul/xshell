@@ -85,7 +85,8 @@ journal.
   execution-boundary events itself — agent and `$` input, model responses and
   errors, tool requests, approval decisions, tool results, working-directory
   changes, direct shell completion, interactive-process (PTY) start and
-  completion, and history compaction (which turns the model could no longer see).
+  completion, and history compaction (which turns the model could no longer see),
+  whether xshell shortened its history or the provider summarized it (`kind = "provider"`).
   A detached turn is audited exactly as an attached one. With `required = true`,
   `xshelld` refuses to start without a reachable audit service, refuses to accept
   a turn whose input cannot be recorded, and stops an in-flight turn at the next
@@ -335,6 +336,8 @@ it:
 | 10 | 9 | `offered_tools` on `turn_started` |
 | 11 | 10 | Hashes and signatures cover stored bytes; requests, responses and log entries reject unknown fields (F14) |
 | 12 | 11 | `turn_context` events |
+| 13 | 12 | `usage` on `agent_response` |
+| 14 | 13 | `kind`, `tokens_before` and `tokens_after` on `history_compacted`, for a provider's compaction; `compactions` in `usage` |
 
 Image records hold the hash, media type, dimensions, byte length, and label,
 never the image bytes. Upgrade and restart `xshell-auditd` together with

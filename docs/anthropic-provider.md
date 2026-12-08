@@ -289,13 +289,13 @@ descriptor reports it by default for the models above. Under it:
   - A `compaction` block comes back in the response. It is kept in `provider_blocks` and
     replayed. The API then treats everything before it as replaced.
   - The engine reports a `history_compacted` event with `kind = "provider"` and the token counts
-    from `usage`.
+    from `usage` (built; see below).
   - xshell's own copy of the history is not shortened, so `//history` and the transcript still
     have all of it. What is sent is the latest compaction block and the messages after it.
 - **Tool-result clearing as an alternative.** The `clear_tool_uses_20250919` context edit (beta
   `context-management-2025-06-27`) clears old tool results on the server. Unlike client-side
-  elision, it is append-safe. A profile chooses `context_management = "compact" | "clear_tool_uses"
-  | "none"`.
+  elision, it is append-safe. A profile would choose `context_management = "compact" |
+  "clear_tool_uses" | "none"`. Not built: only `"compact"` and `"none"` are accepted (see below).
 - **Per-turn context moves out of the system prompt.**
   - It is sent as a mid-conversation system message: `{role: "system", content, clear_at:
     "next_user_message"}`, appended after the turn's user message (beta
@@ -342,9 +342,22 @@ The 1M context window of the current models leaves a large margin. Most turns ne
   prompt is tried first.
 - `stop_reason: "compaction"` is treated as the end of the turn. It only occurs with
   `pause_after_compaction`, which xshell does not send.
+- **A compaction is reported.** The engine emits `history_compacted` with `kind = "provider"`
+  before the response of the request that compacted, and the audit log records it (format 13).
+  - `tokens_before` is the prompt of the compaction step in `usage.iterations`; `tokens_after`
+    is the prompt the model then answered from.
+  - The message and byte counts are equal before and after, because xshell's history is not
+    shortened.
+  - A block with no summary compacted nothing and is not reported this way. It is still counted
+    in `usage.tokens.compactions`, which the audit record's `usage` now carries too.
+- **The cache entry after a compaction has the 5-minute lifetime.** In the live run the profile
+  asked for `cache_ttl = "1h"`, and the request that compacted wrote its new entry (455 tokens)
+  with the 5-minute lifetime, while the compaction step itself wrote at one hour. So a pause of
+  more than five minutes right after a compaction can lose that entry. Whether later requests
+  go back to the one-hour lifetime was not checked.
 - **Not built.**
-  - The `history_compacted` event with `kind = "provider"`, and a compaction count in the audit
-    record. Only `usage.tokens.compactions` reports a server compaction.
+  - `context_management = "clear_tool_uses"`. Server compaction covers the same need, and
+    clearing would need its own answer to what xshell's client-side compaction does meanwhile.
   - A fallback for a model or gateway that rejects the beta; that shows as a plain HTTP error.
   - The engine's `history = "append_only"` mode, and sending the turn's context after the history.
 - **Checked live** (2026-11-25, `scripts/live-compaction-check.py`): requests that open with
@@ -352,6 +365,8 @@ The 1M context window of the current models leaves a large margin. Most turns ne
   after the block, within a turn and in the next one. Each request after a compaction is the
   size of what followed it (about 190 KB down to 68 KB in that run). Not checked live: replaying
   a compaction block after compaction is turned off, which needs a manual `//model` rebind.
+  Run again on 2026-12-08 with the `history_compacted` event: three compactions, each reported
+  with `kind = "provider"` (about 71K prompt tokens down to about 2.5K).
 
 ### 5.3 Token usage
 
@@ -519,7 +534,7 @@ max_output_tokens = 64000
 context_tokens = 1000000
 vision = true
 history = "append_only"                              # default for the models in §5.2
-context_management = "compact"                       # "compact", "clear_tool_uses", "none"
+context_management = "compact"                       # "compact" or "none" (the default)
 compact_at_tokens = 150000
 cache_ttl = "auto"                                   # "5m", "1h", "auto"
 betas = []                                           # added to those the request needs

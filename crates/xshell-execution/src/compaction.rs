@@ -69,12 +69,59 @@ const OVERFLOW_DROPPED_MARKER: &str =
 /// What a compaction pass did, for transcripts and audit records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionReport {
+    /// The compactor's name, or the provider's id for a compaction it did.
     pub compactor: String,
+    /// Who compacted. Absent in reports written before the field existed,
+    /// which were all xshell's own.
+    #[serde(default)]
+    pub kind: CompactionKind,
     pub messages_before: usize,
     pub messages_after: usize,
     pub bytes_before: usize,
     pub bytes_after: usize,
     pub turns_removed: usize,
+    /// Prompt tokens before and after a provider's compaction, when it
+    /// reported them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_before: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_after: Option<u64>,
+}
+
+/// Who shortened what the model sees.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionKind {
+    /// xshell edited its own history: turns dropped or tool results elided.
+    #[default]
+    Client,
+    /// The provider replaced the earlier conversation with a summary on its
+    /// side. xshell's stored history is unchanged, so the message and byte
+    /// counts are equal before and after.
+    Provider,
+}
+
+impl CompactionReport {
+    /// The report for a compaction `provider` did while answering a request
+    /// built from `history`.
+    pub fn by_provider(
+        provider: &str,
+        history: &[ChatMessage],
+        compaction: xshell_core::ProviderCompaction,
+    ) -> Self {
+        let bytes = history_bytes(history);
+        Self {
+            compactor: provider.to_owned(),
+            kind: CompactionKind::Provider,
+            messages_before: history.len(),
+            messages_after: history.len(),
+            bytes_before: bytes,
+            bytes_after: bytes,
+            turns_removed: 0,
+            tokens_before: compaction.tokens_before,
+            tokens_after: compaction.tokens_after,
+        }
+    }
 }
 
 /// Strategy for keeping a conversation history within budget.
@@ -295,11 +342,14 @@ impl MaxBytesCompactor {
         }
         Some(CompactionReport {
             compactor: self.name().to_owned(),
+            kind: CompactionKind::Client,
             messages_before,
             messages_after: history.len(),
             bytes_before,
             bytes_after: history_bytes(history),
             turns_removed,
+            tokens_before: None,
+            tokens_after: None,
         })
     }
 }
@@ -469,6 +519,39 @@ mod tests {
     use super::*;
     use serde_json::json;
     use xshell_core::ToolCall;
+
+    #[test]
+    fn a_report_names_who_compacted_and_older_reports_read_as_xshells_own() {
+        let older = json!({
+            "compactor": "drop_oldest_turns", "messages_before": 9, "messages_after": 4,
+            "bytes_before": 900, "bytes_after": 400, "turns_removed": 2,
+        });
+        let report: CompactionReport = serde_json::from_value(older).unwrap();
+        assert_eq!(report.kind, CompactionKind::Client);
+        assert_eq!((report.tokens_before, report.tokens_after), (None, None));
+        let written = serde_json::to_value(&report).unwrap();
+        assert_eq!(written["kind"], "client");
+        assert!(written.get("tokens_before").is_none());
+
+        let history = [ChatMessage::user("hello"), ChatMessage::assistant("hi")];
+        let report = CompactionReport::by_provider(
+            "anthropic",
+            &history,
+            xshell_core::ProviderCompaction {
+                tokens_before: Some(180_000),
+                tokens_after: Some(3030),
+            },
+        );
+        assert_eq!(
+            serde_json::to_value(&report).unwrap(),
+            json!({
+                "compactor": "anthropic", "kind": "provider",
+                "messages_before": 2, "messages_after": 2,
+                "bytes_before": 7, "bytes_after": 7, "turns_removed": 0,
+                "tokens_before": 180_000, "tokens_after": 3030,
+            })
+        );
+    }
 
     #[test]
     fn server_compaction_turns_the_client_compactor_off() {
