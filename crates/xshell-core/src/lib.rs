@@ -613,6 +613,10 @@ pub struct AnthropicSettings {
     /// Replaces the API's summarization prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_instructions: Option<String>,
+    /// Whether xshell may edit messages it has already sent: "append_only"
+    /// (the default) or "editable".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<String>,
 }
 
 impl AnthropicSettings {

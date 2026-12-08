@@ -179,6 +179,18 @@ pub trait AgentAdapter: Send {
         false
     }
 
+    /// Whether the history sent to this model may only be appended to.
+    ///
+    /// Some models bind their signed reasoning to everything sent before it,
+    /// so a message changed or removed after it was sent invalidates the
+    /// reasoning that followed. For such an adapter the engine does not
+    /// compact the history, does not move execution records into the system
+    /// prompt, and fails a turn that overflows the context window instead of
+    /// shrinking the history and retrying.
+    fn append_only_history(&self) -> bool {
+        false
+    }
+
     async fn chat_stream(
         &mut self,
         request: ChatRequest,

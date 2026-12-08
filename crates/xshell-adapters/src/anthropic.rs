@@ -94,6 +94,10 @@ pub struct AnthropicOptions {
     pub cache_ttl: Option<CacheTtl>,
     /// Compaction on the server when the prompt reaches a size, or `None`.
     pub compaction: Option<Compaction>,
+    /// Whether xshell must leave sent messages as they are (see
+    /// [`AgentAdapter::append_only_history`]). On unless the profile sets
+    /// `history = "editable"`.
+    pub append_only: bool,
 }
 
 /// Server-side compaction (`compact_20260112`): when a request's input
@@ -229,6 +233,24 @@ which send_betas = false turns off"
                 ));
             }
         };
+        let append_only = match settings.history.as_deref() {
+            None | Some("append_only") => true,
+            Some("editable") => {
+                if compaction.is_some() {
+                    return Err(
+                        "history = \"editable\" cannot be combined with context_management = \
+\"compact\": xshell's own compaction could remove the provider's summary"
+                            .into(),
+                    );
+                }
+                false
+            }
+            Some(other) => {
+                return Err(format!(
+                    "history {other:?} is not \"append_only\" or \"editable\""
+                ));
+            }
+        };
         Ok(Self {
             auth,
             api_version: settings.api_version.clone().unwrap_or(defaults.api_version),
@@ -241,6 +263,7 @@ which send_betas = false turns off"
             send_betas,
             cache_ttl,
             compaction,
+            append_only,
         })
     }
 }
@@ -257,6 +280,7 @@ impl Default for AnthropicOptions {
             send_betas: true,
             cache_ttl: Some(CacheTtl::FiveMinutes),
             compaction: None,
+            append_only: true,
         }
     }
 }
@@ -1280,6 +1304,10 @@ impl AgentAdapter for AnthropicAdapter {
 
     fn accepts_images(&self) -> bool {
         self.vision
+    }
+
+    fn append_only_history(&self) -> bool {
+        self.options.append_only
     }
 
     async fn chat_stream(
@@ -2431,6 +2459,66 @@ mod tests {
                 "delta": {"type": "compaction_delta", "content": content}}),
             json!({"type": "content_block_stop", "index": index}),
         ]
+    }
+
+    #[test]
+    fn the_history_is_append_only_unless_the_profile_says_editable() {
+        let options = |history: Option<&str>, management: Option<&str>| {
+            AnthropicOptions::from_settings(&AnthropicSettings {
+                history: history.map(str::to_owned),
+                context_management: management.map(str::to_owned),
+                ..AnthropicSettings::default()
+            })
+        };
+        let adapter = |options: AnthropicOptions| {
+            AnthropicAdapter::new("https://api.anthropic.com", "m", None).with_options(options)
+        };
+        assert!(
+            AnthropicAdapter::new("https://api.anthropic.com", "m", None).append_only_history()
+        );
+        assert!(adapter(options(None, None).unwrap()).append_only_history());
+        assert!(
+            adapter(options(Some("append_only"), Some("compact")).unwrap()).append_only_history()
+        );
+        assert!(!adapter(options(Some("editable"), None).unwrap()).append_only_history());
+        assert!(
+            options(Some("editable"), Some("compact"))
+                .unwrap_err()
+                .contains("cannot be combined")
+        );
+        assert!(
+            options(Some("rolling"), None)
+                .unwrap_err()
+                .contains("\"editable\"")
+        );
+    }
+
+    #[test]
+    fn an_execution_record_left_in_place_is_sent_as_user_text() {
+        // With an append-only history the engine does not fold records into
+        // the system prompt, so the prompt is the same before and after one.
+        let adapter = AnthropicAdapter::new("https://api.anthropic.com", "m", None);
+        let turn = vec![
+            ChatMessage::system("You are helpful."),
+            ChatMessage::user("first"),
+            ChatMessage::assistant("answer"),
+        ];
+        let before = adapter.body(&ChatRequest::new(turn.clone(), Vec::new()));
+        let mut later = turn;
+        later.push(ChatMessage::system(
+            "xshell execution record: the turn failed",
+        ));
+        later.push(ChatMessage::user("second"));
+        let after = adapter.body(&ChatRequest::new(later, Vec::new()));
+        assert_eq!(after["system"][0]["text"], before["system"][0]["text"]);
+        assert_eq!(after["system"].as_array().unwrap().len(), 1);
+        let last = after["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert_eq!(
+            last["content"][0]["text"],
+            "[xshell] xshell execution record: the turn failed"
+        );
+        assert_eq!(last["content"][1]["text"], "second");
     }
 
     #[tokio::test]

@@ -769,15 +769,27 @@ pub async fn run_agent_turn_with_budget(
         // Guard every provider request, not just the first one. Tool results
         // appended during this turn grow the prompt mid-flight, and that is
         // where context windows are actually exceeded.
-        let staged = stage_compaction(policy.compactor.as_ref(), history);
+        //
+        // A model whose history is append-only gets the history as it is:
+        // dropping turns, eliding results or rebuilding the system prompt
+        // would invalidate the signed reasoning that followed them.
+        let append_only = agent.append_only_history();
+        let staged = if append_only {
+            None
+        } else {
+            stage_compaction(policy.compactor.as_ref(), history)
+        };
         let mut request_messages = match &staged {
             Some((compacted, _)) => compacted.clone(),
             None => history.clone(),
         };
         // Fold execution records into the leading `system` message for the
         // provider only. History keeps them where they were written; see
-        // [`merge_system_messages`].
-        merge_system_messages(&mut request_messages);
+        // [`merge_system_messages`]. An append-only model gets them where
+        // they are, since folding one in changes the system prompt.
+        if !append_only {
+            merge_system_messages(&mut request_messages);
+        }
         let outcome = {
             let observer = &mut *observer;
             let mut emit = |event| match event {
@@ -846,6 +858,27 @@ pub async fn run_agent_turn_with_budget(
                     ),
                     _ => "the prompt exceeded the model's context window".to_owned(),
                 };
+                if append_only {
+                    // Nothing may be shrunk, so there is nothing to retry
+                    // with. A turn that ran no tools is rolled back; one
+                    // that did keeps its record, and the session stays too
+                    // large for this model.
+                    emit_partial_response(observer, streamed_text);
+                    preserve_or_rollback_failed_turn(
+                        history,
+                        &rollback_history,
+                        observed_tool_activity,
+                        &format!(
+                            "{measured}; this model's history is append-only, so nothing was removed"
+                        ),
+                    );
+                    bail!(
+                        "{measured}. xshell does not shorten this model's history, because \
+editing it would invalidate the model's signed reasoning. Start a new session with //new. To \
+avoid this, set context_management = \"compact\" on the model profile so the provider \
+summarizes the conversation before it fills the window."
+                    );
+                }
                 match policy.compactor.compact_overflow(history) {
                     Some(report) => {
                         observer.emit(ExecutionEvent::HistoryCompacted { report });
@@ -1009,7 +1042,9 @@ Continue the task. If it is complete, say so."
                 history.push(ChatMessage::user(prompt));
                 continue;
             }
-            compact_history(policy, history, observer);
+            if !agent.append_only_history() {
+                compact_history(policy, history, observer);
+            }
             return Ok(());
         }
 
@@ -1985,6 +2020,28 @@ mod tests {
             self.responses
                 .pop_front()
                 .ok_or_else(|| AdapterError::Transport("script exhausted".into()))
+        }
+    }
+
+    /// `A`, as a model whose history may only be appended to.
+    struct AppendOnly<A>(A);
+
+    #[async_trait]
+    impl<A: AgentAdapter> AgentAdapter for AppendOnly<A> {
+        fn descriptor(&self) -> AgentDescriptor {
+            self.0.descriptor()
+        }
+
+        fn append_only_history(&self) -> bool {
+            true
+        }
+
+        async fn chat_stream(
+            &mut self,
+            request: ChatRequest,
+            events: &mut (dyn FnMut(AgentEvent) + Send),
+        ) -> Result<AssistantResponse, AdapterError> {
+            self.0.chat_stream(request, events).await
         }
     }
 
@@ -4501,6 +4558,136 @@ the agent returned an invalid response: invalid arguments for tool {F16_INJECTIO
         assert_well_formed(&history);
         assert_eq!(history[0].content, "record");
         assert_eq!(history[0].role, xshell_core::MessageRole::System);
+    }
+
+    #[tokio::test]
+    async fn an_append_only_history_is_sent_whole_and_never_compacted() {
+        // The same budget and history as the test below, which compacts.
+        let temporary = TempDir::new().unwrap();
+        std::fs::write(temporary.path().join("big.txt"), "y".repeat(400)).unwrap();
+        let mut adapter = AppendOnly(ScriptedAdapter {
+            responses: VecDeque::from([
+                calls(vec![ToolCall {
+                    id: "a".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"path": "big.txt"}),
+                }]),
+                answer("done"),
+            ]),
+            requests: Vec::new(),
+        });
+        let mut observer = scripted_observer();
+        let policy = TurnPolicy::new(ApprovalPolicy::Auto).with_compaction(&CompactionConfig {
+            max_history_bytes: Some(300),
+            ..Default::default()
+        });
+        let record = "xshell execution record: an earlier turn failed";
+        let mut history = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("old question"),
+            ChatMessage::assistant_with_tools("x".repeat(200), Vec::new()),
+            ChatMessage::system(record),
+        ];
+        let before = history.clone();
+
+        run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "read it".into(),
+            temporary.path(),
+            &policy,
+            &mut observer,
+        )
+        .await
+        .unwrap();
+
+        let requests = &adapter.0.requests;
+        assert_eq!(requests.len(), 2);
+        // Every request starts with the stored history, unchanged: nothing
+        // dropped or elided, and the record left where it was written, not
+        // folded into the system prompt.
+        for request in requests {
+            assert_eq!(request.messages[..before.len()], before[..]);
+        }
+        // The second request is the first plus what the turn added.
+        let first = &requests[0].messages;
+        assert_eq!(requests[1].messages[..first.len()], first[..]);
+        assert!(crate::history_bytes(&requests[1].messages) > 300);
+        // Nothing was compacted after the turn either.
+        assert_eq!(history[..before.len()], before[..]);
+        assert!(
+            !observer
+                .events
+                .iter()
+                .any(|event| matches!(event, ExecutionEvent::HistoryCompacted { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_append_only_history_that_overflows_fails_the_turn_without_shrinking() {
+        let temporary = TempDir::new().unwrap();
+        let call = ToolCall {
+            id: "a".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "a.txt"}),
+        };
+        let mut adapter = AppendOnly(OverflowingAdapter {
+            succeed_first: 0,
+            overflow_times: 1,
+            requests: Vec::new(),
+            responses: VecDeque::from([answer("never asked for")]),
+        });
+        let mut observer = scripted_observer();
+        // A budget the history is over, so an editable history would shrink
+        // and retry (see the test below).
+        let policy = TurnPolicy::new(ApprovalPolicy::Auto).with_compaction(&CompactionConfig {
+            max_history_bytes: Some(5000),
+            ..Default::default()
+        });
+        let mut history = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("read it"),
+            ChatMessage::assistant_with_tools("", vec![call.clone()]),
+            ChatMessage::tool_result(&call, "a".repeat(8000)),
+            ChatMessage::assistant("read"),
+        ];
+        let before = history.clone();
+
+        let error = run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "keep going".into(),
+            temporary.path(),
+            &policy,
+            &mut observer,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        // One request, no retry.
+        assert_eq!(adapter.0.requests.len(), 1);
+        assert!(error.contains("262159 tokens"), "{error}");
+        assert!(
+            error.contains("context_management = \"compact\""),
+            "{error}"
+        );
+        // The earlier messages are untouched; the failed turn left only its
+        // record.
+        assert_eq!(history[..before.len()], before[..]);
+        assert!(
+            history[before.len()..]
+                .iter()
+                .all(|message| message.role == MessageRole::System),
+            "{:?}",
+            &history[before.len()..]
+        );
+        assert!(
+            !observer
+                .events
+                .iter()
+                .any(|event| matches!(event, ExecutionEvent::HistoryCompacted { .. }))
+        );
     }
 
     #[tokio::test]
