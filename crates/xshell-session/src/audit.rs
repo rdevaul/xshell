@@ -375,6 +375,26 @@ pub fn audit_image(image: &xshell_core::ImageRef) -> xshell_audit::AuditImage {
     }
 }
 
+/// The audit record of a compaction. `kind` is recorded only for a
+/// provider's, so a record of xshell's own is as it was before the field
+/// existed.
+pub fn audit_compaction(report: &xshell_execution::CompactionReport) -> xshell_audit::AuditEvent {
+    xshell_audit::AuditEvent::HistoryCompacted {
+        compactor: report.compactor.clone(),
+        messages_before: report.messages_before,
+        messages_after: report.messages_after,
+        bytes_before: report.bytes_before,
+        bytes_after: report.bytes_after,
+        turns_removed: report.turns_removed,
+        kind: match report.kind {
+            xshell_execution::CompactionKind::Client => None,
+            xshell_execution::CompactionKind::Provider => Some("provider".to_owned()),
+        },
+        tokens_before: report.tokens_before,
+        tokens_after: report.tokens_after,
+    }
+}
+
 pub fn audit_approval(source: &xshell_execution::ApprovalSource) -> xshell_audit::AuditApproval {
     xshell_audit::AuditApproval {
         approver: source.approver.as_str().to_owned(),
@@ -467,6 +487,38 @@ mod tests {
     use xshell_audit::{AUDIT_PROTOCOL_VERSION, ClientRequest};
 
     const DEADLINE: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn a_compaction_record_names_the_kind_only_for_a_providers() {
+        let history = [xshell_core::ChatMessage::user("hello")];
+        let by_provider = xshell_execution::CompactionReport::by_provider(
+            "anthropic",
+            &history,
+            xshell_core::ProviderCompaction {
+                tokens_before: Some(180_000),
+                tokens_after: Some(3030),
+            },
+        );
+        let record = serde_json::to_value(audit_compaction(&by_provider)).unwrap();
+        assert_eq!(record["kind"], "provider");
+        assert_eq!(record["compactor"], "anthropic");
+        assert_eq!(record["tokens_before"], 180_000);
+        assert_eq!(record["tokens_after"], 3030);
+
+        // xshell's own is written as it was before the fields existed, so
+        // older records still hash the same when re-encoded.
+        let own = xshell_execution::CompactionReport {
+            kind: xshell_execution::CompactionKind::Client,
+            compactor: "drop_oldest_turns".into(),
+            turns_removed: 2,
+            ..by_provider
+        };
+        let record = serde_json::to_value(audit_compaction(&own)).unwrap();
+        let fields = record.as_object().unwrap();
+        assert!(!fields.contains_key("kind"), "{record}");
+        // The token counts are data, not a marker: absent only when unknown.
+        assert_eq!(record["turns_removed"], 2);
+    }
 
     /// An audit service that answers like `xshell-auditd` but never
     /// acknowledges a record whose text contains `STALL`, nor anything at all

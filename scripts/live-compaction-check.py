@@ -24,6 +24,7 @@ message text, no headers other than anthropic-beta, and never the API key.
 Pass conditions, each printed as PASS, FAIL or WARN:
   - every request is accepted (no 4xx/5xx);
   - at least one compaction happened (the response and xshell's usage both say so);
+  - xshell reported it as a `history_compacted` event with `kind = "provider"`;
   - every request after a compaction starts with the stand-in user message and the compaction
     block, and is smaller than the request that compacted;
   - each of those requests carries the compaction beta;
@@ -362,6 +363,15 @@ def report(work: Path, keys: dict, commit: str, outcomes: dict) -> int:
     check("compacted", "PASS" if compacting and xshell_compactions else "FAIL",
           f"responses with a compaction block: {[r['seq'] for r in compacting]}; "
           f"xshell counted {xshell_compactions}")
+
+    # xshell reports each compaction that wrote a summary as a `history_compacted` event with
+    # `kind = "provider"`. (A block with no summary is counted above but not reported.)
+    reported = [e["report"] for n in outcomes for e in events(work / f"turn-{n}.jsonl")
+                if e.get("event") == "history_compacted"
+                and e.get("report", {}).get("kind") == "provider"]
+    check("reported", "PASS" if reported and len(reported) <= xshell_compactions else "FAIL",
+          f"{len(reported)} history_compacted event(s) from the provider; prompt tokens "
+          f"{[(r.get('tokens_before'), r.get('tokens_after')) for r in reported]}")
 
     after = [r for r in requests if compacting and r["seq"] > compacting[0]["seq"]]
     misshapen = [r["seq"] for r in after

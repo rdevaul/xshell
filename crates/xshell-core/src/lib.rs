@@ -506,6 +506,20 @@ pub struct AssistantResponse {
     pub provider_blocks: Option<ProviderBlocks>,
     /// Tokens the provider reported for this response, when it did.
     pub usage: Option<TokenUsage>,
+    /// Set when the provider compacted the conversation on its side while
+    /// producing this response, so the model no longer sees what came
+    /// before in full.
+    pub compaction: Option<ProviderCompaction>,
+}
+
+/// A compaction the provider performed on its side: it replaced the earlier
+/// conversation with a summary. The sizes are prompt tokens, when reported.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProviderCompaction {
+    /// The prompt the provider summarized.
+    pub tokens_before: Option<u64>,
+    /// The prompt the model answered from after the summary replaced it.
+    pub tokens_after: Option<u64>,
 }
 
 /// Tokens a provider reported for one response.

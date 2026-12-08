@@ -30,7 +30,10 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 // on `AnthropicSettings`, and `compactions` on `TokenUsage`. Version 32 adds
 // `target` on `ExecutionEvent::ApprovalRequested` and
 // `ExecutionEvent::WaitingForJobs`, and the `auto_sensitive` approval policy.
-pub const SESSION_PROTOCOL_VERSION: u32 = 32;
+// Version 33 adds `kind`, `tokens_before` and `tokens_after` on
+// `CompactionReport`: `ExecutionEvent::HistoryCompacted` now also reports a
+// provider's compaction.
+pub const SESSION_PROTOCOL_VERSION: u32 = 33;
 pub const DAEMON_PROBE_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

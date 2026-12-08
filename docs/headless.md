@@ -216,7 +216,7 @@ incompatible change increments `schema`.
 | `tool_decision` | `call_id`, `decision`, `basis`? | The decision the daemon applied, and what made it (`basis.kind`: `entry`, `not_listed`, `uncheckable_command`, `mode_default`, `not_in_toolset`, `turn_limit`, `blocked_path`; see [auditing](auditing.md#turn-authority-and-decision-basis)) |
 | `tool_skipped` | `call_id`, `name` | A call not evaluated because the turn was aborted |
 | `tool_result` | `call_id`, `name`, `result`, `images`? | A tool's output; `images` lists the images a `view_image` call returned (hash, media type, dimensions, size and label, not the bytes) |
-| `history_compacted` | `report` | The conversation was shrunk to fit its budget |
+| `history_compacted` | `report` | The conversation the model sees was shortened. `report.kind` is `client` when xshell shrank its history to fit its budget, and `provider` when the provider summarized the earlier conversation on its side; the report then carries `tokens_before` and `tokens_after`, the prompt size around the summary, and xshell's stored history is unchanged |
 | `subagent_started` | `subagent`, `task`, `tools` | A `delegate_task` call started a subagent |
 | `subagent_finished` | `subagent`, `outcome`, `message`? | That subagent ended |
 | `turn_aborted` | | The turn was aborted at an approval |

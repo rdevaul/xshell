@@ -16,8 +16,8 @@ mod view;
 
 pub use audit::{
     DaemonAudit, SessionAuditDescriptor, SessionAuditHandle, TerminalStreamPolicy, audit_approval,
-    audit_decision_basis, audit_image, audit_policy, audit_provided_tools, audit_tool_decision,
-    audit_turn_started,
+    audit_compaction, audit_decision_basis, audit_image, audit_policy, audit_provided_tools,
+    audit_tool_decision, audit_turn_started,
 };
 pub use client::{
     RemoteBootstrapAction, RemoteDaemonProbe, RemoteRepair, RemoteTarget, SessionClient,

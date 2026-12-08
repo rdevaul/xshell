@@ -266,10 +266,16 @@ pub enum ExecutionEvent {
         images: Vec<xshell_core::ImageRef>,
     },
     TurnAborted,
-    /// The conversation was shrunk to stay within the configured budget:
-    /// either older whole turns were removed, or oversized tool results in the
-    /// current turn had their content elided. Emitted before a provider
-    /// request that needed it and after a turn completed.
+    /// The conversation the model sees was shortened.
+    ///
+    /// - `report.kind` is `client` when xshell shrank its history to stay
+    ///   within the configured budget: older whole turns were removed, or
+    ///   oversized tool results in the current turn had their content elided.
+    ///   Emitted before a provider request that needed it and after a turn
+    ///   completed.
+    /// - It is `provider` when the provider summarized the earlier
+    ///   conversation on its side. Emitted before the `AgentResponse` of the
+    ///   request that compacted. xshell's stored history is unchanged.
     HistoryCompacted {
         report: CompactionReport,
     },
@@ -924,6 +930,14 @@ Start a new session with //new or lower max_history_bytes to continue.",
             *history = compacted;
         }
 
+        // The provider summarized the earlier conversation before it wrote
+        // this response. xshell's history keeps everything; the event says
+        // that the model no longer sees it in full.
+        if let Some(compaction) = response.compaction {
+            observer.emit(ExecutionEvent::HistoryCompacted {
+                report: CompactionReport::by_provider(&agent.descriptor().id, history, compaction),
+            });
+        }
         budget.record_tokens(response.usage);
         observer.emit(ExecutionEvent::AgentResponse {
             content: response.content.clone(),
@@ -2985,6 +2999,67 @@ mod tests {
             name: "edit_file".into(),
             arguments: json!({"path": path, "old_string": "original", "new_string": "changed"}),
         }
+    }
+
+    #[tokio::test]
+    async fn a_provider_compaction_is_reported_and_leaves_the_history_whole() {
+        let temporary = TempDir::new().unwrap();
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([
+                calls(vec![list_call("a")]),
+                AssistantResponse {
+                    content: "done".into(),
+                    compaction: Some(xshell_core::ProviderCompaction {
+                        tokens_before: Some(180_000),
+                        tokens_after: Some(3030),
+                    }),
+                    ..Default::default()
+                },
+            ]),
+            requests: Vec::new(),
+        };
+        let mut history = Vec::new();
+        let mut observer = recording_observer([]);
+        run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "go".into(),
+            temporary.path(),
+            &TurnPolicy::new(ApprovalPolicy::Auto),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+
+        let reports: Vec<_> = observer
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::HistoryCompacted { report } => Some(report),
+                _ => None,
+            })
+            .collect();
+        let [report] = reports[..] else {
+            panic!("expected one compaction report, got {reports:?}");
+        };
+        assert_eq!(report.kind, crate::CompactionKind::Provider);
+        assert_eq!(report.compactor, "scripted");
+        assert_eq!(
+            (report.tokens_before, report.tokens_after),
+            (Some(180_000), Some(3030))
+        );
+        // The request that compacted carried the user message, the call and
+        // its result. Nothing of xshell's copy was removed.
+        assert_eq!((report.messages_before, report.messages_after), (3, 3));
+        assert_eq!(report.bytes_before, report.bytes_after);
+        assert_eq!(report.turns_removed, 0);
+        assert_eq!(history.len(), 4);
+        // It comes before the response of the request that compacted.
+        let kinds = kinds(&observer.events);
+        let compacted = kinds.iter().position(|kind| *kind == "compacted").unwrap();
+        assert_eq!(kinds[compacted + 1], "response");
+        assert_eq!(kinds.iter().filter(|kind| **kind == "response").count(), 2);
+        assert!(kinds[..compacted].contains(&"response"));
     }
 
     #[tokio::test]

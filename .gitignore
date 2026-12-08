@@ -13,3 +13,6 @@ flow.svg
 
 # pyenv
 .python-version
+
+# Python bytecode from scripts/
+__pycache__/

@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use xshell_core::{
     AdapterError, AgentDescriptor, AgentEvent, AnthropicSettings, AssistantResponse, ChatMessage,
-    ChatRequest, MessageRole, ProviderBlocks, TokenUsage, ToolCall,
+    ChatRequest, MessageRole, ProviderBlocks, ProviderCompaction, TokenUsage, ToolCall,
 };
 
 /// The provider name stored with replayable blocks.
@@ -825,9 +825,14 @@ struct Collected {
     blocks: BTreeMap<usize, Value>,
     /// Whether any block is thinking, which must be replayed exactly.
     thinking: bool,
-    /// Compaction blocks received, and those of them with no summary. A
-    /// compaction block must be replayed too.
+    /// Compaction blocks received, with or without a summary. A compaction
+    /// block must be replayed too.
     compactions: usize,
+    /// Whether one of them carried a summary, so the API did compact.
+    summarized: bool,
+    /// The prompt size of the first compaction step of the latest
+    /// `usage.iterations`: what the API summarized.
+    compacted_prompt: Option<u64>,
     /// Usage as last reported: `message_start`'s, updated by `message_delta`.
     usage: Option<TokenUsage>,
     /// The compaction steps of the latest `usage.iterations`, which the
@@ -1008,7 +1013,9 @@ impl Collected {
                         // Stored as received, null included, so the next
                         // request can see that the summary failed; a null
                         // block is never sent back (see `wire_messages`).
-                        json!({"type": "compaction", "content": content})
+                        let block = json!({"type": "compaction", "content": content});
+                        self.summarized |= has_summary(&block);
+                        block
                     }
                     Block::Text { text } => json!({"type": "text", "text": text}),
                     Block::Other(block) => block,
@@ -1068,11 +1075,17 @@ impl Collected {
         }
         if let Some(iterations) = usage["iterations"].as_array() {
             let mut total = TokenUsage::default();
+            self.compacted_prompt = None;
             for step in iterations
                 .iter()
                 .filter(|step| step["type"] == "compaction")
             {
                 let count = |field: &str| step[field].as_u64().unwrap_or(0);
+                self.compacted_prompt.get_or_insert(
+                    count("input_tokens")
+                        + count("cache_read_input_tokens")
+                        + count("cache_creation_input_tokens"),
+                );
                 total = total
                     + TokenUsage {
                         input: count("input_tokens"),
@@ -1179,12 +1192,23 @@ call; raise max_output_tokens. Its {calls} tool call(s) were not run"
                 .filter(|block| block["type"] != "text" || block["text"] != "")
                 .collect(),
         });
+        // A block with no summary compacted nothing, so it is not reported
+        // as a compaction of what the model sees; `usage.compactions` still
+        // counts it. The top-level counts are the message step's: the prompt
+        // the model answered from.
+        let compaction = self.summarized.then(|| ProviderCompaction {
+            tokens_before: self.compacted_prompt,
+            tokens_after: self
+                .usage
+                .map(|usage| usage.input + usage.cache_read + usage.cache_write),
+        });
         Ok(AssistantResponse {
             content: self.content,
             tool_calls: self.tool_calls,
             reasoning: Some(self.reasoning).filter(|text| !text.is_empty()),
             finish_reason: Some(finish_reason.to_owned()),
             provider_blocks,
+            compaction,
             usage: self.usage.map(|usage| TokenUsage {
                 compactions: self.compactions as u64,
                 ..usage + self.compaction_usage
@@ -2454,6 +2478,15 @@ mod tests {
         );
         assert_eq!(response.tool_calls.len(), 1);
         assert_eq!(response.finish_reason.as_deref(), Some("tool_calls"));
+        // Reported as a compaction: the prompt that was summarized, and the
+        // prompt the model then answered from.
+        assert_eq!(
+            response.compaction,
+            Some(ProviderCompaction {
+                tokens_before: Some(180_000),
+                tokens_after: Some(3030),
+            })
+        );
 
         // Replayed as received, after the history it summarizes.
         let assistant = ChatMessage::assistant("continuing").with_provider_blocks(Some(blocks));
@@ -2484,6 +2517,10 @@ mod tests {
             .await
             .unwrap();
         server.join().unwrap();
+        // Nothing was compacted, so no compaction is reported; the block
+        // is still counted.
+        assert_eq!(response.compaction, None);
+        assert_eq!(response.usage.map(|usage| usage.compactions), Some(1));
         // Stored, so later requests know the summary failed.
         let stored = response.provider_blocks.unwrap();
         assert_eq!(

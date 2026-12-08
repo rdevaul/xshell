@@ -1203,14 +1203,7 @@ impl DaemonObserver {
             }),
             ExecutionEvent::TurnAborted => {}
             ExecutionEvent::HistoryCompacted { report } => {
-                self.audit(AuditEvent::HistoryCompacted {
-                    compactor: report.compactor.clone(),
-                    messages_before: report.messages_before,
-                    messages_after: report.messages_after,
-                    bytes_before: report.bytes_before,
-                    bytes_after: report.bytes_after,
-                    turns_removed: report.turns_removed,
-                })
+                self.audit(crate::audit_compaction(report))
             }
             ExecutionEvent::SubagentStarted { agent, task, tools } => {
                 self.audit(AuditEvent::SubagentStarted {
