@@ -98,6 +98,10 @@ pub struct ModelProfile {
     /// Anthropic only: a summarization prompt to use instead of the API's.
     #[serde(default)]
     pub compact_instructions: Option<String>,
+    /// Anthropic only: "append_only" (the default) keeps xshell from editing
+    /// messages it has already sent; "editable" allows its own compaction.
+    #[serde(default)]
+    pub history: Option<String>,
 }
 
 impl ModelProfile {
@@ -117,6 +121,7 @@ impl ModelProfile {
             context_management: self.context_management.clone(),
             compact_at_tokens: self.compact_at_tokens,
             compact_instructions: self.compact_instructions.clone(),
+            history: self.history.clone(),
         }
     }
 
@@ -127,7 +132,7 @@ impl ModelProfile {
         } else if !settings.is_default() {
             bail!(
                 "auth, api_version, effort, thinking, thinking_display, max_output_tokens, betas, \
-send_betas, cache_ttl, context_management, compact_at_tokens and compact_instructions apply only to provider = \"anthropic\""
+send_betas, cache_ttl, context_management, compact_at_tokens, compact_instructions and history apply only to provider = \"anthropic\""
             );
         }
         Ok(())
@@ -736,6 +741,7 @@ api_key_env = "OPENROUTER_API_KEY"
             thinking = "adaptive"
             thinking_display = "summarized"
             max_output_tokens = 64000
+            history = "editable"
             "#,
         );
         config.models["opus"].validate().unwrap();
@@ -744,6 +750,7 @@ api_key_env = "OPENROUTER_API_KEY"
         assert_eq!(active.base_url, "https://api.anthropic.com");
         assert_eq!(active.anthropic.effort.as_deref(), Some("high"));
         assert_eq!(active.anthropic.max_output_tokens, Some(64000));
+        assert_eq!(active.anthropic.history.as_deref(), Some("editable"));
         // The settings survive the round trip through a session binding.
         let binding = active.to_session_binding();
         assert_eq!(binding.provider, "anthropic");
@@ -763,6 +770,17 @@ api_key_env = "OPENROUTER_API_KEY"
         );
         let error = rejected.models["opus"].validate().unwrap_err().to_string();
         assert!(error.contains("budget_tokens"), "{error}");
+        let rejected = parse(
+            r#"
+            [models.opus]
+            provider = "anthropic"
+            model = "claude-opus-5-5"
+            history = "editable"
+            context_management = "compact"
+            "#,
+        );
+        let error = rejected.models["opus"].validate().unwrap_err().to_string();
+        assert!(error.contains("cannot be combined"), "{error}");
         let misplaced = parse(
             r#"
             [models.local]

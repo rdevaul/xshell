@@ -33,9 +33,10 @@ Pass conditions, each printed as PASS, FAIL or WARN:
   - each response's usage is consistent (one-hour cache writes within all writes);
   - both turns end with outcome completed and report the files' keys.
 
-Not covered: replaying a compaction block with compaction turned off. A session keeps the
-model settings it was created with, and only the interactive `//model` command rebinds it; the
-script prints the manual step at the end.
+Not covered: replaying a compaction block with compaction turned off. No xshell client can get
+there: a session keeps the model settings it was created with, and the interactive `//model`
+command, the only thing that rebinds one, clears the conversation as it does. Unit tests cover
+what the adapter would send.
 
 Everything goes in --workdir (default ~/.cache/xshell/compaction-check-TIMESTAMP): the
 generated files, the config, the private daemon's state, turn-N.jsonl, requests.jsonl and
@@ -441,16 +442,6 @@ def report(work: Path, keys: dict, commit: str, outcomes: dict) -> int:
     for c in checks:
         detail = c["detail"] if isinstance(c["detail"], str) else json.dumps(c["detail"])
         print(f"{c['status']:4}  {c['check']}: {detail}")
-    print("\nNot run: replaying the compaction with compaction off. To check it by hand, with a\n"
-          "build that has `run --durable` (the session must survive the daemon's restart):\n"
-          f"  1. add to {work}/x/config.toml a [models.nocompact] profile, a copy of [models.check]\n"
-          "     with context_management = \"none\", no compact_at_tokens and no base_url\n"
-          "     (the script's proxy has stopped);\n"
-          f"  2. XSHELL_CONFIG={work}/x/config.toml XSHELL_ENV_FILE=/dev/null REPO/scripts/runall.sh start\n"
-          f"  3. cd {work}/ws && REPO/target/release/xshell --config {work}/x/config.toml --session compaction-check\n"
-          "  4. type //model nocompact, then ask for part-01's key: it must answer with no API error\n"
-          "     (requests.jsonl does not log this step);\n"
-          "  5. REPO/scripts/runall.sh stop (with the same XSHELL_CONFIG).")
     return 1 if any(c["status"] == "FAIL" for c in checks) else 0
 
 

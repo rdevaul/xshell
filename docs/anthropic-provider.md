@@ -318,7 +318,8 @@ The 1M context window of the current models leaves a large margin. Most turns ne
 - Each request then carries a `compact_20260112` edit with an `input_tokens` trigger. The
   adapter adds `compact-2026-01-12` to `anthropic-beta`, so compaction cannot be combined with
   `send_betas = false`. The beta is also sent whenever a request replays a compaction block, as it
-  does after compaction is turned off or the session moves to another Anthropic profile.
+  would if a client kept the history while turning compaction off or moving the session to
+  another Anthropic profile. (`//model` clears the history, so xshell's own client never does.)
 - **xshell's own compaction is off while the server compacts.** The session's byte budget and the
   profile's `context_tokens` are ignored for such a profile (`unless_server_compacts`). Otherwise
   the stored history, which the server never shortens, would eventually exceed the budget, and
@@ -359,12 +360,37 @@ The 1M context window of the current models leaves a large margin. Most turns ne
   - `context_management = "clear_tool_uses"`. Server compaction covers the same need, and
     clearing would need its own answer to what xshell's client-side compaction does meanwhile.
   - A fallback for a model or gateway that rejects the beta; that shows as a plain HTTP error.
-  - The engine's `history = "append_only"` mode, and sending the turn's context after the history.
+  - **Sending the turn's context after the history. Deferred (2026-12-08).** A context placed
+    after the history must be sent again unchanged on every later request, so each turn's context
+    would have to be stored in the session history, which the turn-context design avoids. Only an
+    embedder registers a context source; stock `xshelld` has none. Until this is built, a context
+    that changes between turns rebuilds the system blocks, with the effects described above.
+- **As built (append-only history).**
+  - Every Anthropic profile is append-only unless it sets `history = "editable"`. The adapter
+    reports it (`AgentAdapter::append_only_history`), for every model, not only those listed above.
+  - For such a model the engine:
+    - does not compact, before a request or after a turn, whatever byte or token budget is set;
+    - sends execution records where they were written, as user text marked `[xshell]`, and does
+      not fold them into the system prompt;
+    - fails a turn that overflows the context window without shrinking the history or retrying.
+      A turn that ran no tools is rolled back. One that ran tools keeps its record, and the
+      session then stays too large for the model: start a new one.
+  - So without `context_management = "compact"` the history grows until the window is full.
+    xshell does not warn as it approaches.
+  - `history = "editable"` restores xshell's own compaction, for a gateway that rejects the
+    compaction beta or a profile that needs a hard byte budget. It cannot be combined with
+    `context_management = "compact"`. Edits then invalidate later signed thinking, as described
+    at the top of this section.
+  - The leading-thinking-block removal the design allows is not built: nothing is removed.
 - **Checked live** (2026-11-25, `scripts/live-compaction-check.py`): requests that open with
   the stand-in user message and the compaction block are accepted, as is the signed thinking
   after the block, within a turn and in the next one. Each request after a compaction is the
-  size of what followed it (about 190 KB down to 68 KB in that run). Not checked live: replaying
-  a compaction block after compaction is turned off, which needs a manual `//model` rebind.
+  size of what followed it (about 190 KB down to 68 KB in that run). Not checked live, and not
+  reachable from an xshell client: replaying a compaction block after compaction is turned off.
+  `//model` is the only way to change a session's profile, and it clears the conversation (seen
+  on 2026-12-08: the model had no memory of the earlier turns). The session protocol would let
+  another client keep the history across a profile change; the adapter then sends the block and
+  the beta, which unit tests cover.
   Run again on 2026-12-08 with the `history_compacted` event: three compactions, each reported
   with `kind = "provider"` (about 71K prompt tokens down to about 2.5K).
 
@@ -533,7 +559,7 @@ thinking_display = "summarized"                      # "omitted" (API default), 
 max_output_tokens = 64000
 context_tokens = 1000000
 vision = true
-history = "append_only"                              # default for the models in §5.2
+history = "append_only"                              # the default; "editable" allows xshell's own compaction
 context_management = "compact"                       # "compact" or "none" (the default)
 compact_at_tokens = 150000
 cache_ttl = "auto"                                   # "5m", "1h", "auto"
@@ -595,7 +621,7 @@ limits = "cad"
 | P3 (done) | Usage: `TokenUsage`, sums per turn, `result.usage.tokens`, audit record | 1–2 days |
 | P4 | `api_key_command` with TTL and 401 refresh; daemon-only route; audit event | 2–3 days |
 | P5 (done) | Caching: breakpoints, stability tests, `cache_ttl`, zero-read warning | 1–2 days |
-| P6 (adapter part done) | Append-only history: compaction mode, server compaction or tool-result clearing, per-turn context as a turn-scoped system message, live conformance test | 4–6 days |
+| P6 (done, except the turn context) | Append-only history: compaction mode, server compaction or tool-result clearing, per-turn context as a turn-scoped system message, live conformance test | 4–6 days |
 
 - **What each stage enables.**
   - P1–P3 are enough for a short comparison run.
