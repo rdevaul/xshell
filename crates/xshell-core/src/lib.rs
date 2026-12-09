@@ -650,6 +650,10 @@ pub enum AdapterError {
     Transport(String),
     #[error("the agent endpoint rejected the request ({status}): {body}")]
     Http { status: u16, body: String },
+    /// The credential for the endpoint could not be obtained. The text is
+    /// xshell's own and never holds a credential or a command's output.
+    #[error("the credential for the agent endpoint could not be obtained: {0}")]
+    Credential(String),
     #[error("the agent returned an invalid response: {0}")]
     InvalidResponse(String),
     /// The provider sent an error object or string inside an otherwise
@@ -692,6 +696,9 @@ impl AdapterError {
             Self::Transport(_) => "the connection to the agent endpoint failed".to_owned(),
             Self::Http { status, .. } => {
                 format!("the agent endpoint rejected the request with HTTP status {status}")
+            }
+            Self::Credential(_) => {
+                "the credential for the agent endpoint could not be obtained".to_owned()
             }
             Self::InvalidResponse(_) => "the agent returned an invalid response".to_owned(),
             Self::StreamError(_) => "the agent endpoint reported a stream error".to_owned(),

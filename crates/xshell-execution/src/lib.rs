@@ -2,6 +2,7 @@ mod budget;
 mod call_id;
 mod compaction;
 mod context;
+mod credential_command;
 mod engine;
 mod environment;
 mod images;
@@ -28,6 +29,10 @@ pub use compaction::{
 };
 pub use context::{
     ContextProvider, ContextRequest, MAX_TURN_CONTEXT_BYTES, TurnContext, resolve_turn_context,
+};
+pub use credential_command::{
+    COMMAND_TIMEOUT, CommandCredential, CredentialCommandSpec, DEFAULT_CREDENTIAL_TTL,
+    MAX_OUTPUT_BYTES,
 };
 pub use engine::{
     AdapterConfig, ApprovalAnswer, ApprovalDecision, ApprovalPolicy, ApprovalSource, Approver,

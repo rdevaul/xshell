@@ -207,6 +207,12 @@ requested \"{requested}\" was not applied"
                             print_compaction(&report);
                             audit.append_execution(xshell_session::audit_compaction(&report))?;
                         }
+                        ExecutionEvent::CredentialRefreshed { profile, reason } => {
+                            audit.append_execution(AuditEvent::CredentialRefreshed {
+                                profile,
+                                reason,
+                            })?;
+                        }
                         ExecutionEvent::SubagentStarted { agent, task, tools } => {
                             print_subagent_started(&agent, &task, &tools);
                             audit.append_execution(AuditEvent::SubagentStarted {
@@ -620,6 +626,9 @@ impl TurnObserver for LocalObserver<'_> {
                 print_compaction(&report);
                 self.audit.append(xshell_session::audit_compaction(&report))
             }
+            ExecutionEvent::CredentialRefreshed { profile, reason } => self
+                .audit
+                .append(AuditEvent::CredentialRefreshed { profile, reason }),
             ExecutionEvent::SubagentStarted { agent, task, tools } => {
                 print_subagent_started(&agent, &task, &tools);
                 self.audit

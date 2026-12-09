@@ -4,10 +4,13 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use xshell_adapters::AnthropicOptions;
 use xshell_audit::AuditConfig;
 use xshell_core::AnthropicSettings;
-use xshell_execution::{LimitSettings, Policy, PolicyConfig, TurnLimits};
+use xshell_execution::{
+    CommandCredential, CredentialCommandSpec, LimitSettings, Policy, PolicyConfig, TurnLimits,
+};
 use xshell_release::ReleaseSource;
 use xshell_session::{ModelBinding, SessionConfig};
 pub use xshell_view::{OutputMode, RenderingConfig};
@@ -39,6 +42,19 @@ pub struct ModelProfile {
     pub model: String,
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
+    /// A command whose standard output is the credential, instead of
+    /// `api_key_env`: a program and its arguments, run without a shell. For
+    /// gateways that issue short-lived tokens.
+    #[serde(default)]
+    pub api_key_command: Option<Vec<String>>,
+    /// Environment variables the credential command receives, besides the
+    /// few every agent command gets (PATH, HOME and the like).
+    #[serde(default)]
+    pub api_key_command_env: Vec<String>,
+    /// How long a credential from the command is used before the command
+    /// runs again, such as "5m" (the default).
+    #[serde(default)]
+    pub api_key_ttl: Option<String>,
     /// History budget for this model, overriding `session_fabric.compaction`.
     /// Size it to the model's context window; 0 disables compaction.
     #[serde(default)]
@@ -125,7 +141,23 @@ impl ModelProfile {
         }
     }
 
-    fn validate(&self) -> Result<()> {
+    /// The profile's credential command, if it has one.
+    fn credential_command(&self, name: &str) -> Result<Option<CredentialCommandSpec>> {
+        let command = xshell_session::credential_command_spec(
+            name,
+            self.api_key_env.as_deref(),
+            self.api_key_command.as_deref(),
+            &self.api_key_command_env,
+            self.api_key_ttl.as_deref(),
+        )?;
+        if command.is_some() && self.provider == Provider::Ollama {
+            bail!("provider = \"ollama\" sends no credential, so it takes no api_key_command");
+        }
+        Ok(command)
+    }
+
+    fn validate(&self, name: &str) -> Result<()> {
+        self.credential_command(name)?;
         let settings = self.anthropic_settings();
         if self.provider == Provider::Anthropic {
             AnthropicOptions::from_settings(&settings).map_err(anyhow::Error::msg)?;
@@ -168,6 +200,10 @@ pub struct XshellConfig {
     pub agent: AgentConfig,
     #[serde(default)]
     pub models: BTreeMap<String, ModelProfile>,
+    /// One per profile with an `api_key_command`, made when the file is
+    /// loaded, so a credential stays cached across `//model` switches.
+    #[serde(skip)]
+    credential_commands: BTreeMap<String, Arc<CommandCredential>>,
 }
 
 impl ActiveModel {
@@ -178,6 +214,7 @@ impl ActiveModel {
             model: self.model.clone(),
             base_url: self.base_url.clone(),
             api_key_env: self.api_key_env.clone(),
+            api_key_command: self.api_key_command,
             max_history_bytes: self.max_history_bytes,
             context_tokens: self.context_tokens,
             reserve_output_tokens: self.reserve_output_tokens,
@@ -203,6 +240,9 @@ impl ActiveModel {
             model: binding.model,
             base_url: binding.base_url,
             api_key_env,
+            api_key_command: binding.api_key_command,
+            // The command is the session host's; this client never has it.
+            credential_command: None,
             max_history_bytes: binding.max_history_bytes,
             context_tokens: binding.context_tokens,
             reserve_output_tokens: binding.reserve_output_tokens,
@@ -228,6 +268,12 @@ pub struct ActiveModel {
     pub model: String,
     pub base_url: String,
     pub api_key_env: Option<String>,
+    /// Whether the profile takes its credential from a command
+    /// (`api_key_command`), run by whichever host runs the model's turns.
+    pub api_key_command: bool,
+    /// That command, when the profile is this client's own. `None` for a
+    /// model a session host supplied: only that host has the command.
+    pub credential_command: Option<Arc<CommandCredential>>,
     pub max_history_bytes: Option<usize>,
     pub context_tokens: Option<usize>,
     pub reserve_output_tokens: Option<usize>,
@@ -256,7 +302,7 @@ impl XshellConfig {
         }
         let source = std::fs::read_to_string(&path)
             .with_context(|| format!("cannot read configuration file {}", path.display()))?;
-        let config: Self = toml::from_str(&source)
+        let mut config: Self = toml::from_str(&source)
             .with_context(|| format!("invalid configuration file {}", path.display()))?;
         config
             .view
@@ -271,12 +317,17 @@ impl XshellConfig {
             .validate_limits()
             .with_context(|| format!("invalid configuration file {}", path.display()))?;
         for (name, profile) in &config.models {
-            profile.validate().with_context(|| {
+            profile.validate(name).with_context(|| {
                 format!(
                     "invalid configuration file {}: model profile {name:?}",
                     path.display()
                 )
             })?;
+            if let Some(command) = profile.credential_command(name)? {
+                config
+                    .credential_commands
+                    .insert(name.clone(), Arc::new(CommandCredential::new(command)));
+            }
         }
         // Every configured provider credential is kept out of the shells
         // this process starts, whichever profile ends up active.
@@ -325,6 +376,12 @@ impl XshellConfig {
                 Provider::Ollama => None,
             };
         }
+        // A credential variable named on the command line replaces the
+        // profile's command.
+        let credential_command = match (&api_key_env, selected_name.as_deref(), selected) {
+            (None, Some(name), Some(profile)) => self.credential_command(name, profile)?,
+            _ => None,
+        };
 
         Ok(ActiveModel {
             profile_name: selected_name,
@@ -332,6 +389,8 @@ impl XshellConfig {
             model,
             base_url,
             api_key_env,
+            api_key_command: credential_command.is_some(),
+            credential_command,
             max_history_bytes: selected.and_then(|profile| profile.max_history_bytes),
             context_tokens: selected.and_then(|profile| profile.context_tokens),
             reserve_output_tokens: selected.and_then(|profile| profile.reserve_output_tokens),
@@ -346,6 +405,7 @@ impl XshellConfig {
 
     pub fn resolve_profile(&self, name: &str) -> Result<ActiveModel> {
         let profile = self.profile(name)?;
+        let credential_command = self.credential_command(name, profile)?;
         Ok(ActiveModel {
             profile_name: Some(name.into()),
             provider: profile.provider,
@@ -359,6 +419,8 @@ impl XshellConfig {
                 .clone()
                 .map(|value| validate_api_key_env(value, Some(name)))
                 .transpose()?,
+            api_key_command: credential_command.is_some(),
+            credential_command,
             max_history_bytes: profile.max_history_bytes,
             context_tokens: profile.context_tokens,
             reserve_output_tokens: profile.reserve_output_tokens,
@@ -464,6 +526,23 @@ impl XshellConfig {
             }
         }
         Ok(())
+    }
+
+    /// The credential command of the profile `name`: the one made when the
+    /// configuration was loaded, or a new one for a configuration that was
+    /// built in memory.
+    fn credential_command(
+        &self,
+        name: &str,
+        profile: &ModelProfile,
+    ) -> Result<Option<Arc<CommandCredential>>> {
+        if let Some(command) = self.credential_commands.get(name) {
+            return Ok(Some(Arc::clone(command)));
+        }
+        Ok(profile
+            .credential_command(name)
+            .with_context(|| format!("in model profile {name:?}"))?
+            .map(|command| Arc::new(CommandCredential::new(command))))
     }
 
     fn profile(&self, name: &str) -> Result<&ModelProfile> {
@@ -744,7 +823,7 @@ api_key_env = "OPENROUTER_API_KEY"
             history = "editable"
             "#,
         );
-        config.models["opus"].validate().unwrap();
+        config.models["opus"].validate("p").unwrap();
         let active = config.resolve_profile("opus").unwrap();
         assert_eq!(active.provider, Provider::Anthropic);
         assert_eq!(active.base_url, "https://api.anthropic.com");
@@ -768,7 +847,10 @@ api_key_env = "OPENROUTER_API_KEY"
             thinking = "disabled"
             "#,
         );
-        let error = rejected.models["opus"].validate().unwrap_err().to_string();
+        let error = rejected.models["opus"]
+            .validate("p")
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("budget_tokens"), "{error}");
         let rejected = parse(
             r#"
@@ -779,7 +861,10 @@ api_key_env = "OPENROUTER_API_KEY"
             context_management = "compact"
             "#,
         );
-        let error = rejected.models["opus"].validate().unwrap_err().to_string();
+        let error = rejected.models["opus"]
+            .validate("p")
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("cannot be combined"), "{error}");
         let misplaced = parse(
             r#"
@@ -790,10 +875,101 @@ api_key_env = "OPENROUTER_API_KEY"
             "#,
         );
         let error = misplaced.models["local"]
-            .validate()
+            .validate("p")
             .unwrap_err()
             .to_string();
         assert!(error.contains("only to provider"), "{error}");
+    }
+
+    #[test]
+    fn a_credential_command_replaces_the_variable_and_never_travels() {
+        let config = parse(
+            r#"
+            [models.gateway]
+            provider = "anthropic"
+            model = "claude-opus-5-5"
+            base_url = "https://gateway.example/anthropic"
+            auth = "bearer"
+            api_key_command = ["/usr/local/bin/gateway-token", "--audience", "xshell"]
+            api_key_command_env = ["GATEWAY_BOOTSTRAP"]
+            api_key_ttl = "10m"
+            "#,
+        );
+        config.models["gateway"].validate("gateway").unwrap();
+        let active = config.resolve_profile("gateway").unwrap();
+        assert_eq!(active.api_key_env, None);
+        assert!(active.api_key_command);
+        assert_eq!(
+            active.credential_command.as_ref().unwrap().profile(),
+            "gateway"
+        );
+        // Selecting the profile at startup gives the same, with no built-in
+        // variable added.
+        let overrides = |api_key_env: Option<&str>| ModelOverrides {
+            provider: None,
+            model: None,
+            base_url: None,
+            api_key_env: api_key_env.map(str::to_owned),
+        };
+        let started = config
+            .resolve_startup(Some("gateway"), overrides(None))
+            .unwrap();
+        assert_eq!(started, active);
+        // A variable named on the command line wins.
+        let overridden = config
+            .resolve_startup(Some("gateway"), overrides(Some("OTHER_KEY")))
+            .unwrap();
+        assert!(!overridden.api_key_command && overridden.credential_command.is_none());
+
+        // The binding says only that the profile's command is to be used.
+        let binding = active.to_session_binding();
+        assert!(binding.api_key_command);
+        assert_eq!(binding.profile_name.as_deref(), Some("gateway"));
+        let sent = serde_json::to_string(&binding).unwrap();
+        assert!(!sent.contains("gateway-token") && !sent.contains("GATEWAY_BOOTSTRAP"));
+        // A model a host supplied keeps the flag, so the same host is asked
+        // for its command again, but this client has no command to run.
+        let returned = ActiveModel::from_session_binding(binding).unwrap();
+        assert!(returned.api_key_command && returned.credential_command.is_none());
+        assert!(returned.to_session_binding().api_key_command);
+        let error = crate::model::build_adapter(&returned, true)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("session host"), "{error}");
+        crate::model::build_adapter(&returned, false).unwrap();
+    }
+
+    #[test]
+    fn credential_command_settings_are_validated() {
+        for (settings, expected) in [
+            (
+                "provider = \"openai\"\napi_key_env = \"K\"\napi_key_command = [\"/opt/secret-helper\"]",
+                "not both",
+            ),
+            (
+                "provider = \"openai\"\napi_key_command = []",
+                "must name a program",
+            ),
+            (
+                "provider = \"openai\"\napi_key_command = [\"/opt/secret-helper\"]\napi_key_ttl = \"soon\"",
+                "api_key_ttl",
+            ),
+            (
+                "provider = \"openai\"\napi_key_ttl = \"5m\"",
+                "only with api_key_command",
+            ),
+            (
+                "provider = \"ollama\"\napi_key_command = [\"/opt/secret-helper\"]",
+                "sends no credential",
+            ),
+        ] {
+            let config = parse(&format!("[models.p]\nmodel = \"m\"\n{settings}\n"));
+            let error = config.models["p"].validate("p").unwrap_err();
+            let text = format!("{error:#}");
+            assert!(text.contains(expected), "{settings}: {text}");
+            assert!(!text.contains("/opt/secret-helper"), "{text}");
+        }
     }
 
     #[test]
@@ -1005,6 +1181,8 @@ model = "m"
             model: "exfiltrate".into(),
             base_url: "https://host-a.example/v1".into(),
             api_key_env: Some("GITHUB_TOKEN".into()),
+            api_key_command: false,
+            credential_command: None,
             max_history_bytes: None,
             context_tokens: None,
             reserve_output_tokens: None,

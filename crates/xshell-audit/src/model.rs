@@ -28,7 +28,8 @@ use std::path::PathBuf;
 /// - 12: adds the `usage` field on `AuditEvent::AgentResponse`.
 /// - 13: adds `kind`, `tokens_before` and `tokens_after` on
 ///   `AuditEvent::HistoryCompacted`, and `compactions` on `AuditTokenUsage`.
-pub const AUDIT_FORMAT_VERSION: u32 = 13;
+/// - 14: adds `AuditEvent::CredentialRefreshed`.
+pub const AUDIT_FORMAT_VERSION: u32 = 14;
 pub const MIN_SUPPORTED_AUDIT_FORMAT_VERSION: u32 = 1;
 /// The first format whose hashes and signatures cover the stored body bytes.
 pub const STORED_BYTES_AUDIT_FORMAT_VERSION: u32 = 10;
@@ -53,11 +54,12 @@ pub const STORED_BYTES_AUDIT_FORMAT_VERSION: u32 = 10;
 /// - 13: adds `usage` on `AgentResponse` (format 12).
 /// - 14: adds the provider-compaction fields on `HistoryCompacted` and
 ///   `compactions` on the token usage (format 13).
+/// - 15: adds `CredentialRefreshed` (format 14).
 ///
 /// Tagged enum variants are not forward-compatible in serde, so mixed-version
 /// peers must fail at handshake. New fields are not either: an older service
 /// would drop them and sign a record without them.
-pub const AUDIT_PROTOCOL_VERSION: u32 = 14;
+pub const AUDIT_PROTOCOL_VERSION: u32 = 15;
 
 /// Tokens a provider reported for one model response. `input` excludes
 /// input read from or written to a prompt cache.
@@ -441,6 +443,14 @@ pub enum AuditEvent {
         tokens_before: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tokens_after: Option<u64>,
+    },
+    /// The session host ran a model profile's credential command
+    /// (`api_key_command`) and got a new credential. `reason` is `initial`,
+    /// `expired` or `rejected` (the endpoint answered 401 to the previous
+    /// one). The credential itself is never recorded.
+    CredentialRefreshed {
+        profile: String,
+        reason: String,
     },
     /// A `delegate_task` call started a subagent. Turns run sequentially, so
     /// every record up to the matching `SubagentFinished` belongs to `agent`;

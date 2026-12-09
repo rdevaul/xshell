@@ -97,3 +97,79 @@ pub fn sse_text(content: &str) -> String {
     let chunk = serde_json::json!({"choices": [{"delta": {"content": content}}]});
     format!("data: {chunk}\n\ndata: [DONE]\n\n")
 }
+
+/// Serve `connections` requests, one per connection: `body` as an event
+/// stream to a request whose bearer token is `accepted`, and a 401 to any
+/// other. Returns the token each request carried.
+#[allow(dead_code)]
+pub fn serve_sse_checking_bearer(
+    accepted: &'static str,
+    connections: usize,
+    body: String,
+) -> (String, thread::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let mut seen = Vec::new();
+        // A caller that sends fewer requests than expected must fail its
+        // assertion on what was seen, not wait here for ever.
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while seen.len() < connections {
+            let mut socket = match listener.accept() {
+                Ok((socket, _)) => socket,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            socket.set_nonblocking(false).unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            let header_end = loop {
+                let count = socket.read(&mut buffer).unwrap();
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(index) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    break index + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
+            let header = |wanted: &str| {
+                headers.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case(wanted)
+                        .then(|| value.trim().to_owned())
+                })
+            };
+            let content_length = header("content-length")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            while request.len() - header_end < content_length {
+                let count = socket.read(&mut buffer).unwrap();
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let token = header("authorization")
+                .unwrap_or_default()
+                .trim_start_matches("Bearer ")
+                .to_owned();
+            let (status, kind, content) = if token == accepted {
+                ("200 OK", "text/event-stream", body.as_str())
+            } else {
+                (
+                    "401 Unauthorized",
+                    "application/json",
+                    r#"{"error":{"message":"expired token"}}"#,
+                )
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{content}",
+                content.len()
+            );
+            socket.write_all(response.as_bytes()).unwrap();
+            seen.push(token);
+        }
+        seen
+    });
+    (format!("http://{address}"), handle)
+}

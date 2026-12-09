@@ -1083,6 +1083,8 @@ mod tests {
                 model: "m".into(),
                 base_url: "http://127.0.0.1:1".into(),
                 api_key_env: None,
+                api_key_command: false,
+                credential_command: None,
                 max_history_bytes: None,
                 context_tokens: None,
                 reserve_output_tokens: None,

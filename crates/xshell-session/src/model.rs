@@ -33,7 +33,9 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 // Version 33 adds `kind`, `tokens_before` and `tokens_after` on
 // `CompactionReport`: `ExecutionEvent::HistoryCompacted` now also reports a
 // provider's compaction. Version 34 adds `history` on `AnthropicSettings`.
-pub const SESSION_PROTOCOL_VERSION: u32 = 34;
+// Version 35 adds `api_key_command` on `ModelBinding` and
+// `ExecutionEvent::CredentialRefreshed`.
+pub const SESSION_PROTOCOL_VERSION: u32 = 35;
 pub const DAEMON_PROBE_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -448,6 +450,11 @@ pub struct ModelBinding {
     pub model: String,
     pub base_url: String,
     pub api_key_env: Option<String>,
+    /// Use the credential command of the session host's own profile named
+    /// `profile_name`. The command itself never travels: a host runs only
+    /// what its own configuration names.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub api_key_command: bool,
     /// Per-model history budget, overriding `session_fabric.compaction`.
     /// Travels with the binding so a session switched to a small-context
     /// model is compacted for that model, wherever the daemon runs.
