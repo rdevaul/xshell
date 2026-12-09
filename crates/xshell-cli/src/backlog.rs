@@ -218,6 +218,8 @@ fn render_events<'a>(
                     ExecutionEvent::HistoryCompacted { report } => {
                         writeln!(output, "{}", format_compaction(report))?;
                     }
+                    // Routine, and nothing the conversation shows.
+                    ExecutionEvent::CredentialRefreshed { .. } => {}
                     ExecutionEvent::SubagentStarted { agent, task, tools } => {
                         renderer.finish(&mut output)?;
                         writeln!(output, "{}", format_subagent_started(agent, task, tools))?;

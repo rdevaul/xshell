@@ -34,6 +34,7 @@ fn model(name: &str) -> ModelBinding {
         model: "qwen3:8b".into(),
         base_url: "http://127.0.0.1:11434".into(),
         api_key_env: None,
+        api_key_command: false,
         max_history_bytes: None,
         context_tokens: None,
         reserve_output_tokens: None,
@@ -1384,6 +1385,7 @@ fn f3_sigterm_cancels_agent_tool_process_group_before_exit() {
                 model: "fake-model".into(),
                 base_url,
                 api_key_env: None,
+                api_key_command: false,
                 max_history_bytes: None,
                 context_tokens: None,
                 reserve_output_tokens: None,
@@ -1642,6 +1644,7 @@ fn attached_and_viewed_images_reach_the_model_re_encoded_and_bounded() {
         model: "fake-model".into(),
         base_url: base_url.clone(),
         api_key_env: None,
+        api_key_command: false,
         max_history_bytes: None,
         context_tokens: None,
         reserve_output_tokens: None,
@@ -1818,6 +1821,7 @@ fn a_vision_model_is_shown_the_sessions_stored_images() {
         model: "fake-model".into(),
         base_url: base_url.clone(),
         api_key_env: None,
+        api_key_command: false,
         max_history_bytes: None,
         context_tokens: None,
         reserve_output_tokens: None,
@@ -2069,6 +2073,7 @@ fn agent_turn_waits_for_remote_approval_then_continues() {
                 model: "fake-model".into(),
                 base_url,
                 api_key_env: None,
+                api_key_command: false,
                 max_history_bytes: None,
                 context_tokens: None,
                 reserve_output_tokens: None,
@@ -2230,6 +2235,7 @@ fn f9_tool_call_from_an_unfinished_stream_never_runs() {
                 model: "fake-model".into(),
                 base_url,
                 api_key_env: None,
+                api_key_command: false,
                 max_history_bytes: None,
                 context_tokens: None,
                 reserve_output_tokens: None,
@@ -2334,6 +2340,7 @@ fn subagent_approval_round_trips_through_the_daemon_under_its_scoped_id() {
                 model: "fake-model".into(),
                 base_url,
                 api_key_env: None,
+                api_key_command: false,
                 max_history_bytes: None,
                 context_tokens: None,
                 reserve_output_tokens: None,
@@ -2477,6 +2484,7 @@ fn f1_failed_agent_effect_survives_durable_session_reload() {
                     model: "fake-model".into(),
                     base_url,
                     api_key_env: None,
+                    api_key_command: false,
                     max_history_bytes: None,
                     context_tokens: None,
                     reserve_output_tokens: None,
@@ -2897,6 +2905,7 @@ fn daemon_clamps_client_approval_to_its_configured_ceiling() {
                 model: "fake-model".into(),
                 base_url,
                 api_key_env: None,
+                api_key_command: false,
                 max_history_bytes: None,
                 context_tokens: None,
                 reserve_output_tokens: None,
@@ -3123,6 +3132,7 @@ fn h3_audit_records_turn_authority_and_what_decided_each_call() {
                 model: "fake-model".into(),
                 base_url,
                 api_key_env: None,
+                api_key_command: false,
                 max_history_bytes: None,
                 context_tokens: None,
                 reserve_output_tokens: None,
@@ -3839,6 +3849,7 @@ fn daemon_clamps_requested_limits_to_its_ceiling_and_enforces_them() {
                 model: "fake-model".into(),
                 base_url,
                 api_key_env: None,
+                api_key_command: false,
                 max_history_bytes: None,
                 context_tokens: None,
                 reserve_output_tokens: None,
@@ -3953,6 +3964,7 @@ fn f23_binding(base_url: &str, api_key_env: Option<&str>) -> ModelBinding {
         model: "fake-model".into(),
         base_url: base_url.into(),
         api_key_env: api_key_env.map(str::to_owned),
+        api_key_command: false,
         max_history_bytes: None,
         context_tokens: None,
         reserve_output_tokens: None,
@@ -4075,6 +4087,108 @@ base_url = \"{configured_url}\"\napi_key_env = \"F23_ROUTED_KEY\"\n"
     );
 }
 
+#[test]
+fn a_profile_credential_command_is_run_by_the_daemon_and_refreshed_on_a_401() {
+    let temporary = TempDir::new().unwrap();
+    // Prints token-1, token-2, ... on successive runs. The endpoint accepts
+    // only token-2, so the first request is rejected and the daemon must
+    // run the command again.
+    let counter = temporary.path().join("runs");
+    let script = format!(
+        "n=$(cat {0} 2>/dev/null || echo 0); n=$((n + 1)); echo $n > {0}; echo token-$n",
+        counter.display()
+    );
+    let (base_url, model_server) =
+        common::serve_sse_checking_bearer("token-2", 2, sse_text("done"));
+    let config = format!(
+        "[models.gateway]\nprovider = \"openai\"\nmodel = \"fake-model\"\n\
+base_url = \"{base_url}\"\napi_key_command = [\"/bin/sh\", \"-c\", {}]\n",
+        serde_json::to_string(&script).unwrap()
+    );
+    let (_daemon, socket) = f23_daemon(&temporary, &config);
+    let mut client = connect_when_ready(&socket);
+    let binding = |base_url: &str, profile: &str| ModelBinding {
+        profile_name: Some(profile.into()),
+        api_key_command: true,
+        ..f23_binding(base_url, None)
+    };
+    let creation = |name: &str, model: ModelBinding| SessionCreation {
+        name: name.into(),
+        model,
+        cwd: temporary.path().into(),
+        persistence: PersistenceMode::Durable,
+        visibility: Visibility::Fabric,
+        history: vec![ChatMessage::system("test")],
+        tools: Default::default(),
+        shell: Default::default(),
+    };
+
+    // The command runs only for its own profile and endpoint.
+    for refused in [
+        binding("http://127.0.0.1:9/v1", "gateway"),
+        binding(&base_url, "other"),
+    ] {
+        let error = client
+            .create(creation("refused", refused))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("credential command"), "{error}");
+        assert!(
+            !error.contains("/bin/sh") && !error.contains("token-"),
+            "{error}"
+        );
+    }
+    assert!(
+        !counter.exists(),
+        "a refused binding must not run the command"
+    );
+
+    let session = client
+        .create(creation("gateway", binding(&base_url, "gateway")))
+        .unwrap();
+    let session_id = session.descriptor.id.clone();
+    client
+        .submit(
+            session_id.clone(),
+            TurnInput::Agent {
+                message: "hello".into(),
+                images: Vec::new(),
+            },
+            ApprovalPolicy::Ask,
+        )
+        .unwrap();
+    let mut after = 0;
+    let mut refreshes = Vec::new();
+    let mut completed = false;
+    for _ in 0..100 {
+        let batch = client.events(session_id.clone(), after, 500).unwrap();
+        for record in batch.events {
+            after = record.sequence;
+            match record.event {
+                SessionEventKind::Execution {
+                    event: ExecutionEvent::CredentialRefreshed { profile, reason },
+                } => refreshes.push((profile, reason)),
+                SessionEventKind::TurnFailed { message, .. } => panic!("turn failed: {message}"),
+                SessionEventKind::TurnCompleted => completed = true,
+                _ => {}
+            }
+        }
+        if completed {
+            break;
+        }
+    }
+    assert!(completed, "the turn did not complete");
+    assert_eq!(model_server.join().unwrap(), ["token-1", "token-2"]);
+    assert_eq!(
+        refreshes,
+        [
+            ("gateway".to_owned(), "initial".to_owned()),
+            ("gateway".to_owned(), "rejected".to_owned())
+        ]
+    );
+    assert_eq!(std::fs::read_to_string(&counter).unwrap().trim(), "2");
+}
+
 /// Whether `pid` is still a child of `parent`, a zombie or not.
 #[cfg(target_os = "linux")]
 fn is_child_of(pid: i32, parent: u32) -> bool {
@@ -4130,6 +4244,7 @@ fn f30_adopted_orphans_are_reaped() {
                 model: "fake-model".into(),
                 base_url,
                 api_key_env: None,
+                api_key_command: false,
                 max_history_bytes: None,
                 context_tokens: None,
                 reserve_output_tokens: None,

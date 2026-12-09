@@ -202,6 +202,32 @@ effort = "high"
 max_output_tokens = 64000
 ```
 
+A gateway that issues short-lived tokens needs `api_key_command` instead of
+`api_key_env`: a program, with its arguments, whose standard output is the
+credential.
+
+```toml
+[models.gateway]
+provider = "anthropic"
+model = "claude-opus-5-5"
+base_url = "https://gateway.example.net/anthropic"
+auth = "bearer"
+api_key_command = ["/usr/local/bin/gateway-token", "--audience", "models"]
+api_key_command_env = ["GATEWAY_BOOTSTRAP"]   # variables the command also receives
+api_key_ttl = "5m"                            # the default
+```
+
+- xshell runs the command without a shell, with a small fixed environment
+  (PATH, HOME and the like) plus the variables `api_key_command_env` names.
+  It allows 30 seconds and 16 KiB of output.
+- The credential is kept in memory for `api_key_ttl`, then the command runs
+  again. It also runs again, once, when the endpoint answers 401.
+- Each run that produces a new credential is a `credential_refreshed` audit
+  record, which names the profile and never the credential.
+- In a daemon-backed session the command is `xshelld`'s own: a client can only
+  name the profile, and `xshelld` runs the command its own configuration gives
+  that profile, for that profile's provider and `base_url` only.
+
 Within xshell, `//model list` shows configured profiles and `//model NAME`
 switches the active session to a fresh conversation. Clearing history on a
 model switch prevents context supplied to one provider from silently crossing

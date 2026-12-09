@@ -13,12 +13,21 @@ pub(crate) fn build_adapter(
     active: &ActiveModel,
     include_credentials: bool,
 ) -> Result<Box<dyn AgentAdapter>> {
+    if include_credentials && active.api_key_command && active.credential_command.is_none() {
+        bail!(
+            "this model's credential comes from a command configured on its session host, so \
+it can only be used through that host"
+        );
+    }
     build_execution_adapter(&AdapterConfig {
         provider: active.provider.as_str().into(),
         model: active.model.clone(),
         base_url: active.base_url.clone(),
         api_key_env: include_credentials
             .then(|| active.api_key_env.clone())
+            .flatten(),
+        api_key_command: include_credentials
+            .then(|| active.credential_command.clone())
             .flatten(),
         vision: active.vision,
         anthropic: active.anthropic.clone(),
@@ -141,6 +150,7 @@ pub(crate) fn print_model(active: &ActiveModel, daemon_owned: bool) {
         let credential_status = match active.api_key_env.as_deref() {
             Some(variable) if env::var_os(variable).is_some() => "set",
             Some(_) => "missing",
+            None if active.api_key_command => "from the profile's command",
             None => "not configured",
         };
         println!("credentials: {credential_status}");

@@ -1088,6 +1088,13 @@ fn handle_execution(
                 json!({"event": "history_compacted", "report": report}),
             ));
         }
+        ExecutionEvent::CredentialRefreshed { profile, reason } => {
+            output.event(tagged(json!({
+                "event": "credential_refreshed",
+                "profile": profile,
+                "reason": reason,
+            })));
+        }
         ExecutionEvent::SubagentStarted {
             agent: child,
             task,

@@ -738,6 +738,10 @@ on its model profile to attach images"
                         model: model.model.clone(),
                         base_url: model.base_url.clone(),
                         api_key_env: model.api_key_env.clone(),
+                        // This host's own command for the binding's
+                        // profile; `check_model_binding` just confirmed
+                        // the profile, provider and endpoint.
+                        api_key_command: self.inner.policy.credential_routes.command(model),
                         vision: model.vision,
                         anthropic: model.anthropic.clone(),
                     })?;
@@ -1204,6 +1208,12 @@ impl DaemonObserver {
             ExecutionEvent::TurnAborted => {}
             ExecutionEvent::HistoryCompacted { report } => {
                 self.audit(crate::audit_compaction(report))
+            }
+            ExecutionEvent::CredentialRefreshed { profile, reason } => {
+                self.audit(AuditEvent::CredentialRefreshed {
+                    profile: profile.clone(),
+                    reason: reason.clone(),
+                })
             }
             ExecutionEvent::SubagentStarted { agent, task, tools } => {
                 self.audit(AuditEvent::SubagentStarted {

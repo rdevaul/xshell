@@ -825,7 +825,16 @@ is ignored), and `api_key_env`. `OPENAI_API_KEY` with
 default for `--provider openai`. Any other binding with a credential is
 refused when a session is created, when an update changes its binding, and
 when an agent turn starts; the error names no variable. A binding without a
-credential may name any endpoint. Consequences:
+credential may name any endpoint.
+
+A profile may take its credential from a command instead (`api_key_command`,
+with `api_key_command_env` and `api_key_ttl`). The binding then carries only
+`api_key_command: true` and the profile's name, never the command. The daemon
+accepts it only when its own configuration has a profile of that name with an
+`api_key_command` and the same provider and `base_url`, and it runs its own
+command, outside every approval and sandbox that applies to agent commands.
+One credential is cached per profile for the daemon's life and shared by every
+session that uses the profile. Consequences:
 
 - A remote host must list each keyed profile used on it in its own
   configuration; the controller's profiles do not authorize anything there.

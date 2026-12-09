@@ -1,10 +1,12 @@
+use crate::credential::Credentials;
 use crate::images::{Laid, lay_out};
-use crate::{AgentAdapter, stream_lines};
+use crate::{AgentAdapter, CredentialRefreshed, CredentialSource, stream_lines};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use xshell_core::{
     AdapterError, AgentDescriptor, AgentEvent, AssistantResponse, ChatRequest, TokenUsage,
     ToolCall, ToolDefinition,
@@ -14,7 +16,7 @@ pub struct OpenAiCompatibleAdapter {
     client: Client,
     base_url: String,
     model: String,
-    api_key: Option<String>,
+    credentials: Credentials,
     vision: bool,
 }
 
@@ -28,9 +30,16 @@ impl OpenAiCompatibleAdapter {
             client: crate::http_client(),
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             model: model.into(),
-            api_key,
+            credentials: Credentials::fixed(api_key),
             vision: false,
         }
+    }
+
+    /// Take the credential from `source` instead of a fixed key, so it can
+    /// be replaced when it expires or the endpoint rejects it.
+    pub fn with_credential_source(mut self, source: Arc<dyn CredentialSource>) -> Self {
+        self.credentials = Credentials::source(source);
+        self
     }
 
     /// Send images to the model as image parts. Without this, images are
@@ -233,6 +242,10 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
         self.vision
     }
 
+    fn take_credential_refreshes(&mut self) -> Vec<CredentialRefreshed> {
+        self.credentials.take_refreshed()
+    }
+
     async fn chat_stream(
         &mut self,
         request: ChatRequest,
@@ -249,17 +262,36 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
                 function,
             })
             .collect();
-        let mut builder = self.client.post(self.endpoint()).json(&OpenAiRequest {
+        let body = OpenAiRequest {
             model: &self.model,
             messages,
             tools,
             stream: true,
-        });
-        if let Some(api_key) = &self.api_key {
+        };
+        if self.credentials.is_some() {
             crate::check_credential_endpoint(&self.base_url)?;
-            builder = builder.bearer_auth(api_key);
         }
-        let response = crate::send_with_retry(builder).await?;
+        let mut credential = self.credentials.current().await?;
+        let mut replaced = false;
+        let response = loop {
+            let mut builder = self.client.post(self.endpoint()).json(&body);
+            if let Some(credential) = &credential {
+                builder = builder.bearer_auth(credential);
+            }
+            let response = crate::send_with_retry(builder).await?;
+            // A rejected credential is replaced once, if its source has
+            // another; a second 401 is the endpoint's answer.
+            if response.status().as_u16() == 401
+                && !replaced
+                && let Some(rejected) = &credential
+                && let Some(next) = self.credentials.after_rejection(rejected).await?
+            {
+                credential = Some(next);
+                replaced = true;
+                continue;
+            }
+            break response;
+        };
 
         let mut content = String::new();
         let mut reasoning = String::new();

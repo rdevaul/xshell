@@ -180,7 +180,8 @@ fn run(args: Args, tools: Arc<ToolRegistry>, context: Option<ContextSource>) -> 
         audit: audit_config,
         models,
     } = load_config(config_path.as_deref())?;
-    let credential_routes = CredentialRoutes::from_profiles(&models);
+    let credential_routes = CredentialRoutes::from_profiles(&models)
+        .context("invalid model profile in the session host's configuration")?;
     // Service management must stay usable on a host whose state directory does
     // not exist yet — installing the service is what creates it — so this runs
     // before the directory is required, with a best-effort socket path used

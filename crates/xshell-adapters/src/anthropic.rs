@@ -8,13 +8,15 @@
 //! commands (P4) and the engine's append-only history mode (the rest of P6)
 //! come later.
 
+use crate::credential::Credentials;
 use crate::images::{Laid, lay_out};
-use crate::{AgentAdapter, stream_lines};
+use crate::{AgentAdapter, CredentialRefreshed, CredentialSource, stream_lines};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 use xshell_core::{
     AdapterError, AgentDescriptor, AgentEvent, AnthropicSettings, AssistantResponse, ChatMessage,
@@ -289,7 +291,7 @@ pub struct AnthropicAdapter {
     client: Client,
     base_url: String,
     model: String,
-    api_key: Option<String>,
+    credentials: Credentials,
     vision: bool,
     options: AnthropicOptions,
 }
@@ -304,7 +306,7 @@ impl AnthropicAdapter {
             client: crate::http_client(),
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             model: model.into(),
-            api_key,
+            credentials: Credentials::fixed(api_key),
             vision: false,
             options: AnthropicOptions::default(),
         }
@@ -314,6 +316,13 @@ impl AnthropicAdapter {
     /// replaced by text placeholders.
     pub fn with_vision(mut self, vision: bool) -> Self {
         self.vision = vision;
+        self
+    }
+
+    /// Take the credential from `source` instead of a fixed key, so it can
+    /// be replaced when it expires or the endpoint rejects it.
+    pub fn with_credential_source(mut self, source: Arc<dyn CredentialSource>) -> Self {
+        self.credentials = Credentials::source(source);
         self
     }
 
@@ -411,7 +420,11 @@ impl AnthropicAdapter {
         betas
     }
 
-    fn request(&self, body: &Value) -> Result<reqwest::RequestBuilder, AdapterError> {
+    fn request(
+        &self,
+        body: &Value,
+        credential: Option<&str>,
+    ) -> Result<reqwest::RequestBuilder, AdapterError> {
         let mut builder = self
             .client
             .post(self.endpoint())
@@ -422,11 +435,11 @@ impl AnthropicAdapter {
         if self.options.send_betas && !betas.is_empty() {
             builder = builder.header("anthropic-beta", betas.join(","));
         }
-        if let Some(api_key) = &self.api_key {
+        if let Some(credential) = credential {
             crate::check_credential_endpoint(&self.base_url)?;
             builder = match self.options.auth {
-                AnthropicAuth::ApiKey => builder.header("x-api-key", api_key),
-                AnthropicAuth::Bearer => builder.bearer_auth(api_key),
+                AnthropicAuth::ApiKey => builder.header("x-api-key", credential),
+                AnthropicAuth::Bearer => builder.bearer_auth(credential),
             };
         }
         Ok(builder)
@@ -1310,6 +1323,10 @@ impl AgentAdapter for AnthropicAdapter {
         self.options.append_only
     }
 
+    fn take_credential_refreshes(&mut self) -> Vec<CredentialRefreshed> {
+        self.credentials.take_refreshed()
+    }
+
     async fn chat_stream(
         &mut self,
         request: ChatRequest,
@@ -1318,9 +1335,26 @@ impl AgentAdapter for AnthropicAdapter {
         let body = self.body(&request);
         let mut attempt = 0;
         let mut waited = Duration::ZERO;
+        if self.credentials.is_some() {
+            crate::check_credential_endpoint(&self.base_url)?;
+        }
+        let mut credential = self.credentials.current().await?;
+        let mut replaced = false;
         let response = loop {
-            let response = crate::send_with_retry(self.request(&body)?).await?;
+            let request = self.request(&body, credential.as_deref())?;
+            let response = crate::send_with_retry(request).await?;
             let status = response.status().as_u16();
+            // A rejected credential is replaced once, if its source has
+            // another; a second 401 is the endpoint's answer.
+            if status == 401
+                && !replaced
+                && let Some(rejected) = &credential
+                && let Some(next) = self.credentials.after_rejection(rejected).await?
+            {
+                credential = Some(next);
+                replaced = true;
+                continue;
+            }
             if !retryable_status(status) || attempt >= MAX_STATUS_RETRIES {
                 break response;
             }

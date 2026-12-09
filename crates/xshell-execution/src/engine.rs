@@ -10,10 +10,10 @@ use crate::tools::{
     Preparation, ToolRef, execute_prepared, execute_view_image, gate, prepare_call, truncate,
 };
 use crate::{
-    AmbientRunner, ApprovalRules, CallFacts, CompactionConfig, CompactionReport, Compactor,
-    DecisionBasis, GateReason, PolicyDecision, SensitivePaths, SessionImages, ShellRunner, Tool,
-    ToolAccess, ToolApproval, ToolSet, TurnContext, default_decision, drop_tool_payloads,
-    estimate_history_tokens, history_bytes,
+    AmbientRunner, ApprovalRules, CallFacts, CommandCredential, CompactionConfig, CompactionReport,
+    Compactor, DecisionBasis, GateReason, PolicyDecision, SensitivePaths, SessionImages,
+    ShellRunner, Tool, ToolAccess, ToolApproval, ToolSet, TurnContext, default_decision,
+    drop_tool_payloads, estimate_history_tokens, history_bytes,
 };
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -30,7 +30,8 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::Notify;
 use xshell_adapters::{
-    AgentAdapter, AnthropicAdapter, AnthropicOptions, OllamaAdapter, OpenAiCompatibleAdapter,
+    AgentAdapter, AnthropicAdapter, AnthropicOptions, CredentialSource, OllamaAdapter,
+    OpenAiCompatibleAdapter,
 };
 use xshell_core::{
     AdapterError, AgentEvent, AssistantResponse, ChatMessage, ChatRequest, DEFAULT_SYSTEM_PROMPT,
@@ -279,6 +280,15 @@ pub enum ExecutionEvent {
     HistoryCompacted {
         report: CompactionReport,
     },
+    /// The session host ran a model profile's credential command and got a
+    /// new credential. `reason` is `initial`, `expired` (the profile's
+    /// `api_key_ttl` passed) or `rejected` (the endpoint answered 401).
+    /// Emitted after the provider request that needed it, whether or not
+    /// that request succeeded. Never carries the credential.
+    CredentialRefreshed {
+        profile: String,
+        reason: String,
+    },
     /// A `delegate_task` call started a subagent. Its events follow wrapped in
     /// [`ExecutionEvent::Subagent`] until the matching `SubagentFinished`.
     SubagentStarted {
@@ -333,6 +343,9 @@ pub struct AdapterConfig {
     pub model: String,
     pub base_url: String,
     pub api_key_env: Option<String>,
+    /// A command that supplies the credential, instead of `api_key_env`.
+    /// Only ever this process's own configuration: a client cannot set it.
+    pub api_key_command: Option<Arc<CommandCredential>>,
     /// Whether the model takes images. Without it, images are sent as text
     /// placeholders.
     pub vision: bool,
@@ -397,36 +410,52 @@ pub fn build_adapter(config: &AdapterConfig) -> Result<Box<dyn AgentAdapter>> {
     if let Some(variable) = &config.api_key_env {
         crate::protect_credential_variable(variable);
     }
+    if config.api_key_env.is_some() && config.api_key_command.is_some() {
+        bail!("a model has either a credential variable or a credential command, not both");
+    }
+    let command = config
+        .api_key_command
+        .clone()
+        .map(|command| command as Arc<dyn CredentialSource>);
+    // Refuse before the credential is even read; the adapter checks again
+    // before every request that carries it.
+    let sends_credential = config.api_key_env.is_some() || command.is_some();
     let adapter: Box<dyn AgentAdapter> = match config.provider.as_str() {
         "ollama" => {
+            if command.is_some() {
+                bail!("the ollama provider sends no credential, so it takes no credential command");
+            }
             Box::new(OllamaAdapter::new(&config.base_url, &config.model).with_vision(config.vision))
         }
         "openai" => {
-            // Refuse before the credential is even read; the adapter checks
-            // again before every request that carries it.
-            if config.api_key_env.is_some() {
+            if sends_credential {
                 xshell_adapters::check_credential_endpoint(&config.base_url)?;
             }
-            Box::new(
-                OpenAiCompatibleAdapter::new(
-                    &config.base_url,
-                    &config.model,
-                    resolve_api_key(config)?,
-                )
-                .with_vision(config.vision),
+            let adapter = OpenAiCompatibleAdapter::new(
+                &config.base_url,
+                &config.model,
+                resolve_api_key(config)?,
             )
+            .with_vision(config.vision);
+            Box::new(match command {
+                Some(command) => adapter.with_credential_source(command),
+                None => adapter,
+            })
         }
         "anthropic" => {
             let options = AnthropicOptions::from_settings(&config.anthropic)
                 .map_err(|error| anyhow::anyhow!("invalid Anthropic settings: {error}"))?;
-            if config.api_key_env.is_some() {
+            if sends_credential {
                 xshell_adapters::check_credential_endpoint(&config.base_url)?;
             }
-            Box::new(
+            let adapter =
                 AnthropicAdapter::new(&config.base_url, &config.model, resolve_api_key(config)?)
                     .with_vision(config.vision)
-                    .with_options(options),
-            )
+                    .with_options(options);
+            Box::new(match command {
+                Some(command) => adapter.with_credential_source(command),
+                None => adapter,
+            })
         }
         provider => bail!("unsupported agent provider {provider:?}"),
     };
@@ -819,6 +848,12 @@ pub async fn run_agent_turn_with_budget(
                 () = budget.expired() => ProviderOutcome::Expired,
             }
         };
+        for refreshed in agent.take_credential_refreshes() {
+            observer.emit(ExecutionEvent::CredentialRefreshed {
+                profile: refreshed.profile,
+                reason: refreshed.reason.as_str().to_owned(),
+            });
+        }
         let response = match outcome {
             ProviderOutcome::Response(response) => *response,
             ProviderOutcome::Cancelled => {
@@ -2045,6 +2080,32 @@ mod tests {
         }
     }
 
+    /// `A`, reporting one credential refresh with each response.
+    struct Refreshing<A>(A, Vec<xshell_adapters::CredentialRefreshed>);
+
+    #[async_trait]
+    impl<A: AgentAdapter> AgentAdapter for Refreshing<A> {
+        fn descriptor(&self) -> AgentDescriptor {
+            self.0.descriptor()
+        }
+
+        fn take_credential_refreshes(&mut self) -> Vec<xshell_adapters::CredentialRefreshed> {
+            std::mem::take(&mut self.1)
+        }
+
+        async fn chat_stream(
+            &mut self,
+            request: ChatRequest,
+            events: &mut (dyn FnMut(AgentEvent) + Send),
+        ) -> Result<AssistantResponse, AdapterError> {
+            self.1.push(xshell_adapters::CredentialRefreshed {
+                profile: "gateway".into(),
+                reason: xshell_adapters::RefreshReason::Rejected,
+            });
+            self.0.chat_stream(request, events).await
+        }
+    }
+
     /// Records every event and answers approvals from a script.
     struct RecordingObserver {
         events: Vec<ExecutionEvent>,
@@ -2103,6 +2164,7 @@ mod tests {
                 ExecutionEvent::ToolResult { .. } => "result",
                 ExecutionEvent::TurnAborted => "aborted",
                 ExecutionEvent::HistoryCompacted { .. } => "compacted",
+                ExecutionEvent::CredentialRefreshed { .. } => "credential_refreshed",
                 ExecutionEvent::AutoContinued { .. } => "continued",
                 ExecutionEvent::WaitingForJobs { .. } => "waiting",
                 ExecutionEvent::SubagentStarted { .. } => "subagent_started",
@@ -4558,6 +4620,47 @@ the agent returned an invalid response: invalid arguments for tool {F16_INJECTIO
         assert_well_formed(&history);
         assert_eq!(history[0].content, "record");
         assert_eq!(history[0].role, xshell_core::MessageRole::System);
+    }
+
+    #[tokio::test]
+    async fn a_credential_refresh_is_reported_before_the_response_it_served() {
+        let temporary = TempDir::new().unwrap();
+        let mut adapter = Refreshing(
+            ScriptedAdapter {
+                responses: VecDeque::from([answer("done")]),
+                requests: Vec::new(),
+            },
+            Vec::new(),
+        );
+        let mut observer = scripted_observer();
+        let mut history = vec![ChatMessage::system("sys")];
+        run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &TurnPolicy::new(ApprovalPolicy::Auto),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+        let refreshed = observer
+            .events
+            .iter()
+            .position(|event| {
+                *event
+                    == ExecutionEvent::CredentialRefreshed {
+                        profile: "gateway".into(),
+                        reason: "rejected".into(),
+                    }
+            })
+            .expect("no credential_refreshed event");
+        let response = observer
+            .events
+            .iter()
+            .position(|event| matches!(event, ExecutionEvent::AgentResponse { .. }))
+            .unwrap();
+        assert!(refreshed < response);
     }
 
     #[tokio::test]

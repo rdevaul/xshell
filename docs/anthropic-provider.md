@@ -431,6 +431,9 @@ A profile names one credential source:
 | `api_key_env = "NAME"` | As today: read once from the session host's environment |
 | `api_key_command = ["argv", ...]` | Run on the session host. Its standard output, trimmed, is the credential. Run again on expiry or when the endpoint rejects the credential |
 
+A profile has at most one of the two. `api_key_command` works for every provider that sends a
+credential, so an OpenAI-compatible gateway can use it too.
+
 `api_key_command` exists for gateways that issue short-lived tokens, such as the one CADbakeoff's
 cells use. Claude Code's `apiKeyHelper` does the same job.
 
@@ -440,20 +443,20 @@ A client never supplies a command. If it could, it would be asking the daemon to
 outside every approval and sandbox.
 
 - `api_key_command` is read only from the session host's own `[models.NAME]` profiles.
-- A client's `ModelBinding` refers to the profile by name. `CredentialRoutes`
-  (`xshell-session/src/credentials.rs`) gains a fourth route kind,
-  `(provider, base_url, profile)`. It accepts a binding only if the daemon has that profile with
-  the same provider and endpoint.
+- A client's `ModelBinding` refers to the profile by name and sets `api_key_command: true`.
+  `CredentialRoutes` (`xshell-session/src/credentials.rs`) has a second route kind,
+  `(profile, provider, base_url)`. It accepts a binding only if the daemon has that profile with
+  an `api_key_command` and the same provider and endpoint.
 - The binding never carries the argv. The error message names neither the argv nor the profile's
   credential, as today.
 
 ### 6.3 Running it
 
 - **Process.** The argv runs directly, never through a shell, with a minimal environment: the F18
-  allowlist plus any `api_key_command_env` names the profile lists. stdin is null, and stdout is
-  capped at 16 KiB.
+  allowlist plus any `api_key_command_env` names the profile lists. stdin and stderr are null,
+  and stdout is capped at 16 KiB. The output must be one line of text.
 - **Time limit.** 30 s. A failure fails the model request with a fixed message that includes the
-  exit status, never the output.
+  exit status, never the output or the argv.
 - **Outside the agent's containment.** It is the session host's own credential process, so
   contained shell commands ([shell sandbox](shell-sandbox.md), proposed in #167) never apply to
   it. It is never visible to agent tools. It is also separate from that design's named secrets,
@@ -461,9 +464,34 @@ outside every approval and sandbox.
   could later supply those secrets too.
 - **Cache.** The credential is cached in memory. It is refreshed after `api_key_ttl` (default 5
   min, matching Claude Code's helper default), and once on a 401 before the request fails.
-- **Protection.** The value is registered with `protect_credential_variable`'s mechanism. That
-  keeps it out of every shell environment and out of every error message and record.
+- **Protection.** The value is never in an environment variable, so no shell can inherit it.
+  The variables `api_key_command_env` names are registered with `protect_credential_variable`,
+  which keeps them out of every shell xshell starts.
 - **Audit.** A refresh is an audit event, `credential_refreshed`: the profile, never the value.
+
+### 6.5 As built (P4)
+
+- **Where the code is.** `CommandCredential` (`xshell-execution/src/credential_command.rs`) runs
+  the command and holds the cache. The adapters take it through the `CredentialSource` trait
+  (`xshell-adapters/src/credential.rs`) and do the 401 retry.
+- **One cache per profile per process.** The daemon makes one `CommandCredential` per profile at
+  startup, so sessions share the credential and requests that arrive together wait for one run.
+  A daemon with an invalid `api_key_command` profile does not start.
+- **The 401 retry.** After a 401 the adapter asks the source for another credential and sends
+  the request once more. A second 401 fails the request. If the command prints the credential
+  that was just rejected, the request is not sent again.
+- **Events.** `credential_refreshed` carries `profile` and `reason` (`initial`, `expired` or
+  `rejected`). It is an execution event (session protocol 35), a headless event, and an audit
+  record (format 14, audit protocol 15). It is emitted after the provider request that needed
+  the credential, before that request's `agent_response`.
+- **A command line `--api-key-env` replaces the profile's command.** A model that a session host
+  supplied to a client keeps `api_key_command: true` but has no command on the client, so it runs
+  only through that host.
+- **Not built.** The command cannot return an expiry time: the lifetime is `api_key_ttl` alone.
+  A failed command is not retried within a request. Nothing limits how often a command that keeps
+  returning rejected credentials is run, beyond once per rejected request.
+- **Not checked live.** The tests use a local HTTP server that answers 401; no run against a real
+  gateway has been made.
 
 ### 6.4 Headers
 
@@ -619,7 +647,7 @@ limits = "cad"
 | P1 (done) | `provider = "anthropic"`: request mapping, streaming, `stop_reason` mapping, images, `api_key_env`, both auth headers, `api_version`, effort and thinking settings, error classes and retry. Session protocol and `CredentialRoutes` accept the provider | 4–6 days |
 | P2 (done) | `provider_blocks` in core, session files and protocol; thinking replay; tool-id rewrite and history repair | 2–3 days |
 | P3 (done) | Usage: `TokenUsage`, sums per turn, `result.usage.tokens`, audit record | 1–2 days |
-| P4 | `api_key_command` with TTL and 401 refresh; daemon-only route; audit event | 2–3 days |
+| P4 (done) | `api_key_command` with TTL and 401 refresh; daemon-only route; audit event | 2–3 days |
 | P5 (done) | Caching: breakpoints, stability tests, `cache_ttl`, zero-read warning | 1–2 days |
 | P6 (done, except the turn context) | Append-only history: compaction mode, server compaction or tool-result clearing, per-turn context as a turn-scoped system message, live conformance test | 4–6 days |
 

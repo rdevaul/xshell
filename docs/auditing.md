@@ -338,6 +338,7 @@ it:
 | 12 | 11 | `turn_context` events |
 | 13 | 12 | `usage` on `agent_response` |
 | 14 | 13 | `kind`, `tokens_before` and `tokens_after` on `history_compacted`, for a provider's compaction; `compactions` in `usage` |
+| 15 | 14 | `credential_refreshed` events: a model profile's credential command produced a new credential (`profile`, and `reason`: `initial`, `expired` or `rejected`) |
 
 Image records hold the hash, media type, dimensions, byte length, and label,
 never the image bytes. Upgrade and restart `xshell-auditd` together with

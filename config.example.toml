@@ -122,6 +122,19 @@ provider = "openai"
 model = "YOUR_OPENAI_MODEL"
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
+
+# A gateway that issues short-lived tokens: instead of api_key_env, name a
+# program whose standard output is the credential. It runs without a shell,
+# with PATH, HOME and the like plus the variables api_key_command_env lists.
+# The credential is reused for api_key_ttl, and fetched again after a 401.
+# [models.gateway]
+# provider = "openai"
+# model = "YOUR_GATEWAY_MODEL"
+# base_url = "https://gateway.example.net/v1"
+# api_key_command = ["/usr/local/bin/gateway-token", "--audience", "models"]
+# api_key_command_env = ["GATEWAY_BOOTSTRAP"]
+# api_key_ttl = "5m"
+
 # The local session service is opt-in while the fabric is under development.
 # Start it with: xshelld --config ~/.config/xshell/config.toml
 # When socket and state_directory are omitted, xshell uses $XDG_STATE_HOME or

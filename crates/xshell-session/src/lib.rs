@@ -28,7 +28,9 @@ pub use containment::{
     IsolatedShell, MinimumContainment, SecretSource, ShellBounds, ShellContainment, ShellNetwork,
 };
 pub use control_token::{control_token_path, read_token, tokens_match, write_new_token};
-pub use credentials::{ConfiguredModel, CredentialRoutes, default_model_base_url};
+pub use credentials::{
+    ConfiguredModel, CredentialRoutes, credential_command_spec, default_model_base_url,
+};
 pub use execution::{ContextSource, DaemonPolicy, ExecutionCoordinator};
 pub use model::{
     AccessMode, AgentTurnPhase, ApprovalReply, AttachmentRole, CapacityExhausted,

@@ -518,6 +518,7 @@ mod tests {
                 model: "test".into(),
                 base_url: "http://localhost".into(),
                 api_key_env: None,
+                api_key_command: false,
                 max_history_bytes: None,
                 context_tokens: None,
                 reserve_output_tokens: None,

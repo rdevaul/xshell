@@ -1,4 +1,5 @@
 mod anthropic;
+mod credential;
 mod images;
 mod ollama;
 mod openai;
@@ -9,6 +10,7 @@ use std::time::Duration;
 use xshell_core::{AdapterError, AgentDescriptor, AgentEvent, AssistantResponse, ChatRequest};
 
 pub use anthropic::{AnthropicAdapter, AnthropicAuth, AnthropicOptions, CacheTtl};
+pub use credential::{CredentialRefreshed, CredentialSource, IssuedCredential, RefreshReason};
 pub use ollama::OllamaAdapter;
 pub use openai::OpenAiCompatibleAdapter;
 
@@ -189,6 +191,12 @@ pub trait AgentAdapter: Send {
     /// shrinking the history and retrying.
     fn append_only_history(&self) -> bool {
         false
+    }
+
+    /// The credential refreshes since the last call: each time this
+    /// adapter's credential source obtained a new credential for it.
+    fn take_credential_refreshes(&mut self) -> Vec<CredentialRefreshed> {
+        Vec::new()
     }
 
     async fn chat_stream(
@@ -528,8 +536,72 @@ mod test_support {
         request
     }
 
+    /// Serve `connections` requests, one per connection: `body` to a
+    /// request whose credential is `accepted`, and a 401 to any other.
+    /// Returns the credential each request carried, from `authorization` or
+    /// `x-api-key`.
+    pub fn serve_checking_credential(
+        accepted: &'static str,
+        connections: usize,
+        body: String,
+    ) -> (String, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let mut seen = Vec::new();
+            // A caller that sends fewer requests than expected must fail its
+            // assertion on what was seen, not wait here for ever.
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while seen.len() < connections {
+                let mut socket = match listener.accept() {
+                    Ok((socket, _)) => socket,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                socket.set_nonblocking(false).unwrap();
+                let (headers, _) = read_request_parts(&mut socket);
+                let credential = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        matches!(
+                            name.to_ascii_lowercase().as_str(),
+                            "authorization" | "x-api-key"
+                        )
+                        .then(|| value.trim().trim_start_matches("Bearer ").to_owned())
+                    })
+                    .unwrap_or_default();
+                let response = if credential == accepted {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let error = r#"{"error":{"message":"expired token"}}"#;
+                    format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}",
+                        error.len()
+                    )
+                };
+                socket.write_all(response.as_bytes()).unwrap();
+                seen.push(credential);
+            }
+            seen
+        });
+        (format!("http://{address}"), handle)
+    }
+
     /// Read one HTTP request and return its body.
     fn read_request(socket: &mut TcpStream) -> String {
+        read_request_parts(socket).1
+    }
+
+    /// Read one HTTP request and return its header block and its body.
+    fn read_request_parts(socket: &mut TcpStream) -> (String, String) {
         let mut request = Vec::new();
         let mut buffer = [0_u8; 4096];
         let header_end = loop {
@@ -539,7 +611,7 @@ mod test_support {
                 break index + 4;
             }
         };
-        let headers = String::from_utf8_lossy(&request[..header_end]);
+        let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
         let content_length = headers
             .lines()
             .find_map(|line| {
@@ -553,7 +625,185 @@ mod test_support {
             let count = socket.read(&mut buffer).unwrap();
             request.extend_from_slice(&buffer[..count]);
         }
-        String::from_utf8(request[header_end..header_end + content_length].to_vec()).unwrap()
+        let body =
+            String::from_utf8(request[header_end..header_end + content_length].to_vec()).unwrap();
+        (headers, body)
+    }
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::test_support::serve_checking_credential;
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use xshell_core::ChatMessage;
+
+    /// Issues `token-1`, then `token-2` and so on after each rejection, up
+    /// to `last`.
+    struct Rotating {
+        issued: Mutex<u32>,
+        last: u32,
+    }
+
+    impl Rotating {
+        fn new(last: u32) -> Arc<Self> {
+            Arc::new(Self {
+                issued: Mutex::new(0),
+                last,
+            })
+        }
+
+        fn issue(&self, reason: RefreshReason) -> IssuedCredential {
+            let mut issued = self.issued.lock().unwrap();
+            *issued += 1;
+            IssuedCredential {
+                value: format!("token-{issued}"),
+                refreshed: Some(CredentialRefreshed {
+                    profile: "gateway".into(),
+                    reason,
+                }),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CredentialSource for Rotating {
+        async fn current(&self) -> Result<IssuedCredential, AdapterError> {
+            let issued = *self.issued.lock().unwrap();
+            if issued == 0 {
+                return Ok(self.issue(RefreshReason::Initial));
+            }
+            Ok(IssuedCredential {
+                value: format!("token-{issued}"),
+                refreshed: None,
+            })
+        }
+
+        async fn after_rejection(
+            &self,
+            _rejected: &str,
+        ) -> Result<Option<IssuedCredential>, AdapterError> {
+            if *self.issued.lock().unwrap() >= self.last {
+                return Ok(None);
+            }
+            Ok(Some(self.issue(RefreshReason::Rejected)))
+        }
+    }
+
+    fn request() -> ChatRequest {
+        ChatRequest::new(vec![ChatMessage::user("hello")], Vec::new())
+    }
+
+    const OPENAI_BODY: &str =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+
+    fn anthropic_body() -> String {
+        [
+            r#"{"type":"message_start","message":{"id":"m","model":"m","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect()
+    }
+
+    fn reasons(adapter: &mut dyn AgentAdapter) -> Vec<RefreshReason> {
+        adapter
+            .take_credential_refreshes()
+            .into_iter()
+            .map(|refreshed| refreshed.reason)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_rejected_credential_is_replaced_and_the_request_sent_again() {
+        // OpenAI-compatible: a bearer token.
+        let (base_url, server) = serve_checking_credential("token-2", 2, OPENAI_BODY.into());
+        let mut adapter = OpenAiCompatibleAdapter::new(base_url, "m", None)
+            .with_credential_source(Rotating::new(2));
+        let response = adapter.chat_stream(request(), &mut |_| {}).await.unwrap();
+        assert_eq!(response.content, "ok");
+        assert_eq!(server.join().unwrap(), ["token-1", "token-2"]);
+        assert_eq!(
+            reasons(&mut adapter),
+            [RefreshReason::Initial, RefreshReason::Rejected]
+        );
+        assert!(reasons(&mut adapter).is_empty(), "reported once");
+
+        // Anthropic: the x-api-key header by default.
+        let (base_url, server) = serve_checking_credential("token-2", 2, anthropic_body());
+        let mut adapter =
+            AnthropicAdapter::new(base_url, "m", None).with_credential_source(Rotating::new(2));
+        let response = adapter.chat_stream(request(), &mut |_| {}).await.unwrap();
+        assert_eq!(response.content, "ok");
+        assert_eq!(server.join().unwrap(), ["token-1", "token-2"]);
+        assert_eq!(
+            reasons(&mut adapter),
+            [RefreshReason::Initial, RefreshReason::Rejected]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_rejection_fails_the_request() {
+        // The endpoint accepts neither credential. One replacement, then
+        // the 401 is the answer: exactly two requests.
+        let (base_url, server) = serve_checking_credential("other", 2, OPENAI_BODY.into());
+        let mut adapter = OpenAiCompatibleAdapter::new(base_url, "m", None)
+            .with_credential_source(Rotating::new(5));
+        let error = adapter
+            .chat_stream(request(), &mut |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, AdapterError::Http { status: 401, .. }),
+            "{error}"
+        );
+        assert_eq!(server.join().unwrap(), ["token-1", "token-2"]);
+
+        let (base_url, server) = serve_checking_credential("other", 2, anthropic_body());
+        let mut adapter =
+            AnthropicAdapter::new(base_url, "m", None).with_credential_source(Rotating::new(5));
+        let error = adapter
+            .chat_stream(request(), &mut |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, AdapterError::Http { status: 401, .. }),
+            "{error}"
+        );
+        assert_eq!(server.join().unwrap(), ["token-1", "token-2"]);
+    }
+
+    #[tokio::test]
+    async fn a_fixed_key_or_a_source_with_nothing_newer_is_not_retried() {
+        let (base_url, server) = serve_checking_credential("other", 1, OPENAI_BODY.into());
+        let mut adapter = OpenAiCompatibleAdapter::new(base_url, "m", Some("fixed".into()));
+        let error = adapter
+            .chat_stream(request(), &mut |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, AdapterError::Http { status: 401, .. }),
+            "{error}"
+        );
+        assert_eq!(server.join().unwrap(), ["fixed"]);
+
+        let (base_url, server) = serve_checking_credential("other", 1, anthropic_body());
+        let mut adapter =
+            AnthropicAdapter::new(base_url, "m", None).with_credential_source(Rotating::new(1));
+        let error = adapter
+            .chat_stream(request(), &mut |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, AdapterError::Http { status: 401, .. }),
+            "{error}"
+        );
+        assert_eq!(server.join().unwrap(), ["token-1"]);
     }
 }
 
