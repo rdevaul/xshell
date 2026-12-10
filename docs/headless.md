@@ -241,6 +241,7 @@ limits, counted by the daemon across the turn and its subagents. Each
 measure has an `assurance`: `enforced` means the engine counted it and
 would have stopped the turn at the limit; `measured` means a provider
 reported it and no limit applies; `unavailable` means it is not known.
+`tokens` is `enforced`, with a `limit`, when the turn's limits set `tokens`.
 
 ```json
 "usage": {
@@ -265,6 +266,8 @@ the turn and its subagents:
   lifetime, which is billed at a higher rate.
 - `unreported_responses` appears when some responses came from a provider
   that reported no usage, so the counts miss them.
+- `limit` appears when the turn has a token limit. It applies to
+  `input + output + cache_read + cache_write`.
 
 With no report at all, `tokens` is `{"assurance": "unavailable"}`. The
 Anthropic provider always reports usage. OpenAI-compatible servers report it

@@ -34,8 +34,10 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 // `CompactionReport`: `ExecutionEvent::HistoryCompacted` now also reports a
 // provider's compaction. Version 34 adds `history` on `AnthropicSettings`.
 // Version 35 adds `api_key_command` on `ModelBinding` and
-// `ExecutionEvent::CredentialRefreshed`.
-pub const SESSION_PROTOCOL_VERSION: u32 = 35;
+// `ExecutionEvent::CredentialRefreshed`. Version 36 adds `tokens` on
+// `TurnLimits`, `limit` on `TokenMeasure`, and the `auto` value of
+// `cache_ttl` on `AnthropicSettings`.
+pub const SESSION_PROTOCOL_VERSION: u32 = 36;
 pub const DAEMON_PROBE_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

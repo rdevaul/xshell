@@ -434,6 +434,11 @@ pub struct ChatRequest {
     /// one with prompt caching can send it after the stable prompt, so a new
     /// context does not invalidate the cached prefix before it.
     pub context: Option<String>,
+    /// How long ago the previous response of this turn ended, or `None` for
+    /// the turn's first request. It is the time the tools, approvals and
+    /// background jobs between the two requests took. A provider whose
+    /// prompt cache expires can use it to choose a longer lifetime.
+    pub idle_before: Option<std::time::Duration>,
 }
 
 impl ChatRequest {
@@ -444,6 +449,7 @@ impl ChatRequest {
             tools,
             images: ImageBytes::new(),
             context: None,
+            idle_before: None,
         }
     }
 

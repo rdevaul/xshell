@@ -782,6 +782,9 @@ pub async fn run_agent_turn_with_budget(
     let mut observed_tool_activity = false;
     let mut auto_continues = 0;
     let mut overflow_retry_used = false;
+    // When the previous response of this turn ended, for
+    // [`ChatRequest::idle_before`].
+    let mut last_response_at: Option<std::time::Instant> = None;
 
     loop {
         if let Err(exhausted) = budget.charge_provider_request() {
@@ -841,6 +844,7 @@ pub async fn run_agent_turn_with_budget(
                         messages: request_messages,
                         tools: tools.clone(),
                         context: policy.context.as_ref().map(|context| context.text().to_owned()),
+                        idle_before: last_response_at.map(|at| at.elapsed()),
                     },
                     &mut emit,
                 ) => ProviderOutcome::Response(Box::new(response)),
@@ -848,6 +852,9 @@ pub async fn run_agent_turn_with_budget(
                 () = budget.expired() => ProviderOutcome::Expired,
             }
         };
+        if matches!(&outcome, ProviderOutcome::Response(response) if response.is_ok()) {
+            last_response_at = Some(std::time::Instant::now());
+        }
         for refreshed in agent.take_credential_refreshes() {
             observer.emit(ExecutionEvent::CredentialRefreshed {
                 profile: refreshed.profile,
@@ -2821,6 +2828,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn token_budget_stops_the_turn_after_the_response_that_crosses_it() {
+        let temporary = TempDir::new().unwrap();
+        let usage = |output| {
+            Some(xshell_core::TokenUsage {
+                input: 40,
+                output,
+                ..Default::default()
+            })
+        };
+        let mut adapter = listing_responses(3, 1);
+        // 50 tokens, then 60 more: the second response crosses 100.
+        adapter.responses[0].usage = usage(10);
+        adapter.responses[1].usage = usage(20);
+        adapter.responses[2].usage = usage(10);
+        let mut observer = recording_observer([]);
+        let mut history = Vec::new();
+        let policy = TurnPolicy::new(ApprovalPolicy::Auto).with_limits(TurnLimits {
+            tokens: Some(100),
+            ..TurnLimits::default()
+        });
+        let budget = TurnBudget::new(policy.limits);
+        let error = run_agent_turn_with_budget(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &policy,
+            &budget,
+            &mut observer,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(exhaustion(&error), BudgetExhausted::Tokens(100));
+        assert_eq!(adapter.requests.len(), 2, "no request after the limit");
+        // The first response's call ran. The crossing response is kept and
+        // its call is answered with a refusal.
+        let results = tool_results(&observer.events);
+        assert_eq!(results.len(), 2);
+        assert!(!results[0].1.starts_with("tool error"));
+        assert!(
+            results[1].1.contains("exhausted its budget of 100 tokens"),
+            "{}",
+            results[1].1
+        );
+        assert_tool_results_complete(&history);
+        let tokens = budget.usage().tokens;
+        assert_eq!((tokens.input, tokens.output), (Some(80), Some(30)));
+        assert_eq!(tokens.limit, Some(100));
+    }
+
+    #[tokio::test]
+    async fn a_token_budget_stops_a_turn_whose_model_reports_no_usage() {
+        let temporary = TempDir::new().unwrap();
+        // The scripted responses carry no usage.
+        let mut adapter = listing_responses(2, 1);
+        let mut observer = recording_observer([]);
+        let mut history = Vec::new();
+        let error = run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &TurnPolicy::new(ApprovalPolicy::Auto).with_limits(TurnLimits {
+                tokens: Some(100),
+                ..TurnLimits::default()
+            }),
+            &mut observer,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(exhaustion(&error), BudgetExhausted::TokensUnreported(100));
+        assert_eq!(adapter.requests.len(), 1);
+        assert_tool_results_complete(&history);
+    }
+
+    #[tokio::test]
     async fn tool_call_budget_spans_responses_and_answers_every_call() {
         let temporary = TempDir::new().unwrap();
         let mut adapter = listing_responses(3, 2);
@@ -4661,6 +4745,34 @@ the agent returned an invalid response: invalid arguments for tool {F16_INJECTIO
             .position(|event| matches!(event, ExecutionEvent::AgentResponse { .. }))
             .unwrap();
         assert!(refreshed < response);
+    }
+
+    #[tokio::test]
+    async fn a_request_carries_the_time_since_the_previous_response() {
+        let temporary = TempDir::new().unwrap();
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([calls(vec![shell_call("a", "sleep 0.3")]), answer("done")]),
+            requests: Vec::new(),
+        };
+        let mut observer = scripted_observer();
+        let mut history = vec![ChatMessage::system("sys")];
+        run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &TurnPolicy::new(ApprovalPolicy::Auto),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(adapter.requests.len(), 2);
+        assert_eq!(adapter.requests[0].idle_before, None, "the first request");
+        let idle = adapter.requests[1].idle_before.expect("the second request");
+        assert!(
+            idle >= Duration::from_millis(300) && idle < Duration::from_secs(30),
+            "the pause covers the tool that ran: {idle:?}"
+        );
     }
 
     #[tokio::test]

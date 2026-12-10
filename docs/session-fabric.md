@@ -427,6 +427,24 @@ with an execution record. The tool output limit (`tool_output_bytes`, in
 bytes) counts each tool result as it is returned; the result that crosses it
 is kept, and the turn stops at its next provider request or tool call.
 
+The token limit (`tokens`) is off unless a profile or the daemon's ceiling
+sets it:
+
+- **What it counts:** the tokens the providers report for every response of
+  the turn and its subagents: `input + output + cache_read + cache_write`.
+  Cached input counts in full, so a long tool loop adds its whole prompt on
+  every request.
+- **When it stops the turn:** at the next provider request or tool call after
+  the response that reaches it. That response is kept and the tool calls it
+  asked for are refused. A request is never cut short, so a turn overruns by
+  at most one response.
+- **A response with no usage** stops the turn, because the limit could not be
+  enforced. The Anthropic provider always reports usage; an OpenAI-compatible
+  server reports it only when it sends a `usage` object in the stream, and the
+  Ollama provider never does.
+- **The ceiling:** a `tokens` value in `[session_fabric.max_limits]` applies
+  to every turn, including one that asked for no limit.
+
 ## Shell commands: lifetime and environment
 
 `run_shell` (model-authored) and captured `$` commands (user-typed, outside
