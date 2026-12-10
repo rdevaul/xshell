@@ -48,6 +48,19 @@ pub struct TurnLimits {
     /// over every agent in the turn. The result that crosses it is kept;
     /// the turn then stops at its next provider request or tool call.
     pub tool_output_bytes: usize,
+    /// Tokens the turn's providers may report, summed over every response
+    /// and every agent in the turn: input, output, and input read from or
+    /// written to a prompt cache. `None` is no limit, which is the default.
+    ///
+    /// - The response that crosses it is kept; the turn then stops at its
+    ///   next provider request or tool call.
+    /// - A request is not cut short, so a turn overruns by at most one
+    ///   response.
+    /// - It counts what providers report. With a limit set, a response that
+    ///   reports no usage stops the turn, since the limit could not be
+    ///   enforced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
 }
 
 /// One mebibyte, for the byte limits below.
@@ -63,6 +76,7 @@ impl Default for TurnLimits {
             shell_timeout: Duration::from_secs(60),
             auto_continues: 2,
             tool_output_bytes: 8 * MIB,
+            tokens: None,
         }
     }
 }
@@ -80,6 +94,7 @@ impl TurnLimits {
             shell_timeout: Duration::from_secs(30 * 60),
             auto_continues: 50,
             tool_output_bytes: 128 * MIB,
+            tokens: None,
         }
     }
 
@@ -105,6 +120,12 @@ impl TurnLimits {
             shell_timeout: self.shell_timeout.min(ceiling.shell_timeout),
             auto_continues: self.auto_continues.min(ceiling.auto_continues),
             tool_output_bytes: self.tool_output_bytes.min(ceiling.tool_output_bytes),
+            // No limit is the highest: a ceiling with a token limit gives
+            // one to a turn that asked for none.
+            tokens: match (self.tokens, ceiling.tokens) {
+                (Some(tokens), Some(ceiling)) => Some(tokens.min(ceiling)),
+                (tokens, ceiling) => tokens.or(ceiling),
+            },
         };
         (clamped, clamped != self)
     }
@@ -123,6 +144,9 @@ impl TurnLimits {
                 bail!("{name} must be at least 1");
             }
         }
+        if self.tokens == Some(0) {
+            bail!("tokens must be at least 1; leave it out for no limit");
+        }
         for (name, value) in [
             ("wall_time", self.wall_time),
             ("shell_timeout", self.shell_timeout),
@@ -139,9 +163,13 @@ impl TurnLimits {
 
     /// One line describing the limits, for status output.
     pub fn summary(&self) -> String {
+        let tokens = match self.tokens {
+            Some(tokens) => format!("{tokens} tokens"),
+            None => "no token limit".to_owned(),
+        };
         format!(
             "{} provider requests, {} tool calls ({} per response), {} wall time, \
-{} shell timeout, {} automatic continuations, {} of tool output",
+{} shell timeout, {} automatic continuations, {} of tool output, {tokens}",
             self.provider_requests,
             self.tool_calls,
             self.tool_calls_per_response,
@@ -181,6 +209,10 @@ pub struct LimitSettings {
     pub auto_continues: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_output_bytes: Option<usize>,
+    /// A token limit. A profile cannot remove a limit its base has; the
+    /// built-in profiles have none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
 }
 
 impl LimitSettings {
@@ -197,6 +229,7 @@ impl LimitSettings {
             shell_timeout: self.shell_timeout.unwrap_or(base.shell_timeout),
             auto_continues: self.auto_continues.unwrap_or(base.auto_continues),
             tool_output_bytes: self.tool_output_bytes.unwrap_or(base.tool_output_bytes),
+            tokens: self.tokens.or(base.tokens),
         };
         limits.validate()?;
         Ok(limits)
@@ -285,6 +318,14 @@ pub enum BudgetExhausted {
     WallTime(Duration),
     #[error("agent turn exhausted its budget of {} of tool output", format_bytes(*.0))]
     ToolOutputBytes(usize),
+    #[error("agent turn exhausted its budget of {0} tokens")]
+    Tokens(u64),
+    /// A token limit is set and a response reported no usage.
+    #[error(
+        "agent turn has a budget of {0} tokens, and a model response reported no usage to \
+count against it"
+    )]
+    TokensUnreported(u64),
 }
 
 /// The shared, consumable form of [`TurnLimits`] for one root turn. Clones
@@ -368,6 +409,7 @@ impl TurnBudget {
     pub fn charge_provider_request(&self) -> Result<(), BudgetExhausted> {
         self.check_time()?;
         self.check_output()?;
+        self.check_tokens()?;
         charge(
             &self.0.provider_requests,
             self.0.limits.provider_requests,
@@ -379,6 +421,7 @@ impl TurnBudget {
     pub fn charge_tool_call(&self) -> Result<(), BudgetExhausted> {
         self.check_time()?;
         self.check_output()?;
+        self.check_tokens()?;
         charge(
             &self.0.tool_calls,
             self.0.limits.tool_calls,
@@ -415,6 +458,24 @@ impl TurnBudget {
         }
     }
 
+    fn check_tokens(&self) -> Result<(), BudgetExhausted> {
+        let Some(limit) = self.0.limits.tokens else {
+            return Ok(());
+        };
+        let tally = self
+            .0
+            .tokens
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if tally.unreported > 0 {
+            Err(BudgetExhausted::TokensUnreported(limit))
+        } else if counted_tokens(&tally.total) >= limit {
+            Err(BudgetExhausted::Tokens(limit))
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn tool_output_bytes_used(&self) -> usize {
         self.0.tool_output_bytes.load(Ordering::Acquire)
     }
@@ -441,10 +502,15 @@ impl TurnBudget {
             .tokens
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let limit = self.0.limits.tokens;
         if tally.reported == 0 {
-            return TokenMeasure::default();
+            return TokenMeasure {
+                limit,
+                ..TokenMeasure::default()
+            };
         }
         TokenMeasure {
+            limit,
             input: Some(tally.total.input),
             output: Some(tally.total.output),
             cache_read: Some(tally.total.cache_read),
@@ -452,7 +518,11 @@ impl TurnBudget {
             cache_write_1h: Some(tally.total.cache_write_1h).filter(|tokens| *tokens > 0),
             compactions: Some(tally.total.compactions).filter(|count| *count > 0),
             unreported_responses: Some(tally.unreported).filter(|count| *count > 0),
-            assurance: Assurance::Measured,
+            assurance: if limit.is_some() {
+                Assurance::Enforced
+            } else {
+                Assurance::Measured
+            },
         }
     }
 
@@ -490,7 +560,7 @@ pub struct TurnUsage {
     pub tool_output_bytes: UsageMeasure,
     pub wall_time_ms: UsageMeasure,
     /// Tokens the providers reported, summed over the turn and its
-    /// subagents. Measured, never enforced: no limit applies to them.
+    /// subagents. Enforced when the limits set `tokens`, measured otherwise.
     #[serde(default)]
     pub tokens: TokenMeasure,
 }
@@ -517,6 +587,10 @@ pub struct TokenMeasure {
     /// them. Absent when every response reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreported_responses: Option<u64>,
+    /// The turn's token limit, when it has one. It applies to `input +
+    /// output + cache_read + cache_write`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
     pub assurance: Assurance,
 }
 
@@ -530,6 +604,7 @@ impl Default for TokenMeasure {
             cache_write_1h: None,
             compactions: None,
             unreported_responses: None,
+            limit: None,
             assurance: Assurance::Unavailable,
         }
     }
@@ -565,6 +640,16 @@ pub enum Assurance {
     Measured,
     /// Not known.
     Unavailable,
+}
+
+/// The tokens a limit counts: the whole prompt of each response, cached or
+/// not, and its output. `cache_write_1h` is already part of `cache_write`.
+fn counted_tokens(usage: &TokenUsage) -> u64 {
+    usage
+        .input
+        .saturating_add(usage.output)
+        .saturating_add(usage.cache_read)
+        .saturating_add(usage.cache_write)
 }
 
 fn duration_ms(duration: Duration) -> u64 {
@@ -760,6 +845,109 @@ mod tests {
         assert_eq!(budget.provider_requests_used(), 0);
     }
 
+    fn token_limited(tokens: u64) -> TurnBudget {
+        TurnBudget::new(TurnLimits {
+            tokens: Some(tokens),
+            ..TurnLimits::default()
+        })
+    }
+
+    fn reported(input: u64, output: u64, cache_read: u64, cache_write: u64) -> TokenUsage {
+        TokenUsage {
+            input,
+            output,
+            cache_read,
+            cache_write,
+            // Part of `cache_write`, so it must not be counted again.
+            cache_write_1h: cache_write,
+            compactions: 0,
+        }
+    }
+
+    #[test]
+    fn a_token_limit_stops_the_turn_once_reported_tokens_reach_it() {
+        let budget = token_limited(100);
+        assert_eq!(budget.charge_provider_request(), Ok(()));
+        // Every kind of token counts: 10 + 20 + 30 + 39 = 99.
+        budget.record_tokens(Some(reported(10, 20, 30, 39)));
+        assert_eq!(budget.charge_provider_request(), Ok(()));
+        assert_eq!(budget.charge_tool_call(), Ok(()));
+        budget.record_tokens(Some(reported(0, 1, 0, 0)));
+        assert_eq!(
+            budget.charge_provider_request(),
+            Err(BudgetExhausted::Tokens(100))
+        );
+        assert_eq!(budget.charge_tool_call(), Err(BudgetExhausted::Tokens(100)));
+        assert_eq!(
+            serde_json::to_value(budget.usage().tokens).unwrap(),
+            serde_json::json!({
+                "input": 10, "output": 21, "cache_read": 30, "cache_write": 39,
+                "cache_write_1h": 39, "limit": 100, "assurance": "enforced",
+            })
+        );
+    }
+
+    #[test]
+    fn a_token_limit_refuses_to_continue_past_a_response_with_no_usage() {
+        let budget = token_limited(100);
+        budget.record_tokens(None);
+        assert_eq!(
+            budget.charge_provider_request(),
+            Err(BudgetExhausted::TokensUnreported(100))
+        );
+        // With no limit, an unreported response changes nothing.
+        let unlimited = TurnBudget::new(TurnLimits::default());
+        unlimited.record_tokens(None);
+        unlimited.record_tokens(Some(reported(u64::MAX, u64::MAX, 0, 0)));
+        assert_eq!(unlimited.charge_provider_request(), Ok(()));
+        // Before any response the limit is shown, with nothing measured.
+        assert_eq!(
+            serde_json::to_value(token_limited(7).usage().tokens).unwrap(),
+            serde_json::json!({"limit": 7, "assurance": "unavailable"})
+        );
+    }
+
+    #[test]
+    fn a_token_limit_is_optional_validated_and_clamped() {
+        // The built-in profiles have none, and it is left out on the wire.
+        let json = serde_json::to_value(TurnLimits::default()).unwrap();
+        assert!(json.get("tokens").is_none(), "{json}");
+        let back: TurnLimits = serde_json::from_value(json).unwrap();
+        assert_eq!(back.tokens, None);
+
+        let settings: LimitSettings = serde_json::from_str(r#"{"tokens": 5000000}"#).unwrap();
+        let limits = settings.apply_to(TurnLimits::default()).unwrap();
+        assert_eq!(limits.tokens, Some(5_000_000));
+        assert!(limits.summary().ends_with(", 5000000 tokens"));
+        assert!(
+            TurnLimits::default()
+                .summary()
+                .ends_with(", no token limit")
+        );
+        let zero: LimitSettings = serde_json::from_str(r#"{"tokens": 0}"#).unwrap();
+        assert!(zero.apply_to(TurnLimits::default()).is_err());
+
+        let with = |tokens| TurnLimits {
+            tokens,
+            ..TurnLimits::default()
+        };
+        for (asked, ceiling, expected, lowered) in [
+            (None, None, None, false),
+            (Some(10), None, Some(10), false),
+            (Some(10), Some(20), Some(10), false),
+            (Some(30), Some(20), Some(20), true),
+            // A ceiling with a limit gives one to a turn that asked for none.
+            (None, Some(20), Some(20), true),
+        ] {
+            let (clamped, was_lowered) = with(asked).clamp_to(with(ceiling));
+            assert_eq!(
+                (clamped.tokens, was_lowered),
+                (expected, lowered),
+                "{asked:?} under {ceiling:?}"
+            );
+        }
+    }
+
     #[test]
     fn exhaustion_messages_name_the_limit() {
         assert_eq!(
@@ -773,6 +961,10 @@ mod tests {
         assert_eq!(
             BudgetExhausted::ToolCalls(128).to_string(),
             "agent turn exhausted its budget of 128 tool calls"
+        );
+        assert_eq!(
+            BudgetExhausted::Tokens(5_000_000).to_string(),
+            "agent turn exhausted its budget of 5000000 tokens"
         );
     }
 

@@ -76,6 +76,10 @@ ack_timeout_ms = 5000
 # profile, or `limits` below (checked in that order). A table named after a
 # built-in profile overrides only the fields it sets; any other name defines a
 # new profile that starts from `default`. Durations take s, m, h, or d.
+# Neither built-in profile limits tokens. `tokens = N` stops a turn once its
+# models have reported N tokens (input, output, cache reads and cache writes,
+# subagents included). With it set, a response that reports no usage also
+# stops the turn, so do not set it for a provider that reports none.
 # [agent]
 # limits = "default"
 #
@@ -85,6 +89,7 @@ ack_timeout_ms = 5000
 # [agent.limit_profiles.cad-render]
 # shell_timeout = "45m"
 # tool_calls = 1000
+# tokens = 20000000
 
 [models.local-qwen]
 provider = "ollama"

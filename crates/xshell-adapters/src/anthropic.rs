@@ -123,12 +123,30 @@ pub enum CacheTtl {
     /// Survives longer pauses, such as a slow tool, at twice the write
     /// price.
     OneHour,
+    /// Five minutes until a pause between two requests of a turn reaches
+    /// [`LONG_PAUSE`], then one hour for the rest of the turn: a turn that
+    /// ran one slow tool is likely to run another.
+    Auto,
 }
 
+/// The pause between two requests of a turn from which
+/// [`CacheTtl::Auto`] asks for the one-hour lifetime. It is under five
+/// minutes because a pause this long says the next may outlast the entry.
+pub const LONG_PAUSE: Duration = Duration::from_secs(4 * 60);
+
 impl CacheTtl {
+    /// The lifetime to ask for, given whether the turn has had a long pause.
+    fn resolved(self, long_pause: bool) -> Self {
+        match self {
+            Self::Auto if long_pause => Self::OneHour,
+            Self::Auto => Self::FiveMinutes,
+            fixed => fixed,
+        }
+    }
+
     fn marker(self) -> Value {
         match self {
-            Self::FiveMinutes => json!({"type": "ephemeral"}),
+            Self::FiveMinutes | Self::Auto => json!({"type": "ephemeral"}),
             Self::OneHour => json!({"type": "ephemeral", "ttl": "1h"}),
         }
     }
@@ -184,10 +202,11 @@ reject \"disabled\" and budget_tokens"
         let cache_ttl = match settings.cache_ttl.as_deref() {
             None | Some("5m") => Some(CacheTtl::FiveMinutes),
             Some("1h") => Some(CacheTtl::OneHour),
+            Some("auto") => Some(CacheTtl::Auto),
             Some("off") => None,
             Some(other) => {
                 return Err(format!(
-                    "cache_ttl {other:?} is not \"5m\", \"1h\" or \"off\""
+                    "cache_ttl {other:?} is not \"5m\", \"1h\", \"auto\" or \"off\""
                 ));
             }
         };
@@ -294,6 +313,10 @@ pub struct AnthropicAdapter {
     credentials: Credentials,
     vision: bool,
     options: AnthropicOptions,
+    /// Whether a request of this adapter followed a pause of
+    /// [`LONG_PAUSE`] or more. The daemon builds an adapter for each turn,
+    /// so this is per turn there.
+    long_pause: bool,
 }
 
 impl AnthropicAdapter {
@@ -309,6 +332,7 @@ impl AnthropicAdapter {
             credentials: Credentials::fixed(api_key),
             vision: false,
             options: AnthropicOptions::default(),
+            long_pause: false,
         }
     }
 
@@ -335,6 +359,13 @@ impl AnthropicAdapter {
         match self.base_url.strip_suffix("/v1") {
             Some(root) => format!("{root}/v1/messages"),
             None => format!("{}/v1/messages", self.base_url),
+        }
+    }
+
+    /// Remember a long pause before `request`, for [`CacheTtl::Auto`].
+    fn note_pause(&mut self, request: &ChatRequest) {
+        if request.idle_before.is_some_and(|idle| idle >= LONG_PAUSE) {
+            self.long_pause = true;
         }
     }
 
@@ -373,7 +404,7 @@ impl AnthropicAdapter {
             body["output_config"] = json!({"effort": effort});
         }
         if let Some(ttl) = self.options.cache_ttl {
-            place_cache_markers(&mut body, ttl);
+            place_cache_markers(&mut body, ttl.resolved(self.long_pause));
         }
         // The turn's context goes after the marked system prompt, so a new
         // context costs one uncached block, not the tools and system prompt.
@@ -1332,6 +1363,7 @@ impl AgentAdapter for AnthropicAdapter {
         request: ChatRequest,
         events: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<AssistantResponse, AdapterError> {
+        self.note_pause(&request);
         let body = self.body(&request);
         let mut attempt = 0;
         let mut waited = Duration::ZERO;
@@ -2012,6 +2044,79 @@ mod tests {
             body["tools"][1]["cache_control"],
             json!({"type": "ephemeral", "ttl": "1h"})
         );
+    }
+
+    /// The lifetimes of the markers in `body`, one per marker.
+    fn marker_lifetimes(body: &Value) -> Vec<&str> {
+        markers(body)
+            .iter()
+            .map(|pointer| {
+                body.pointer(&format!("{pointer}/cache_control/ttl"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("5m")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_auto_lifetime_is_an_hour_from_the_first_long_pause_on() {
+        let mut adapter = AnthropicAdapter::new("https://api.anthropic.com", "m", None)
+            .with_options(AnthropicOptions {
+                cache_ttl: Some(CacheTtl::Auto),
+                ..AnthropicOptions::default()
+            });
+        let mut send = |idle: Option<Duration>| {
+            let mut request = ChatRequest::new(tool_loop(2), vec![tool("a")]);
+            request.idle_before = idle;
+            adapter.note_pause(&request);
+            adapter.body(&request)
+        };
+        for (idle, expected) in [
+            (None, "5m"),
+            (Some(Duration::from_secs(20)), "5m"),
+            (Some(LONG_PAUSE - Duration::from_secs(1)), "5m"),
+            (Some(LONG_PAUSE), "1h"),
+            // Stays at an hour: later entries must not be shorter-lived
+            // than the turn's next slow tool.
+            (Some(Duration::from_secs(2)), "1h"),
+            (None, "1h"),
+        ] {
+            let body = send(idle);
+            assert_eq!(marker_lifetimes(&body), [expected; 4], "after {idle:?}");
+        }
+    }
+
+    #[test]
+    fn every_cache_ttl_setting_is_read() {
+        for (setting, expected) in [
+            (None, Some(CacheTtl::FiveMinutes)),
+            (Some("5m"), Some(CacheTtl::FiveMinutes)),
+            (Some("1h"), Some(CacheTtl::OneHour)),
+            (Some("auto"), Some(CacheTtl::Auto)),
+            (Some("off"), None),
+        ] {
+            let options = AnthropicOptions::from_settings(&AnthropicSettings {
+                cache_ttl: setting.map(str::to_owned),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(options.cache_ttl, expected, "{setting:?}");
+        }
+    }
+
+    #[test]
+    fn a_fixed_lifetime_ignores_pauses() {
+        for (ttl, expected) in [(CacheTtl::FiveMinutes, "5m"), (CacheTtl::OneHour, "1h")] {
+            let mut adapter = AnthropicAdapter::new("https://api.anthropic.com", "m", None)
+                .with_options(AnthropicOptions {
+                    cache_ttl: Some(ttl),
+                    ..AnthropicOptions::default()
+                });
+            let mut request = ChatRequest::new(tool_loop(2), vec![tool("a")]);
+            request.idle_before = Some(Duration::from_secs(3600));
+            adapter.note_pause(&request);
+            assert_eq!(marker_lifetimes(&adapter.body(&request)), [expected; 4]);
+        }
     }
 
     /// The body for `messages` with `context` as the turn's context.

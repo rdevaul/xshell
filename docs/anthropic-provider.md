@@ -523,16 +523,27 @@ request.
     `preserve_order`, so object keys are always written sorted.
   - Effort is fixed by the profile. Changing it mid-session invalidates the messages cache.
 - **TTL.** The default 5 min suits a tool loop: requests arrive seconds apart, and a 17-minute
-  shell command is what risks an expiry. With `cache_ttl = "auto"`, the adapter uses `1h`
-  whenever the previous tool call ran longer than four minutes. That costs 2× on writes, against
-  re-reading the whole prefix uncached.
+  shell command is what risks an expiry. With `cache_ttl = "auto"`, the adapter uses `1h` once
+  the pause between two requests of a turn reaches four minutes. That costs 2× on writes,
+  against re-reading the whole prefix uncached.
 - **As built (P5).**
   - All four markers are used: the last tool, the last system block, and the last block of the
     newest user message and of the user message before it. The tool marker keeps the tools cached
     when the system prompt changes, as it does when an execution record from a failed turn is
     folded into it.
-  - `cache_ttl` is `"5m"` (the default), `"1h"` or `"off"`. `"auto"` needs the engine to tell the
-    adapter how long the last tool ran, and is left for later.
+  - `cache_ttl` is `"5m"` (the default), `"1h"`, `"auto"` or `"off"`.
+  - **`"auto"`:**
+    - The engine gives each request the time since the turn's previous response ended
+      (`ChatRequest::idle_before`). That covers the tools, the approvals and the wait for
+      background jobs between the two requests.
+    - From the first pause of four minutes or more, every later request of the turn asks for
+      `1h`. It does not go back to `5m`: a turn that ran one slow tool is likely to run another,
+      and the entries written since must outlive it.
+    - The request after the first long pause has usually lost its 5-minute entry already. `auto`
+      saves the pauses that follow, not the first.
+    - It is per turn, because the daemon builds an adapter for each turn. A new turn starts at
+      `5m`, and the pause between turns is not measured.
+    - Not checked against the live API.
   - Every marker has the same lifetime, which keeps the API's rule that longer-lived entries come
     first.
   - Within one turn every request is the previous one plus new messages, which a test checks.
@@ -662,9 +673,11 @@ limits = "cad"
 
 1. **Bedrock and Vertex.** Both serve this request shape behind their own auth (SigV4, Google
    ADC). Is either worth an auth variant, or is a gateway enough?
-2. **A cost ceiling.** Usage makes a token or cost turn limit possible. Claude Code has
-   `--max-budget-usd`. Should xshell add `max_tokens` (or input plus output) to the turn budget,
-   and leave dollars to runners?
+2. **A cost ceiling.** Answered: the turn budget has an optional `tokens` limit
+   ([session fabric](session-fabric.md#turn-budget)), counting input, output, cache reads and
+   cache writes alike. Dollars are left to runners, which have the price table. Still open: the
+   OpenAI-compatible adapter does not ask servers for usage (`stream_options.include_usage`), so
+   a token limit stops a turn on a server that does not send it unasked.
 3. **Effort parity.** For a harness comparison, what effort does Claude Code send by default for
    Opus 5.5? It should be read from the gateway's request log, not assumed, and xshell's profile
    set to match.
