@@ -446,6 +446,7 @@ fn print_probe(socket: &Path) -> Result<()> {
         schema_version: DAEMON_PROBE_SCHEMA_VERSION,
         binary_version: env!("CARGO_PKG_VERSION").into(),
         supported_protocol_version: SESSION_PROTOCOL_VERSION,
+        min_supported_protocol_version: Some(crate::MIN_SESSION_PROTOCOL_VERSION),
         daemon,
     };
     serde_json::to_writer(std::io::stdout().lock(), &report)?;
@@ -959,6 +960,7 @@ fn handle_client(
     let request: ClientRequest = serde_json::from_str(&line).context("invalid open request")?;
     let ClientRequest::Open {
         protocol_version,
+        min_protocol_version,
         client_version: _,
         token,
     } = request
@@ -970,18 +972,27 @@ fn handle_client(
         )?;
         return Ok(());
     };
-    if protocol_version != SESSION_PROTOCOL_VERSION {
+    // The newest version both sides speak. A client that names no minimum
+    // speaks only the one version.
+    let client_min = min_protocol_version.unwrap_or(protocol_version);
+    let Some(negotiated) = crate::negotiate_protocol(client_min, protocol_version) else {
+        let client = if client_min == protocol_version {
+            format!("session protocol {protocol_version}")
+        } else {
+            format!("session protocols {client_min} to {protocol_version}")
+        };
         send_error(
             &mut writer,
             "protocol_version",
             &format!(
-                "client speaks session protocol {protocol_version} but this xshelld requires \
-                 {SESSION_PROTOCOL_VERSION}; xshell and xshelld are different builds — \
-                 upgrade the client or restart xshelld from the same build"
+                "client speaks {client} but this xshelld speaks {} to \
+                 {SESSION_PROTOCOL_VERSION}; xshell and xshelld are builds too far apart — \
+                 upgrade the older of the two (restart xshelld after upgrading it)",
+                crate::MIN_SESSION_PROTOCOL_VERSION
             ),
         )?;
         return Ok(());
-    }
+    };
     if peer_is_descendant {
         send_error(
             &mut writer,
@@ -1015,7 +1026,7 @@ fn handle_client(
         send(
             &mut writer,
             &ServerResponse::Opened {
-                protocol_version: SESSION_PROTOCOL_VERSION,
+                protocol_version: negotiated,
                 client_id: client_id.clone(),
                 host_id: registry.host_id().to_owned(),
                 host_alias: registry.host_alias().to_owned(),
@@ -1081,6 +1092,13 @@ fn handle_client(
             &mut attached_session,
         );
         let sent = match response {
+            // An older client gets only the events its version has.
+            Ok(ServerResponse::Events { batch }) => send(
+                &mut writer,
+                &ServerResponse::Events {
+                    batch: batch.for_protocol(negotiated),
+                },
+            ),
             Ok(response) => send(&mut writer, &response),
             Err(error) => {
                 // A spent daemon-wide budget has its own code, so a client

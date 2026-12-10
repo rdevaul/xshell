@@ -16,7 +16,7 @@ disabled.
 
 The client and daemon exchange newline-delimited JSON over a Unix-domain
 socket or an authenticated SSH stdio proxy. The first request must be `open`
-with protocol version 28 and, for anything beyond a probe, the daemon's
+with the protocol versions the client speaks and, for anything beyond a probe, the daemon's
 control token (see [Who may control the daemon](#who-may-control-the-daemon)).
 The daemon
 returns a connection-scoped client UUID and its stable host ID, host alias, and
@@ -27,10 +27,55 @@ it is omitted, `xshelld` advertises the operating-system hostname. The
 daemons nevertheless advertise the same alias, the controller appends the
 shortest distinguishing host-ID prefix (for example `Mac.lan#12ab34cd`) in
 session listings, completion, selectors, and the interactive picker.
-Protocol versions are exact rather than negotiated across incompatible
-schemas. Any protocol bump therefore requires upgrading and restarting
-`xshelld` on the controller and every connected remote host before the new CLI
-can attach. The current version is 28. Newest first:
+**Protocol versions are negotiated.** Each build speaks a range of versions,
+`MIN_SESSION_PROTOCOL_VERSION` to `SESSION_PROTOCOL_VERSION`
+(`crates/xshell-session/src/model.rs`), currently 36 to 37.
+
+- **The handshake:** `open` carries the client's newest version
+  (`protocol_version`) and its oldest (`min_protocol_version`). The daemon
+  answers with the newest version both speak, and refuses with
+  `protocol_version` when the ranges do not meet. A client that sends no
+  minimum speaks only the one version, as every client before 37 did.
+- **An older client on a newer daemon:** the daemon leaves out events the
+  agreed version does not have. Sequence numbers keep their gaps.
+- **A newer client on an older daemon:** the client refuses to send a request
+  the agreed version does not have, and says which host must be upgraded.
+- **Remote hosts:** `xshelld probe` reports the range of the installed binary.
+  The controller connects when the range meets its own, so one host can be
+  upgraded at a time.
+- **Upgrade order:** daemons first. A daemon serves clients back to its
+  minimum, and a daemon from before version 37 refuses every other version.
+- **Each PTY stream** is its own connection and agrees on a version the same
+  way.
+
+When the protocol changes, bump `SESSION_PROTOCOL_VERSION` and decide whether
+the minimum can stay:
+
+- **It can stay** when the change is a new event or a new request. Give it its
+  version in `SessionEventKind::since_protocol` or
+  `ClientRequest::since_protocol`; neither compiles until a new variant is
+  listed. A new optional field that an older peer may safely ignore needs
+  nothing.
+- **Raise the minimum to the new version** when an older peer would fail or
+  be wrong:
+  - a new value in a field both versions send, such as a new approval policy,
+    which an older peer cannot read;
+  - a field an older daemon would ignore when ignoring it is unsafe, such as a
+    limit or a credential route, unless `since_protocol` checks for it;
+  - an event a client must see to behave correctly, such as one it answers;
+  - a change in what an existing message means.
+
+Raising the minimum is what a version bump meant before 37: both sides are
+upgraded together. The audit protocol (`xshell-auditd`) is still matched
+exactly.
+
+Changes by version, newest first:
+
+- v37 adds `min_protocol_version` on `open`, and
+  `min_supported_protocol_version` on the probe report.
+- v36 adds `tokens` on the turn limits, `limit` on a turn's token usage, and
+  the `auto` value of `cache_ttl`.
+- v29 to v35 are described beside `SESSION_PROTOCOL_VERSION` in the source.
 
 - v28 adds `shell`, a session's shell containment, on session creation and
   the session descriptor ([contained shell commands](shell-sandbox.md)).
@@ -755,9 +800,9 @@ candidates again (F22, #138), so this holds for a daemon you trust. It does not 
 expand variables, or source shell startup/completion scripts.
 
 This increment requires a compatible `xshelld` to already be installed and its
-daemon to be running. Signed bootstrap installation, richer compatibility
-negotiation, reconnect backoff, and SSH connection multiplexing remain future
-work.
+daemon to be running. Its protocol range must meet the controller's (see
+[protocol versions](#current-boundary) above). Signed bootstrap installation,
+reconnect backoff, and SSH connection multiplexing remain future work.
 
 ## Protocol operations
 

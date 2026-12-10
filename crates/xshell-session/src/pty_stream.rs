@@ -1,4 +1,4 @@
-use crate::{ClientRequest, PtySize, SESSION_PROTOCOL_VERSION, ServerResponse};
+use crate::{ClientRequest, PtySize, ServerResponse};
 use anyhow::{Context, Result, bail};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -68,7 +68,7 @@ impl PtyStreamClient {
         match read_json_response(&mut &reader)? {
             ServerResponse::Opened {
                 protocol_version, ..
-            } if protocol_version == SESSION_PROTOCOL_VERSION => {}
+            } if crate::speaks_protocol(protocol_version) => {}
             response => bail!("PTY stream could not open daemon connection: {response:?}"),
         }
         send_json(
