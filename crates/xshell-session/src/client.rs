@@ -130,7 +130,11 @@ impl RemoteDaemonProbe {
         let Self::Report(report) = self else {
             return RemoteBootstrapAction::Install;
         };
-        if report.supported_protocol_version != SESSION_PROTOCOL_VERSION {
+        // The installed binary is usable when its range meets this build's.
+        let remote_min = report
+            .min_supported_protocol_version
+            .unwrap_or(report.supported_protocol_version);
+        if crate::negotiate_protocol(remote_min, report.supported_protocol_version).is_none() {
             return RemoteBootstrapAction::Upgrade {
                 binary_version: report.binary_version.clone(),
                 supported_protocol_version: report.supported_protocol_version,
@@ -139,12 +143,13 @@ impl RemoteDaemonProbe {
         match &report.daemon {
             DaemonProbeStatus::Ready {
                 protocol_version, ..
-            } if *protocol_version == SESSION_PROTOCOL_VERSION => RemoteBootstrapAction::Connect,
+            } if crate::speaks_protocol(*protocol_version) => RemoteBootstrapAction::Connect,
             DaemonProbeStatus::Ready {
                 protocol_version, ..
             } => RemoteBootstrapAction::Restart {
                 reason: format!(
-                    "running daemon speaks protocol {protocol_version}, but the installed binary supports {SESSION_PROTOCOL_VERSION}"
+                    "running daemon speaks protocol {protocol_version}, but this xshell speaks {} to {SESSION_PROTOCOL_VERSION}",
+                    crate::MIN_SESSION_PROTOCOL_VERSION
                 ),
             },
             DaemonProbeStatus::Incompatible { message, .. } => RemoteBootstrapAction::Restart {
@@ -164,6 +169,8 @@ pub struct SessionClient {
     host_id: String,
     host_alias: String,
     user: String,
+    /// The session protocol version agreed with the daemon.
+    protocol_version: u32,
     reader: BufReader<Box<dyn Read + Send>>,
     writer: Box<dyn Write + Send>,
     _transport: TransportGuard,
@@ -354,6 +361,7 @@ impl SessionClient {
             host_id: String::new(),
             host_alias: String::new(),
             user: String::new(),
+            protocol_version: SESSION_PROTOCOL_VERSION,
             reader: BufReader::new(reader),
             writer,
             _transport: transport,
@@ -370,12 +378,14 @@ impl SessionClient {
                 host_alias,
                 user,
             } => {
-                if protocol_version != SESSION_PROTOCOL_VERSION {
+                if !crate::speaks_protocol(protocol_version) {
                     bail!(
-                        "session service speaks protocol {protocol_version} but this client requires {SESSION_PROTOCOL_VERSION}; \
-                         the running xshelld is a different build than this xshell — restart xshelld from the same build"
+                        "session service chose protocol {protocol_version} but this client speaks {} to {SESSION_PROTOCOL_VERSION}; \
+                         the running xshelld and this xshell are builds too far apart — upgrade the older of the two",
+                        crate::MIN_SESSION_PROTOCOL_VERSION
                     );
                 }
+                client.protocol_version = protocol_version;
                 client.client_id = client_id;
                 client.host_id = host_id;
                 client.host_alias = host_alias;
@@ -388,6 +398,12 @@ impl SessionClient {
 
     pub fn client_id(&self) -> &str {
         &self.client_id
+    }
+
+    /// The session protocol version agreed with the daemon: the newest both
+    /// speak.
+    pub fn protocol_version(&self) -> u32 {
+        self.protocol_version
     }
 
     pub fn host_id(&self) -> &str {
@@ -697,6 +713,11 @@ impl SessionClient {
     }
 
     fn send(&mut self, request: &ClientRequest) -> Result<()> {
+        check_request_protocol(
+            request.since_protocol(),
+            self.protocol_version,
+            &self.host_alias,
+        )?;
         serde_json::to_writer(&mut self.writer, request)?;
         self.writer.write_all(b"\n")?;
         self.writer.flush().context("cannot flush session request")
@@ -705,6 +726,19 @@ impl SessionClient {
     fn receive(&mut self) -> Result<ServerResponse> {
         receive_response(&mut self.reader)
     }
+}
+
+/// Refuse a request that needs session protocol `needed` when the daemon
+/// agreed to `agreed`. Sending it would get an error at best; at worst an
+/// older daemon would read the part it knows and ignore the rest.
+fn check_request_protocol(needed: u32, agreed: u32, host_alias: &str) -> Result<()> {
+    if needed > agreed {
+        bail!(
+            "this needs session protocol {needed}, but xshelld on {host_alias} speaks {agreed}; \
+             upgrade and restart xshelld there"
+        );
+    }
+    Ok(())
 }
 
 fn validate_ssh_destination(destination: &str) -> Result<()> {
@@ -849,12 +883,86 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
 
     fn report(protocol: u32, daemon: DaemonProbeStatus) -> RemoteDaemonProbe {
+        ranged_report(None, protocol, daemon)
+    }
+
+    /// A report from a binary that speaks `min..=protocol`, or only
+    /// `protocol` when `min` is `None`.
+    fn ranged_report(
+        min: Option<u32>,
+        protocol: u32,
+        daemon: DaemonProbeStatus,
+    ) -> RemoteDaemonProbe {
         RemoteDaemonProbe::Report(DaemonProbeReport {
             schema_version: DAEMON_PROBE_SCHEMA_VERSION,
             binary_version: "0.2.0".into(),
             supported_protocol_version: protocol,
+            min_supported_protocol_version: min,
             daemon,
         })
+    }
+
+    #[test]
+    fn a_remote_binary_is_usable_when_its_protocol_range_meets_ours() {
+        use crate::MIN_SESSION_PROTOCOL_VERSION as OLDEST;
+        const NEWEST: u32 = SESSION_PROTOCOL_VERSION;
+        let stopped = || DaemonProbeStatus::Unavailable {
+            message: "not running".into(),
+        };
+        let usable = |min, max| match ranged_report(min, max, stopped()).required_action() {
+            RemoteBootstrapAction::Start => true,
+            RemoteBootstrapAction::Upgrade { .. } => false,
+            other => panic!("unexpected action {other:?}"),
+        };
+        // An older binary this build still speaks to, and a newer one that
+        // still speaks to this build.
+        assert!(usable(None, OLDEST));
+        assert!(usable(Some(1), OLDEST));
+        assert!(usable(Some(NEWEST), NEWEST + 5));
+        assert!(usable(Some(OLDEST), NEWEST));
+        // Too old, and too new.
+        assert!(!usable(None, OLDEST - 1));
+        assert!(!usable(Some(1), OLDEST - 1));
+        assert!(!usable(Some(NEWEST + 1), NEWEST + 5));
+        assert!(!usable(None, NEWEST + 1));
+
+        // A running daemon is connected to when it speaks a version this
+        // build does, and restarted otherwise.
+        let running = |protocol_version| {
+            ranged_report(
+                Some(1),
+                NEWEST,
+                DaemonProbeStatus::Ready {
+                    protocol_version,
+                    host_id: "host-id".into(),
+                    host_alias: "host".into(),
+                    user: "user".into(),
+                },
+            )
+            .required_action()
+        };
+        assert_eq!(running(OLDEST), RemoteBootstrapAction::Connect);
+        assert_eq!(running(NEWEST), RemoteBootstrapAction::Connect);
+        assert!(matches!(
+            running(OLDEST - 1),
+            RemoteBootstrapAction::Restart { .. }
+        ));
+    }
+
+    #[test]
+    fn a_request_newer_than_the_agreed_protocol_is_not_sent() {
+        assert!(check_request_protocol(37, 37, "build-host").is_ok());
+        assert!(check_request_protocol(36, 37, "build-host").is_ok());
+        let error = check_request_protocol(38, 37, "build-host")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("needs session protocol 38")
+                && error.contains("xshelld on build-host speaks 37"),
+            "{error}"
+        );
+        // Every request this build has is one its oldest peer serves.
+        assert!(ClientRequest::List.since_protocol() <= crate::MIN_SESSION_PROTOCOL_VERSION);
     }
 
     #[test]
@@ -865,7 +973,7 @@ mod tests {
         );
         assert_eq!(
             report(
-                SESSION_PROTOCOL_VERSION - 1,
+                crate::MIN_SESSION_PROTOCOL_VERSION - 1,
                 DaemonProbeStatus::Unavailable {
                     message: "not running".into(),
                 },
@@ -873,7 +981,7 @@ mod tests {
             .required_action(),
             RemoteBootstrapAction::Upgrade {
                 binary_version: "0.2.0".into(),
-                supported_protocol_version: SESSION_PROTOCOL_VERSION - 1,
+                supported_protocol_version: crate::MIN_SESSION_PROTOCOL_VERSION - 1,
             }
         );
         assert_eq!(
@@ -938,6 +1046,7 @@ mod tests {
             schema_version: DAEMON_PROBE_SCHEMA_VERSION,
             binary_version: "0.2.0".into(),
             supported_protocol_version: SESSION_PROTOCOL_VERSION,
+            min_supported_protocol_version: Some(crate::MIN_SESSION_PROTOCOL_VERSION),
             daemon: DaemonProbeStatus::Unavailable {
                 message: "socket missing".into(),
             },
@@ -946,7 +1055,19 @@ mod tests {
         assert!(matches!(
             parse_remote_probe(ExitStatus::from_raw(0), &bytes).unwrap(),
             RemoteDaemonProbe::Report(DaemonProbeReport {
+                min_supported_protocol_version: Some(crate::MIN_SESSION_PROTOCOL_VERSION),
                 daemon: DaemonProbeStatus::Unavailable { .. },
+                ..
+            })
+        ));
+
+        // A binary from before negotiation reports no minimum.
+        let old = br#"{"schema_version":1,"binary_version":"0.2.0","supported_protocol_version":35,"daemon_status":"unavailable","message":"missing"}"#;
+        assert!(matches!(
+            parse_remote_probe(ExitStatus::from_raw(0), old).unwrap(),
+            RemoteDaemonProbe::Report(DaemonProbeReport {
+                supported_protocol_version: 35,
+                min_supported_protocol_version: None,
                 ..
             })
         ));

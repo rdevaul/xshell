@@ -36,15 +36,51 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 // Version 35 adds `api_key_command` on `ModelBinding` and
 // `ExecutionEvent::CredentialRefreshed`. Version 36 adds `tokens` on
 // `TurnLimits`, `limit` on `TokenMeasure`, and the `auto` value of
-// `cache_ttl` on `AnthropicSettings`.
-pub const SESSION_PROTOCOL_VERSION: u32 = 36;
+// `cache_ttl` on `AnthropicSettings`. Version 37 adds `min_protocol_version`
+// on the open request: the two sides now agree on a version in the range
+// both speak (see `negotiate_protocol`).
+pub const SESSION_PROTOCOL_VERSION: u32 = 37;
+
+/// The oldest session protocol this build speaks. A peer may be as old as
+/// this, so everything newer is sent only to a peer that agreed to a version
+/// that has it:
+///
+/// - the daemon holds back an event an older client cannot read
+///   ([`SessionEventKind::since_protocol`]);
+/// - the client refuses to send a request an older daemon cannot serve
+///   ([`crate::ClientRequest::since_protocol`]).
+///
+/// A change that neither rule can cover raises this to the version that
+/// makes it: a new value in a field both versions send (an older peer fails
+/// to read it), a field an older daemon would ignore when ignoring it is
+/// unsafe, or a change in what an existing message means.
+///
+/// Version 36 clients are served: 37 changed only the open request.
+pub const MIN_SESSION_PROTOCOL_VERSION: u32 = 36;
+
+/// Whether this build speaks `version`.
+pub fn speaks_protocol(version: u32) -> bool {
+    (MIN_SESSION_PROTOCOL_VERSION..=SESSION_PROTOCOL_VERSION).contains(&version)
+}
+
+/// The version to speak with a peer that speaks `peer_min..=peer_max`: the
+/// newest both sides speak, or `None` when the ranges do not meet.
+pub fn negotiate_protocol(peer_min: u32, peer_max: u32) -> Option<u32> {
+    let version = peer_max.min(SESSION_PROTOCOL_VERSION);
+    (peer_min <= peer_max && version >= peer_min && version >= MIN_SESSION_PROTOCOL_VERSION)
+        .then_some(version)
+}
 pub const DAEMON_PROBE_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DaemonProbeReport {
     pub schema_version: u32,
     pub binary_version: String,
+    /// The newest session protocol the binary speaks.
     pub supported_protocol_version: u32,
+    /// The oldest it speaks. Absent from a binary that speaks only one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_supported_protocol_version: Option<u32>,
     #[serde(flatten)]
     pub daemon: DaemonProbeStatus,
 }
@@ -637,6 +673,57 @@ pub enum SessionEventKind {
     },
 }
 
+impl SessionEventKind {
+    /// The session protocol version that introduced this event. The daemon
+    /// does not send it to a client that agreed to an older one.
+    ///
+    /// The matches name every variant, so a new one does not compile until
+    /// its version is given here. Give a new variant the version that adds
+    /// it; if a client that never sees it would misbehave (wait for it, or
+    /// miss a decision it must make), raise
+    /// [`MIN_SESSION_PROTOCOL_VERSION`] instead.
+    pub fn since_protocol(&self) -> u32 {
+        match self {
+            Self::Execution { event } => match event {
+                ExecutionEvent::TextDelta { .. }
+                | ExecutionEvent::AgentResponse { .. }
+                | ExecutionEvent::AutoContinued { .. }
+                | ExecutionEvent::ToolRequested { .. }
+                | ExecutionEvent::WaitingForJobs { .. }
+                | ExecutionEvent::ApprovalRequested { .. }
+                | ExecutionEvent::ToolDecision { .. }
+                | ExecutionEvent::ToolSkipped { .. }
+                | ExecutionEvent::ToolResult { .. }
+                | ExecutionEvent::TurnAborted
+                | ExecutionEvent::HistoryCompacted { .. }
+                | ExecutionEvent::CredentialRefreshed { .. }
+                | ExecutionEvent::SubagentStarted { .. }
+                | ExecutionEvent::Subagent { .. }
+                | ExecutionEvent::SubagentFinished { .. } => MIN_SESSION_PROTOCOL_VERSION,
+            },
+            Self::TurnStarted { .. }
+            | Self::ShellOutput { .. }
+            | Self::WorkingDirectoryChanged { .. }
+            | Self::ShellFinished { .. }
+            | Self::TurnCompleted
+            | Self::TurnFailed { .. }
+            | Self::TurnCancelled
+            | Self::TurnSummary { .. } => MIN_SESSION_PROTOCOL_VERSION,
+        }
+    }
+}
+
+impl EventBatch {
+    /// The batch for a client that agreed to `version`: events that version
+    /// does not have are left out. Sequence numbers keep their gaps, and
+    /// `next_sequence` still moves past the events left out.
+    pub fn for_protocol(mut self, version: u32) -> Self {
+        self.events
+            .retain(|event| event.event.since_protocol() <= version);
+        self
+    }
+}
+
 /// Where an agent turn's records are in the audit log, so a supervisor can
 /// verify the turn there instead of trusting the event stream (H1).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -739,6 +826,68 @@ pub struct PtyTicket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negotiation_picks_the_newest_version_both_sides_speak() {
+        const OLDEST: u32 = MIN_SESSION_PROTOCOL_VERSION;
+        const NEWEST: u32 = SESSION_PROTOCOL_VERSION;
+        for (peer_min, peer_max, expected) in [
+            (OLDEST, NEWEST, Some(NEWEST)),
+            (OLDEST, OLDEST, Some(OLDEST)),
+            (1, OLDEST, Some(OLDEST)),
+            (NEWEST, NEWEST + 9, Some(NEWEST)),
+            (1, u32::MAX, Some(NEWEST)),
+            (1, OLDEST - 1, None),
+            (NEWEST + 1, NEWEST + 9, None),
+            // A range written backwards is no range.
+            (NEWEST, OLDEST, None),
+            (NEWEST + 9, NEWEST, None),
+        ] {
+            assert_eq!(
+                negotiate_protocol(peer_min, peer_max),
+                expected,
+                "{peer_min}..={peer_max}"
+            );
+            if let Some(version) = expected {
+                assert!(speaks_protocol(version));
+            }
+        }
+        assert!(!speaks_protocol(OLDEST - 1));
+        assert!(!speaks_protocol(NEWEST + 1));
+    }
+
+    #[test]
+    fn a_batch_leaves_out_events_newer_than_the_agreed_protocol() {
+        let event = |sequence, event| SessionEvent {
+            sequence,
+            turn_id: "turn".into(),
+            timestamp_unix_ms: 0,
+            event,
+        };
+        let batch = EventBatch {
+            events: vec![
+                event(4, SessionEventKind::TurnCompleted),
+                event(
+                    5,
+                    SessionEventKind::Execution {
+                        event: ExecutionEvent::TurnAborted,
+                    },
+                ),
+            ],
+            truncated_before: None,
+            next_sequence: 6,
+            active_turn_id: None,
+        };
+        // Every event this build has is one its oldest peer reads.
+        for version in [MIN_SESSION_PROTOCOL_VERSION, SESSION_PROTOCOL_VERSION] {
+            assert_eq!(batch.clone().for_protocol(version), batch);
+        }
+        // A version before an event's own does not get it, and the cursor
+        // still moves past it.
+        let older = batch.clone().for_protocol(MIN_SESSION_PROTOCOL_VERSION - 1);
+        assert!(older.events.is_empty());
+        assert_eq!(older.next_sequence, 6);
+    }
 
     #[test]
     fn f24_xshells_own_state_config_and_audit_are_always_blocked() {

@@ -86,8 +86,9 @@ Non-goals for this plan:
    2026-11-05 review). *Open:* step 3 was implemented in both paths.
 9. **Protocol lockstep.** `SESSION_PROTOCOL_VERSION` must match exactly, so
    new event variants force simultaneous upgrades on all connected hosts.
-   *Open:* step 3 moved the protocol to version 14; version-range
-   negotiation should land before step 4.
+   *Closed at version 37:* client and daemon agree on a version in the range
+   both speak, and a new event or request no longer forces every host to
+   upgrade at once ([session fabric](session-fabric.md)).
 
 ## Design
 
@@ -278,9 +279,9 @@ As implemented in step 3:
   its tool-call ids also carry the scope.
 - Versions at step 3: session protocol 14, audit protocol 6, audit format 5.
 
-Step 4 should add protocol version-range negotiation first, as the review
-recommends, so a child-session protocol does not force every connected host
-to upgrade at once.
+Protocol version-range negotiation, which the review asked for before step 4,
+landed at session protocol 37: a child-session protocol can be added as new
+requests and events without forcing every connected host to upgrade at once.
 
 ## Staged plan
 

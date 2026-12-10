@@ -1,7 +1,7 @@
 use crate::{
-    ApprovalReply, AttachmentRole, EventBatch, ImageResource, ModelBinding, PtySize, PtyTicket,
-    SESSION_PROTOCOL_VERSION, SessionCreation, SessionDescriptor, SessionSnapshot,
-    ShellCompletionResult, TurnInput, ViewResource,
+    ApprovalReply, AttachmentRole, EventBatch, ImageResource, MIN_SESSION_PROTOCOL_VERSION,
+    ModelBinding, PtySize, PtyTicket, SESSION_PROTOCOL_VERSION, SessionCreation, SessionDescriptor,
+    SessionSnapshot, ShellCompletionResult, TurnInput, ViewResource,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -12,7 +12,13 @@ use xshell_execution::ApprovalPolicy;
 #[serde(tag = "request", rename_all = "snake_case")]
 pub enum ClientRequest {
     Open {
+        /// The newest session protocol the client speaks.
         protocol_version: u32,
+        /// The oldest it speaks. Absent from a client that speaks only
+        /// `protocol_version`. The daemon answers with the newest version
+        /// both speak, or refuses.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_protocol_version: Option<u32>,
         client_version: String,
         /// The daemon's control token (F27). Without it the connection may
         /// only learn the daemon's identity, as a probe does; every other
@@ -133,6 +139,7 @@ impl ClientRequest {
     pub fn open(client_version: impl Into<String>) -> Self {
         Self::Open {
             protocol_version: SESSION_PROTOCOL_VERSION,
+            min_protocol_version: Some(MIN_SESSION_PROTOCOL_VERSION),
             client_version: client_version.into(),
             token: None,
         }
@@ -142,8 +149,45 @@ impl ClientRequest {
     pub fn open_with_token(client_version: impl Into<String>, token: String) -> Self {
         Self::Open {
             protocol_version: SESSION_PROTOCOL_VERSION,
+            min_protocol_version: Some(MIN_SESSION_PROTOCOL_VERSION),
             client_version: client_version.into(),
             token: Some(token),
+        }
+    }
+
+    /// The session protocol version that introduced this request. The
+    /// client does not send it to a daemon that agreed to an older one (see
+    /// [`MIN_SESSION_PROTOCOL_VERSION`]).
+    ///
+    /// The match names every variant, so a new one does not compile until
+    /// its version is given here. A new field on an existing request that an
+    /// older daemon must not ignore belongs here too: return the field's
+    /// version when the request sets it.
+    pub fn since_protocol(&self) -> u32 {
+        match self {
+            Self::Open { .. }
+            | Self::List
+            | Self::Create { .. }
+            | Self::Attach { .. }
+            | Self::Switch { .. }
+            | Self::Update { .. }
+            | Self::Snapshot { .. }
+            | Self::Submit { .. }
+            | Self::Events { .. }
+            | Self::Approve { .. }
+            | Self::Cancel { .. }
+            | Self::LocateTurn { .. }
+            | Self::CompleteShell { .. }
+            | Self::ViewSource { .. }
+            | Self::PtyStart { .. }
+            | Self::PtyAttach { .. }
+            | Self::PtyClose { .. }
+            | Self::PtyClaim { .. }
+            | Self::Detach
+            | Self::Close { .. }
+            | Self::UploadImage { .. }
+            | Self::AttachImage { .. }
+            | Self::ViewImage { .. } => MIN_SESSION_PROTOCOL_VERSION,
         }
     }
 }

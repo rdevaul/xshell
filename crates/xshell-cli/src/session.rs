@@ -963,7 +963,8 @@ fn require_connectable_remote(action: RemoteBootstrapAction) -> Result<()> {
             binary_version,
             supported_protocol_version,
         } => bail!(
-            "remote xshelld {binary_version} supports protocol {supported_protocol_version}, but this xshell requires protocol {}; remote upgrade requires the signed-artifact bootstrap increment",
+            "remote xshelld {binary_version} supports protocol {supported_protocol_version}, but this xshell speaks protocols {} to {}; remote upgrade requires the signed-artifact bootstrap increment",
+            xshell_session::MIN_SESSION_PROTOCOL_VERSION,
             xshell_session::SESSION_PROTOCOL_VERSION
         ),
         RemoteBootstrapAction::Start => bail!(

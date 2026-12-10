@@ -12,10 +12,11 @@ mod common;
 
 use common::{connect_when_ready, serve_sse, sse_text, sse_tool_call};
 use xshell_session::{
-    AttachmentRole, ClientPtyFrame, ClientRequest, IsolatedShell, ModelBinding, PersistenceMode,
-    PtySize, PtyStreamClient, SESSION_PROTOCOL_VERSION, ServerPtyFrame, ServerResponse,
-    SessionActivity, SessionClient, SessionCreation, SessionEventKind, ShellContainment,
-    ShellNetwork, TurnInput, Visibility, read_server_frame, write_client_frame,
+    AttachmentRole, ClientPtyFrame, ClientRequest, IsolatedShell, MIN_SESSION_PROTOCOL_VERSION,
+    ModelBinding, PersistenceMode, PtySize, PtyStreamClient, SESSION_PROTOCOL_VERSION,
+    ServerPtyFrame, ServerResponse, SessionActivity, SessionClient, SessionCreation,
+    SessionEventKind, ShellContainment, ShellNetwork, TurnInput, Visibility, read_server_frame,
+    write_client_frame,
 };
 
 struct Daemon(Child);
@@ -83,7 +84,7 @@ fn wait_for_pid(path: &Path) -> i32 {
 }
 
 #[test]
-fn daemon_rejects_the_previous_protocol_during_handshake() {
+fn the_handshake_agrees_on_the_newest_version_both_sides_speak() {
     let temporary = TempDir::new().unwrap();
     let state = temporary.path().join("state");
     let socket = state.join("xshelld.sock");
@@ -97,28 +98,73 @@ fn daemon_rejects_the_previous_protocol_during_handshake() {
             .spawn()
             .unwrap(),
     );
-    let mut stream = (0..100)
-        .find_map(|_| match UnixStream::connect(&socket) {
-            Ok(stream) => Some(stream),
-            Err(_) => {
-                thread::sleep(Duration::from_millis(10));
-                None
+    // Open a connection as a client speaking `min..=max` (`None`: a client
+    // that names only `max`), and return the version agreed, or the refusal.
+    let open = |min: Option<u32>, max: u32| -> Result<u32, String> {
+        let mut stream = (0..100)
+            .find_map(|_| match UnixStream::connect(&socket) {
+                Ok(stream) => Some(stream),
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(10));
+                    None
+                }
+            })
+            .unwrap_or_else(|| panic!("xshelld did not become ready at {}", socket.display()));
+        let mut request = serde_json::json!({
+            "request": "open", "protocol_version": max, "client_version": "other",
+        });
+        if let Some(min) = min {
+            request["min_protocol_version"] = min.into();
+        }
+        writeln!(stream, "{request}").unwrap();
+        stream.flush().unwrap();
+        let mut response = String::new();
+        BufReader::new(stream).read_line(&mut response).unwrap();
+        match serde_json::from_str::<ServerResponse>(&response).unwrap() {
+            ServerResponse::Opened {
+                protocol_version, ..
+            } => Ok(protocol_version),
+            ServerResponse::Error { code, message } => {
+                assert_eq!(code, "protocol_version", "{message}");
+                Err(message)
             }
-        })
-        .unwrap_or_else(|| panic!("xshelld did not become ready at {}", socket.display()));
-    writeln!(
-        stream,
-        "{{\"request\":\"open\",\"protocol_version\":{},\"client_version\":\"old\"}}",
-        SESSION_PROTOCOL_VERSION - 1
-    )
-    .unwrap();
-    stream.flush().unwrap();
-    let mut response = String::new();
-    BufReader::new(stream).read_line(&mut response).unwrap();
-    assert!(matches!(
-        serde_json::from_str::<ServerResponse>(&response).unwrap(),
-        ServerResponse::Error { code, .. } if code == "protocol_version"
-    ));
+            other => panic!("unexpected answer to open: {other:?}"),
+        }
+    };
+    let (oldest, newest) = (MIN_SESSION_PROTOCOL_VERSION, SESSION_PROTOCOL_VERSION);
+
+    // The same build.
+    assert_eq!(open(Some(oldest), newest), Ok(newest));
+    // An older client that names only its own version is served in it.
+    assert_eq!(open(None, oldest), Ok(oldest));
+    // A newer client that still speaks this daemon's version comes down.
+    assert_eq!(open(Some(newest), newest + 5), Ok(newest));
+    assert_eq!(open(Some(1), newest + 5), Ok(newest));
+    // A client whose newest is within the daemon's range is served in it.
+    assert_eq!(open(Some(1), oldest), Ok(oldest));
+
+    // Too old, with or without a range.
+    let refusal = open(None, oldest - 1).unwrap_err();
+    assert!(
+        refusal.contains(&format!("client speaks session protocol {}", oldest - 1))
+            && refusal.contains(&format!("speaks {oldest} to {newest}")),
+        "{refusal}"
+    );
+    assert!(open(Some(1), oldest - 1).is_err());
+    // Too new: its oldest is past this daemon's newest.
+    let refusal = open(Some(newest + 1), newest + 5).unwrap_err();
+    assert!(
+        refusal.contains(&format!(
+            "session protocols {} to {}",
+            newest + 1,
+            newest + 5
+        )),
+        "{refusal}"
+    );
+    // A newer client that names no range speaks only that version.
+    assert!(open(None, newest + 1).is_err());
+    // A range written backwards is refused, not read as its upper end.
+    assert!(open(Some(newest), oldest - 1).is_err());
 }
 
 fn wait_for_audit_service(socket: &Path) {
@@ -944,6 +990,10 @@ fn probe_reports_binary_and_running_daemon_capabilities() {
     assert_eq!(
         report["supported_protocol_version"],
         SESSION_PROTOCOL_VERSION
+    );
+    assert_eq!(
+        report["min_supported_protocol_version"],
+        MIN_SESSION_PROTOCOL_VERSION
     );
     assert_eq!(report["daemon_status"], "ready");
     assert_eq!(report["protocol_version"], SESSION_PROTOCOL_VERSION);
