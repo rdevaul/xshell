@@ -570,10 +570,28 @@ request.
 | 401, 403 | Refresh the credential once if it comes from a command (§6.3), then `Http` |
 | 413 `request_too_large` | `ContextOverflow` with no counts |
 | 429 `rate_limit_error`, 529 `overloaded_error`, 500, 502, 503, 504 | Retry with backoff: 1 s base, ×2, jitter 0.5–1.5, 30 s cap per wait (60 s for 429), at most 6 retries or 120 s of waiting. `retry-after` and `retry-after-ms` raise the wait, up to the cap |
-| `error` event mid-stream | `StreamError`, not retried: output may already have been shown |
+| `error` event mid-stream | `StreamError`. Not retried by the adapter; retried by the engine (below) |
 
-- **Retries are recorded.** Each retry is a `warning` event and an audit record, with the status
-  and the wait.
+- **As built: a second layer in the engine.** The table above is the adapter's own handling,
+  which gives up after about two minutes. A failure that may pass is then retried by the engine,
+  for every provider:
+  - **What is retried:** a transport failure (a timeout, a refused or dropped connection, a
+    stream that goes silent for five minutes), a response cut off before its end, an `error`
+    event mid-stream, and HTTP 408, 409, 425, 429, 500, 502, 503, 504 and 529. Anything else fails
+    the turn as before.
+  - **How often:** up to the turn limit `provider_retries` in a row, 6 by default and 24 in the
+    `relaxed` profile. The waits are 2 s, 6 s, 18 s, 54 s, 162 s, then 5 minutes each, so the
+    default rides out about nine minutes and `relaxed` about an hour and a half. The count starts
+    over after a response arrives.
+  - **What a retry sends:** the same request. The history changes only when a response
+    completes, so tools that already ran are not run again and nothing from the failed response
+    is kept.
+  - **What is reported:** text the failed request streamed is reported as a partial response,
+    then a `provider_retry` event gives the attempt, the wait and the reason.
+  - **What ends it:** a cancellation or the turn's wall time, also during a wait.
+  - A mid-stream `error` is retried whatever its type, so one caused by the request itself is
+    sent again until the limit. Retries are not written to the audit log.
+- **Adapter retries are not reported.** The status retries in the table are silent.
 - **Retries count against the turn.** They count toward `model_rounds`, and the turn's wall time
   includes the waits. A long overload therefore ends in `budget_exhausted`, not a hang.
 

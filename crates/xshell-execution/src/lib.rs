@@ -18,8 +18,9 @@ mod shell_policy;
 mod tools;
 
 pub use budget::{
-    Assurance, BudgetExhausted, LimitSettings, MAX_LIMIT_DURATION, TokenMeasure, TurnBudget,
-    TurnLimits, TurnUsage, UsageMeasure, parse_duration,
+    Assurance, BudgetExhausted, DEFAULT_PROVIDER_RETRIES, LimitSettings, MAX_LIMIT_DURATION,
+    TokenMeasure, TurnBudget, TurnLimits, TurnUsage, UsageMeasure, parse_duration,
+    provider_retry_delay,
 };
 pub use compaction::{
     BYTES_PER_TOKEN, CompactionConfig, CompactionKind, CompactionReport, Compactor,

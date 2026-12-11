@@ -207,6 +207,17 @@ requested \"{requested}\" was not applied"
                             print_compaction(&report);
                             audit.append_execution(xshell_session::audit_compaction(&report))?;
                         }
+                        ExecutionEvent::ProviderRetry {
+                            attempt,
+                            limit,
+                            delay_ms,
+                            reason,
+                        } => {
+                            println!(
+                                "{tag}{}",
+                                format_provider_retry(attempt, limit, delay_ms, &reason)
+                            );
+                        }
                         ExecutionEvent::CredentialRefreshed { profile, reason } => {
                             audit.append_execution(AuditEvent::CredentialRefreshed {
                                 profile,
@@ -626,6 +637,18 @@ impl TurnObserver for LocalObserver<'_> {
                 print_compaction(&report);
                 self.audit.append(xshell_session::audit_compaction(&report))
             }
+            ExecutionEvent::ProviderRetry {
+                attempt,
+                limit,
+                delay_ms,
+                reason,
+            } => {
+                println!(
+                    "{tag}{}",
+                    format_provider_retry(attempt, limit, delay_ms, &reason)
+                );
+                Ok(())
+            }
             ExecutionEvent::CredentialRefreshed { profile, reason } => self
                 .audit
                 .append(AuditEvent::CredentialRefreshed { profile, reason }),
@@ -909,6 +932,20 @@ pub(crate) fn floor_char_boundary(value: &str, mut index: usize) -> usize {
         index -= 1;
     }
     index
+}
+
+/// The line shown when a failed provider request is about to be sent again.
+pub(crate) fn format_provider_retry(
+    attempt: usize,
+    limit: usize,
+    delay_ms: u64,
+    reason: &str,
+) -> String {
+    let seconds = delay_ms.div_ceil(1000);
+    format!(
+        "\nxshell: the model request failed ({reason}); retrying in {seconds}s \
+(retry {attempt} of {limit})"
+    )
 }
 
 #[cfg(test)]

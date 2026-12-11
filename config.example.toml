@@ -90,6 +90,12 @@ ack_timeout_ms = 5000
 # shell_timeout = "45m"
 # tool_calls = 1000
 # tokens = 20000000
+#
+# A model request that times out, loses its connection or meets a rate limit
+# or server fault is sent again: up to `provider_retries` times in a row (6 in
+# `default`, about nine minutes of outage; 24 in `relaxed`, about an hour and
+# a half). 0 turns retries off.
+# provider_retries = 24
 
 [models.local-qwen]
 provider = "ollama"

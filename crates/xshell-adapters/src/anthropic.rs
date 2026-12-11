@@ -1222,7 +1222,7 @@ call; raise max_output_tokens. Its {calls} tool call(s) were not run"
             )));
         }
         if !self.stopped {
-            return Err(AdapterError::InvalidResponse(format!(
+            return Err(AdapterError::Interrupted(format!(
                 "the response stream ended before message_stop{}",
                 if calls > 0 {
                     format!("; its {calls} tool call(s) were not run")
@@ -1500,6 +1500,7 @@ mod tests {
         match result {
             Err(
                 error @ (AdapterError::InvalidResponse(_)
+                | AdapterError::Interrupted(_)
                 | AdapterError::StreamError(_)
                 | AdapterError::InvalidToolArguments { .. }),
             ) => {

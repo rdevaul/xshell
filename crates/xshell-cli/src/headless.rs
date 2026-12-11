@@ -1088,6 +1088,24 @@ fn handle_execution(
                 json!({"event": "history_compacted", "report": report}),
             ));
         }
+        ExecutionEvent::ProviderRetry {
+            attempt,
+            limit,
+            delay_ms,
+            reason,
+        } => {
+            output.progress(&format!(
+                "model request failed; retry {attempt} of {limit} in {}s",
+                delay_ms.div_ceil(1000)
+            ));
+            output.event(tagged(json!({
+                "event": "provider_retry",
+                "attempt": attempt,
+                "limit": limit,
+                "delay_ms": delay_ms,
+                "reason": reason,
+            })));
+        }
         ExecutionEvent::CredentialRefreshed { profile, reason } => {
             output.event(tagged(json!({
                 "event": "credential_refreshed",

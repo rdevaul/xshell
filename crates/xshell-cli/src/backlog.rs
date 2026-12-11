@@ -220,6 +220,20 @@ fn render_events<'a>(
                     }
                     // Routine, and nothing the conversation shows.
                     ExecutionEvent::CredentialRefreshed { .. } => {}
+                    ExecutionEvent::ProviderRetry {
+                        attempt,
+                        limit,
+                        delay_ms,
+                        reason,
+                    } => {
+                        renderer.finish(&mut output)?;
+                        writeln!(
+                            output,
+                            "{tag}{}",
+                            crate::turn::format_provider_retry(*attempt, *limit, *delay_ms, reason)
+                                .trim_start()
+                        )?;
+                    }
                     ExecutionEvent::SubagentStarted { agent, task, tools } => {
                         renderer.finish(&mut output)?;
                         writeln!(output, "{}", format_subagent_started(agent, task, tools))?;

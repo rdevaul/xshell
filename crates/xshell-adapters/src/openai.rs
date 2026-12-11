@@ -560,6 +560,7 @@ mod tests {
         match result {
             Err(
                 error @ (AdapterError::InvalidResponse(_)
+                | AdapterError::Interrupted(_)
                 | AdapterError::StreamError(_)
                 | AdapterError::InvalidToolArguments { .. }),
             ) => {
