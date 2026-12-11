@@ -11,11 +11,16 @@ name = "xshell-auditd"
 path = "src/bin/xshell-auditd.rs"
 
 [[bin]]
+name = "xshell-audit"
+path = "src/bin/xshell-audit.rs"
+
+[[bin]]
 name = "xshell-audit-verify"
 path = "src/bin/xshell-audit-verify.rs"
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
