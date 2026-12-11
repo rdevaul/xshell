@@ -662,6 +662,10 @@ pub enum AdapterError {
     Credential(String),
     #[error("the agent returned an invalid response: {0}")]
     InvalidResponse(String),
+    /// The response stream ended before the provider finished it, as when
+    /// the connection is dropped. Nothing in it was acted on.
+    #[error("the agent's response was cut off: {0}")]
+    Interrupted(String),
     /// The provider sent an error object or string inside an otherwise
     /// successful stream. The text is the provider's, quoted and capped.
     #[error("the agent endpoint reported an error mid-stream: {0}")]
@@ -686,6 +690,31 @@ pub enum AdapterError {
 }
 
 impl AdapterError {
+    /// Whether the same request may succeed if sent again: the failure came
+    /// from the network or from the provider's load, not from the request.
+    ///
+    /// - A connection that failed, timed out or went silent.
+    /// - A response cut off before its end.
+    /// - An error the provider reported inside a stream, which is how an
+    ///   overloaded or failing server answers once it has started.
+    /// - The HTTP statuses for a timeout, a rate limit and a server fault.
+    ///
+    /// A request the provider refused for what it holds (most 4xx statuses,
+    /// a context overflow, a malformed response) is not sent again.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Transport(_) | Self::Interrupted(_) | Self::StreamError(_) => true,
+            Self::Http { status, .. } => {
+                matches!(status, 408 | 409 | 425 | 429 | 500 | 502 | 503 | 504 | 529)
+            }
+            Self::Unsupported(_)
+            | Self::Credential(_)
+            | Self::InvalidResponse(_)
+            | Self::InvalidToolArguments { .. }
+            | Self::ContextOverflow { .. } => false,
+        }
+    }
+
     /// A fixed description of this failure's class, written by xshell.
     ///
     /// It never contains text the provider or the model chose: no HTTP error
@@ -707,6 +736,7 @@ impl AdapterError {
                 "the credential for the agent endpoint could not be obtained".to_owned()
             }
             Self::InvalidResponse(_) => "the agent returned an invalid response".to_owned(),
+            Self::Interrupted(_) => "the agent's response was cut off".to_owned(),
             Self::StreamError(_) => "the agent endpoint reported a stream error".to_owned(),
             Self::InvalidToolArguments { .. } => {
                 "the agent returned a tool call with invalid tool arguments".to_owned()
@@ -728,6 +758,49 @@ impl AdapterError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_failures_that_may_pass_are_transient() {
+        let http = |status| AdapterError::Http {
+            status,
+            body: String::new(),
+        };
+        for error in [
+            AdapterError::Transport("timed out".into()),
+            AdapterError::Interrupted("cut off".into()),
+            AdapterError::StreamError("overloaded_error".into()),
+            http(408),
+            http(429),
+            http(500),
+            http(502),
+            http(503),
+            http(504),
+            http(529),
+        ] {
+            assert!(error.is_transient(), "{error}");
+        }
+        for error in [
+            http(400),
+            http(401),
+            http(403),
+            http(404),
+            http(413),
+            http(422),
+            AdapterError::Unsupported("images".into()),
+            AdapterError::Credential("failed".into()),
+            AdapterError::InvalidResponse("bad".into()),
+            AdapterError::InvalidToolArguments {
+                tool: "t".into(),
+                detail: "d".into(),
+            },
+            AdapterError::ContextOverflow {
+                prompt_tokens: None,
+                available_tokens: None,
+            },
+        ] {
+            assert!(!error.is_transient(), "{error}");
+        }
+    }
 
     #[test]
     fn provider_blocks_round_trip_and_are_optional() {

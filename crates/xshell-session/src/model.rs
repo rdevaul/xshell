@@ -39,7 +39,10 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 // `cache_ttl` on `AnthropicSettings`. Version 37 adds `min_protocol_version`
 // on the open request: the two sides now agree on a version in the range
 // both speak (see `negotiate_protocol`).
-pub const SESSION_PROTOCOL_VERSION: u32 = 37;
+// Version 38 adds `ExecutionEvent::ProviderRetry` and `provider_retries` on
+// `TurnLimits`. The minimum stays: an older client is not sent the event,
+// and an older daemon that ignores the limit only does not retry.
+pub const SESSION_PROTOCOL_VERSION: u32 = 38;
 
 /// The oldest session protocol this build speaks. A peer may be as old as
 /// this, so everything newer is sent only to a peer that agreed to a version
@@ -700,6 +703,9 @@ impl SessionEventKind {
                 | ExecutionEvent::SubagentStarted { .. }
                 | ExecutionEvent::Subagent { .. }
                 | ExecutionEvent::SubagentFinished { .. } => MIN_SESSION_PROTOCOL_VERSION,
+                // A client that never sees it sees a pause and then the
+                // response, as before retries existed.
+                ExecutionEvent::ProviderRetry { .. } => 38,
             },
             Self::TurnStarted { .. }
             | Self::ShellOutput { .. }

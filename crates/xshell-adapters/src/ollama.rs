@@ -322,7 +322,11 @@ mod tests {
 
     fn assert_refused(result: Result<AssistantResponse, AdapterError>, reason: &str) {
         match result {
-            Err(error @ (AdapterError::InvalidResponse(_) | AdapterError::StreamError(_))) => {
+            Err(
+                error @ (AdapterError::InvalidResponse(_)
+                | AdapterError::Interrupted(_)
+                | AdapterError::StreamError(_)),
+            ) => {
                 let message = error.to_string();
                 assert!(
                     message.contains(reason),

@@ -29,7 +29,7 @@ shortest distinguishing host-ID prefix (for example `Mac.lan#12ab34cd`) in
 session listings, completion, selectors, and the interactive picker.
 **Protocol versions are negotiated.** Each build speaks a range of versions,
 `MIN_SESSION_PROTOCOL_VERSION` to `SESSION_PROTOCOL_VERSION`
-(`crates/xshell-session/src/model.rs`), currently 36 to 37.
+(`crates/xshell-session/src/model.rs`), currently 36 to 38.
 
 - **The handshake:** `open` carries the client's newest version
   (`protocol_version`) and its oldest (`min_protocol_version`). The daemon
@@ -71,6 +71,8 @@ exactly.
 
 Changes by version, newest first:
 
+- v38 adds the `provider_retry` event and `provider_retries` on the turn
+  limits. The minimum stays at 36: an older client is not sent the event.
 - v37 adds `min_protocol_version` on `open`, and
   `min_supported_protocol_version` on the probe report.
 - v36 adds `tokens` on the turn limits, `limit` on a turn's token usage, and
@@ -489,6 +491,22 @@ sets it:
   Ollama provider never does.
 - **The ceiling:** a `tokens` value in `[session_fabric.max_limits]` applies
   to every turn, including one that asked for no limit.
+
+A provider request that fails for a reason that may pass is sent again, up to
+`provider_retries` times in a row (6 by default, 24 in `relaxed`, 0 for never):
+
+- **What counts:** a timeout, a refused or dropped connection, a response cut
+  off before its end, an error the provider reports mid-stream, a rate limit
+  and a server fault. A request the provider refused for what it holds is not
+  retried.
+- **The waits:** 2 s, 6 s, 18 s, 54 s, 162 s, then 5 minutes each. The count
+  starts over after a response arrives.
+- **What the client sees:** a `provider_retry` event before each wait, with the
+  attempt, the wait and the reason.
+- **What is kept:** nothing from the failed response. Tools that already ran
+  are not run again.
+- **What ends it:** a cancellation, or the turn's wall time. Each retry is also
+  a provider request.
 
 ## Shell commands: lifetime and environment
 

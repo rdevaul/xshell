@@ -421,7 +421,12 @@ pub(crate) fn require_dispatchable(
         return Ok(());
     }
     let reason = if !complete {
-        "the response stream ended before the provider finished it".to_owned()
+        // A dropped connection, not the model's doing: the request may be
+        // sent again.
+        return Err(AdapterError::Interrupted(format!(
+            "the response stream ended before the provider finished it; its {tool_calls} tool \
+call(s) were not run"
+        )));
     } else {
         match finish_reason {
             None | Some("stop" | "tool_calls" | "function_call") => return Ok(()),

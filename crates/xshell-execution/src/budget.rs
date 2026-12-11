@@ -61,6 +61,34 @@ pub struct TurnLimits {
     ///   enforced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<u64>,
+    /// How many times in a row a provider request that failed for a
+    /// transient reason is sent again before the turn fails: a timeout, a
+    /// dropped connection, a response cut off, a rate limit or a server
+    /// fault. The count starts over after a response arrives. Zero turns
+    /// retries off.
+    ///
+    /// The waits grow from 2 seconds to 5 minutes (see
+    /// [`provider_retry_delay`]). Every retry is also a provider request,
+    /// and the turn's wall time still ends it.
+    #[serde(default = "default_provider_retries")]
+    pub provider_retries: usize,
+}
+
+/// The default for [`TurnLimits::provider_retries`]: with the waits below,
+/// a turn rides out an outage of about nine minutes.
+pub const DEFAULT_PROVIDER_RETRIES: usize = 6;
+
+fn default_provider_retries() -> usize {
+    DEFAULT_PROVIDER_RETRIES
+}
+
+/// The wait before retry number `retry` (from zero) of a provider request:
+/// 2 s, 6 s, 18 s, 54 s, 162 s, then 5 minutes each.
+pub fn provider_retry_delay(retry: usize) -> Duration {
+    const FIRST: u64 = 2;
+    const LONGEST: u64 = 5 * 60;
+    let factor = 3_u64.saturating_pow(u32::try_from(retry).unwrap_or(u32::MAX));
+    Duration::from_secs(FIRST.saturating_mul(factor).min(LONGEST))
 }
 
 /// One mebibyte, for the byte limits below.
@@ -77,6 +105,7 @@ impl Default for TurnLimits {
             auto_continues: 2,
             tool_output_bytes: 8 * MIB,
             tokens: None,
+            provider_retries: DEFAULT_PROVIDER_RETRIES,
         }
     }
 }
@@ -95,6 +124,8 @@ impl TurnLimits {
             auto_continues: 50,
             tool_output_bytes: 128 * MIB,
             tokens: None,
+            // About an hour and a half of outage, for unattended runs.
+            provider_retries: 24,
         }
     }
 
@@ -126,6 +157,7 @@ impl TurnLimits {
                 (Some(tokens), Some(ceiling)) => Some(tokens.min(ceiling)),
                 (tokens, ceiling) => tokens.or(ceiling),
             },
+            provider_retries: self.provider_retries.min(ceiling.provider_retries),
         };
         (clamped, clamped != self)
     }
@@ -169,7 +201,8 @@ impl TurnLimits {
         };
         format!(
             "{} provider requests, {} tool calls ({} per response), {} wall time, \
-{} shell timeout, {} automatic continuations, {} of tool output, {tokens}",
+{} shell timeout, {} automatic continuations, {} of tool output, {tokens}, \
+{} provider retries",
             self.provider_requests,
             self.tool_calls,
             self.tool_calls_per_response,
@@ -177,6 +210,7 @@ impl TurnLimits {
             format_span(self.shell_timeout),
             self.auto_continues,
             format_bytes(self.tool_output_bytes),
+            self.provider_retries,
         )
     }
 }
@@ -213,6 +247,8 @@ pub struct LimitSettings {
     /// built-in profiles have none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_retries: Option<usize>,
 }
 
 impl LimitSettings {
@@ -230,6 +266,7 @@ impl LimitSettings {
             auto_continues: self.auto_continues.unwrap_or(base.auto_continues),
             tool_output_bytes: self.tool_output_bytes.unwrap_or(base.tool_output_bytes),
             tokens: self.tokens.or(base.tokens),
+            provider_retries: self.provider_retries.unwrap_or(base.provider_retries),
         };
         limits.validate()?;
         Ok(limits)
@@ -918,11 +955,11 @@ mod tests {
         let settings: LimitSettings = serde_json::from_str(r#"{"tokens": 5000000}"#).unwrap();
         let limits = settings.apply_to(TurnLimits::default()).unwrap();
         assert_eq!(limits.tokens, Some(5_000_000));
-        assert!(limits.summary().ends_with(", 5000000 tokens"));
+        assert!(limits.summary().contains(", 5000000 tokens, "));
         assert!(
             TurnLimits::default()
                 .summary()
-                .ends_with(", no token limit")
+                .contains(", no token limit, ")
         );
         let zero: LimitSettings = serde_json::from_str(r#"{"tokens": 0}"#).unwrap();
         assert!(zero.apply_to(TurnLimits::default()).is_err());
@@ -946,6 +983,34 @@ mod tests {
                 "{asked:?} under {ceiling:?}"
             );
         }
+    }
+
+    #[test]
+    fn provider_retries_have_a_default_a_schedule_and_a_ceiling() {
+        let seconds: Vec<_> = (0..8)
+            .map(|retry| provider_retry_delay(retry).as_secs())
+            .collect();
+        assert_eq!(seconds, [2, 6, 18, 54, 162, 300, 300, 300]);
+        assert_eq!(provider_retry_delay(usize::MAX).as_secs(), 300);
+
+        assert_eq!(TurnLimits::default().provider_retries, 6);
+        assert!(
+            TurnLimits::default()
+                .summary()
+                .ends_with(", 6 provider retries")
+        );
+        // Limits written before the field existed get the default.
+        let mut json = serde_json::to_value(TurnLimits::relaxed()).unwrap();
+        json.as_object_mut().unwrap().remove("provider_retries");
+        let old: TurnLimits = serde_json::from_value(json).unwrap();
+        assert_eq!(old.provider_retries, DEFAULT_PROVIDER_RETRIES);
+
+        // Zero is allowed: it turns retries off.
+        let off: LimitSettings = serde_json::from_str(r#"{"provider_retries": 0}"#).unwrap();
+        let limits = off.apply_to(TurnLimits::default()).unwrap();
+        assert_eq!(limits.provider_retries, 0);
+        let (clamped, lowered) = TurnLimits::relaxed().clamp_to(limits);
+        assert_eq!((clamped.provider_retries, lowered), (0, true));
     }
 
     #[test]

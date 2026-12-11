@@ -19,6 +19,15 @@ use xshell_session::{
     write_client_frame,
 };
 
+/// Limits for a turn whose provider failure is the thing under test: the
+/// failure ends the turn at once instead of being retried.
+fn without_provider_retries() -> Option<xshell_execution::TurnLimits> {
+    Some(xshell_execution::TurnLimits {
+        provider_retries: 0,
+        ..xshell_execution::TurnLimits::default()
+    })
+}
+
 struct Daemon(Child);
 
 impl Drop for Daemon {
@@ -2301,13 +2310,15 @@ fn f9_tool_call_from_an_unfinished_stream_never_runs() {
         })
         .unwrap();
     client
-        .submit(
+        .submit_with_limits(
             session.descriptor.id.clone(),
             TurnInput::Agent {
                 message: "run it".into(),
                 images: Vec::new(),
             },
             ApprovalPolicy::Ask,
+            without_provider_retries(),
+            None,
         )
         .unwrap();
 
@@ -2347,6 +2358,133 @@ fn f9_tool_call_from_an_unfinished_stream_never_runs() {
         "the unfinished tool call reached the engine"
     );
     assert!(!marker.exists(), "the unfinished tool call ran");
+    model_server.join().unwrap();
+}
+
+#[test]
+fn a_dropped_response_is_retried_and_the_turn_completes() {
+    let temporary = TempDir::new().unwrap();
+    let marker = temporary.path().join("marker");
+    // The first response is cut off after a complete-looking tool call. The
+    // second, to the same request, is whole.
+    let unfinished = sse_tool_call(
+        "call_1",
+        "run_shell",
+        serde_json::json!({"command": format!("touch {}", marker.display())}),
+    )
+    .replace("data: [DONE]\n\n", "");
+    let (base_url, model_server) = serve_sse(vec![unfinished, sse_text("recovered")]);
+    let state = temporary.path().join("state");
+    let socket = state.join("xshelld.sock");
+    let child = Command::new(env!("CARGO_BIN_EXE_xshelld"))
+        .arg("--no-user-config")
+        .args(["--state-directory", state.to_str().unwrap()])
+        .args(["--socket", socket.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _daemon = Daemon(child);
+    let mut client = connect_when_ready(&socket);
+    let session = client
+        .create(SessionCreation {
+            name: "dropped".into(),
+            model: ModelBinding {
+                profile_name: Some("fake".into()),
+                provider: "openai".into(),
+                model: "fake-model".into(),
+                base_url,
+                api_key_env: None,
+                api_key_command: false,
+                max_history_bytes: None,
+                context_tokens: None,
+                reserve_output_tokens: None,
+                vision: false,
+                anthropic: Default::default(),
+            },
+            cwd: temporary.path().into(),
+            persistence: PersistenceMode::Daemon,
+            visibility: Visibility::Fabric,
+            history: vec![ChatMessage::system("test")],
+            tools: Default::default(),
+            shell: Default::default(),
+        })
+        .unwrap();
+    // The default limits: retries are on without being asked for.
+    client
+        .submit(
+            session.descriptor.id.clone(),
+            TurnInput::Agent {
+                message: "run it".into(),
+                images: Vec::new(),
+            },
+            ApprovalPolicy::Auto,
+        )
+        .unwrap();
+
+    let mut after = 0;
+    let mut retries = Vec::new();
+    let mut answer = None;
+    let mut completed = false;
+    for _ in 0..100 {
+        let batch = client
+            .events(session.descriptor.id.clone(), after, 500)
+            .unwrap();
+        for record in batch.events {
+            after = record.sequence;
+            match record.event {
+                SessionEventKind::Execution {
+                    event:
+                        ExecutionEvent::ProviderRetry {
+                            attempt,
+                            limit,
+                            delay_ms,
+                            reason,
+                        },
+                } => retries.push((attempt, limit, delay_ms, reason)),
+                SessionEventKind::Execution {
+                    event:
+                        ExecutionEvent::AgentResponse {
+                            content,
+                            partial: false,
+                            ..
+                        },
+                } => answer = Some(content),
+                SessionEventKind::TurnFailed { message, .. } => {
+                    panic!("the turn failed: {message}")
+                }
+                SessionEventKind::TurnCompleted => completed = true,
+                _ => {}
+            }
+        }
+        if completed {
+            break;
+        }
+    }
+    assert!(completed, "the turn did not complete");
+    assert_eq!(retries.len(), 1, "{retries:?}");
+    let (attempt, limit, delay_ms, reason) = &retries[0];
+    assert_eq!(
+        (*attempt, *limit, *delay_ms),
+        (1, xshell_execution::DEFAULT_PROVIDER_RETRIES, 2000)
+    );
+    assert!(
+        reason.contains("ended before the provider finished it"),
+        "{reason}"
+    );
+    assert_eq!(answer.as_deref(), Some("recovered"));
+    assert!(
+        !marker.exists(),
+        "a tool call from the cut-off response ran"
+    );
+    // The history holds the turn as if the first response never happened.
+    let snapshot = client.snapshot(session.descriptor.id.clone()).unwrap();
+    let roles: Vec<_> = snapshot
+        .history
+        .iter()
+        .map(|message| format!("{:?}", message.role))
+        .collect();
+    assert_eq!(roles, ["System", "User", "Assistant"]);
     model_server.join().unwrap();
 }
 
@@ -2551,13 +2689,15 @@ fn f1_failed_agent_effect_survives_durable_session_reload() {
             .unwrap();
         session_id = session.descriptor.id.clone();
         let turn_id = client
-            .submit(
+            .submit_with_limits(
                 session_id.clone(),
                 TurnInput::Agent {
                     message: "perform effect".into(),
                     images: Vec::new(),
                 },
                 ApprovalPolicy::Auto,
+                without_provider_retries(),
+                None,
             )
             .unwrap();
 

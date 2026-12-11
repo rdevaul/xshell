@@ -289,6 +289,20 @@ pub enum ExecutionEvent {
         profile: String,
         reason: String,
     },
+    /// A provider request failed for a reason that may pass (a timeout, a
+    /// dropped connection, a response cut off, a rate limit, a server
+    /// fault), and the engine will send it again after `delay_ms`. Text the
+    /// failed request streamed is reported first as a partial response and
+    /// is not part of the answer; the retry starts the response over.
+    ProviderRetry {
+        /// This retry's number, from 1, counted since the last response.
+        attempt: usize,
+        /// The turn's `provider_retries` limit.
+        limit: usize,
+        delay_ms: u64,
+        /// Why the request failed. It can quote the provider.
+        reason: String,
+    },
     /// A `delegate_task` call started a subagent. Its events follow wrapped in
     /// [`ExecutionEvent::Subagent`] until the matching `SubagentFinished`.
     SubagentStarted {
@@ -516,6 +530,10 @@ pub struct TurnPolicy {
     /// Limits for a root turn. A child agent draws from its root turn's
     /// [`TurnBudget`] instead (see [`run_agent_turn_with_budget`]).
     pub limits: TurnLimits,
+    /// The wait before each retry of a failed provider request, by retry
+    /// number from zero. [`crate::provider_retry_delay`] unless a test
+    /// shortens it.
+    pub retry_delay: fn(usize) -> Duration,
 }
 
 impl std::fmt::Debug for TurnPolicy {
@@ -557,6 +575,7 @@ impl Clone for TurnPolicy {
             images: self.images.clone(),
             message_images: self.message_images.clone(),
             limits: self.limits,
+            retry_delay: self.retry_delay,
         }
     }
 }
@@ -577,6 +596,7 @@ impl TurnPolicy {
             images: None,
             message_images: Vec::new(),
             limits: TurnLimits::default(),
+            retry_delay: crate::provider_retry_delay,
         }
     }
 
@@ -785,6 +805,8 @@ pub async fn run_agent_turn_with_budget(
     // When the previous response of this turn ended, for
     // [`ChatRequest::idle_before`].
     let mut last_response_at: Option<std::time::Instant> = None;
+    // Retries of a failed provider request since the last response.
+    let mut provider_retries = 0;
 
     loop {
         if let Err(exhausted) = budget.charge_provider_request() {
@@ -854,6 +876,7 @@ pub async fn run_agent_turn_with_budget(
         };
         if matches!(&outcome, ProviderOutcome::Response(response) if response.is_ok()) {
             last_response_at = Some(std::time::Instant::now());
+            provider_retries = 0;
         }
         for refreshed in agent.take_credential_refreshes() {
             observer.emit(ExecutionEvent::CredentialRefreshed {
@@ -982,6 +1005,38 @@ Start a new session with //new or lower max_history_bytes to continue.",
                         );
                     }
                 }
+            }
+            // A failure that may pass: wait and send the request again. The
+            // history has not changed, so the retry is the same request.
+            Err(error)
+                if error.is_transient() && provider_retries < budget.limits().provider_retries =>
+            {
+                let delay = (policy.retry_delay)(provider_retries);
+                provider_retries += 1;
+                emit_partial_response(observer, streamed_text);
+                observer.emit(ExecutionEvent::ProviderRetry {
+                    attempt: provider_retries,
+                    limit: budget.limits().provider_retries,
+                    delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                    reason: error.to_string(),
+                });
+                let waited = tokio::select! {
+                    () = tokio::time::sleep(delay) => Ok(()),
+                    () = cancellation.wait() => Err(anyhow::anyhow!("agent turn cancelled")),
+                    () = budget.expired() => {
+                        Err(BudgetExhausted::WallTime(budget.limits().wall_time).into())
+                    }
+                };
+                if let Err(stopped) = waited {
+                    preserve_or_rollback_failed_turn(
+                        history,
+                        &rollback_history,
+                        observed_tool_activity,
+                        &format!("{stopped} while waiting to retry a failed provider request"),
+                    );
+                    return Err(stopped);
+                }
+                continue;
             }
             Err(error) => {
                 emit_partial_response(observer, streamed_text);
@@ -2015,7 +2070,7 @@ mod tests {
             let response = self
                 .responses
                 .pop_front()
-                .ok_or_else(|| AdapterError::Transport("script exhausted".into()))?;
+                .ok_or_else(|| AdapterError::InvalidResponse("script exhausted".into()))?;
             if !response.content.is_empty() {
                 events(AgentEvent::TextDelta(response.content.clone()));
             }
@@ -2061,7 +2116,7 @@ mod tests {
             }
             self.responses
                 .pop_front()
-                .ok_or_else(|| AdapterError::Transport("script exhausted".into()))
+                .ok_or_else(|| AdapterError::InvalidResponse("script exhausted".into()))
         }
     }
 
@@ -2172,6 +2227,7 @@ mod tests {
                 ExecutionEvent::TurnAborted => "aborted",
                 ExecutionEvent::HistoryCompacted { .. } => "compacted",
                 ExecutionEvent::CredentialRefreshed { .. } => "credential_refreshed",
+                ExecutionEvent::ProviderRetry { .. } => "provider_retry",
                 ExecutionEvent::AutoContinued { .. } => "continued",
                 ExecutionEvent::WaitingForJobs { .. } => "waiting",
                 ExecutionEvent::SubagentStarted { .. } => "subagent_started",
@@ -4310,7 +4366,7 @@ mod tests {
             self.requests.push(request);
             self.results
                 .pop_front()
-                .unwrap_or_else(|| Err(AdapterError::Transport("script exhausted".into())))
+                .unwrap_or_else(|| Err(AdapterError::InvalidResponse("script exhausted".into())))
         }
     }
 
@@ -4334,7 +4390,11 @@ mod tests {
             ]),
             requests: Vec::new(),
         };
-        let policy = TurnPolicy::new(ApprovalPolicy::Auto);
+        // The failure under test must end the turn, not be retried.
+        let policy = TurnPolicy::new(ApprovalPolicy::Auto).with_limits(TurnLimits {
+            provider_retries: 0,
+            ..TurnLimits::default()
+        });
         let mut history = vec![ChatMessage::system("test")];
         let error = run_agent_turn(
             &mut adapter,
@@ -4745,6 +4805,293 @@ the agent returned an invalid response: invalid arguments for tool {F16_INJECTIO
             .position(|event| matches!(event, ExecutionEvent::AgentResponse { .. }))
             .unwrap();
         assert!(refreshed < response);
+    }
+
+    /// Fails with the scripted errors, in order, before each of which it
+    /// streams `partial`; then answers from `inner`.
+    struct Flaky {
+        failures: VecDeque<AdapterError>,
+        partial: &'static str,
+        attempts: usize,
+        inner: ScriptedAdapter,
+    }
+
+    #[async_trait]
+    impl AgentAdapter for Flaky {
+        fn descriptor(&self) -> AgentDescriptor {
+            self.inner.descriptor()
+        }
+
+        async fn chat_stream(
+            &mut self,
+            request: ChatRequest,
+            events: &mut (dyn FnMut(AgentEvent) + Send),
+        ) -> Result<AssistantResponse, AdapterError> {
+            self.attempts += 1;
+            if let Some(failure) = self.failures.pop_front() {
+                if !self.partial.is_empty() {
+                    events(AgentEvent::TextDelta(self.partial.into()));
+                }
+                return Err(failure);
+            }
+            self.inner.chat_stream(request, events).await
+        }
+    }
+
+    fn timed_out() -> AdapterError {
+        AdapterError::Transport("timed out waiting for https://api.example/v1/messages".into())
+    }
+
+    fn flaky(
+        failures: impl IntoIterator<Item = AdapterError>,
+        responses: impl IntoIterator<Item = AssistantResponse>,
+    ) -> Flaky {
+        Flaky {
+            failures: failures.into_iter().collect(),
+            partial: "",
+            attempts: 0,
+            inner: ScriptedAdapter {
+                responses: responses.into_iter().collect(),
+                requests: Vec::new(),
+            },
+        }
+    }
+
+    /// A policy whose retries do not wait.
+    fn retrying(provider_retries: usize) -> TurnPolicy {
+        let mut policy = TurnPolicy::new(ApprovalPolicy::Auto).with_limits(TurnLimits {
+            provider_retries,
+            ..TurnLimits::default()
+        });
+        policy.retry_delay = |_| Duration::ZERO;
+        policy
+    }
+
+    fn retries(events: &[ExecutionEvent]) -> Vec<(usize, usize)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::ProviderRetry { attempt, limit, .. } => Some((*attempt, *limit)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_provider_timeout_is_retried_and_the_turn_completes() {
+        let temporary = TempDir::new().unwrap();
+        let mut adapter = flaky(
+            [
+                timed_out(),
+                AdapterError::Interrupted("ended before message_stop".into()),
+                AdapterError::Http {
+                    status: 529,
+                    body: "overloaded".into(),
+                },
+            ],
+            [answer("done")],
+        );
+        adapter.partial = "half an ans";
+        let mut observer = scripted_observer();
+        let mut history = vec![ChatMessage::system("sys")];
+        let outcome = run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &retrying(6),
+            &mut observer,
+        )
+        .await;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(adapter.attempts, 4);
+        assert_eq!(retries(&observer.events), [(1, 6), (2, 6), (3, 6)]);
+        // The history is the turn as if nothing had failed: no partial text,
+        // no record of the failures.
+        let roles: Vec<_> = history.iter().map(|message| &message.role).collect();
+        assert_eq!(
+            roles,
+            [
+                &MessageRole::System,
+                &MessageRole::User,
+                &MessageRole::Assistant
+            ]
+        );
+        assert_eq!(history[2].content, "done");
+        // What a failed request streamed is reported as partial, before the
+        // retry is announced.
+        let kinds = kinds(&observer.events);
+        let first_retry = kinds.iter().position(|kind| *kind == "provider_retry");
+        let first_partial = observer.events.iter().position(|event| {
+            matches!(event, ExecutionEvent::AgentResponse { partial: true, content, .. }
+                if content == "half an ans")
+        });
+        assert!(first_partial < first_retry, "{kinds:?}");
+        match &observer.events[first_retry.unwrap()] {
+            ExecutionEvent::ProviderRetry { reason, .. } => {
+                assert!(reason.contains("timed out waiting for"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_stop_at_the_limit_and_the_turn_fails_with_the_last_error() {
+        let temporary = TempDir::new().unwrap();
+        let mut adapter = flaky([timed_out(), timed_out(), timed_out()], [answer("done")]);
+        let mut observer = scripted_observer();
+        let mut history = vec![ChatMessage::system("sys")];
+        let error = run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &retrying(2),
+            &mut observer,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("timed out waiting for"),
+            "{error:#}"
+        );
+        assert_eq!(adapter.attempts, 3);
+        assert_eq!(retries(&observer.events), [(1, 2), (2, 2)]);
+        assert_eq!(history.len(), 1, "a turn that ran no tool is rolled back");
+
+        // Zero turns retries off.
+        let mut adapter = flaky([timed_out()], [answer("done")]);
+        let mut observer = scripted_observer();
+        run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &retrying(0),
+            &mut observer,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(adapter.attempts, 1);
+        assert!(retries(&observer.events).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_request_the_provider_refused_is_not_retried() {
+        let temporary = TempDir::new().unwrap();
+        for refusal in [
+            AdapterError::Http {
+                status: 400,
+                body: "invalid request".into(),
+            },
+            AdapterError::Http {
+                status: 401,
+                body: "bad key".into(),
+            },
+            AdapterError::InvalidResponse("not JSON".into()),
+            AdapterError::Credential("the command failed".into()),
+        ] {
+            let mut adapter = flaky([refusal], [answer("done")]);
+            let mut observer = scripted_observer();
+            let mut history = vec![ChatMessage::system("sys")];
+            run_agent_turn(
+                &mut adapter,
+                &mut history,
+                "hello".into(),
+                temporary.path(),
+                &retrying(6),
+                &mut observer,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(adapter.attempts, 1);
+            assert!(retries(&observer.events).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_retry_count_starts_over_after_a_response_and_tool_work_is_kept() {
+        let temporary = TempDir::new().unwrap();
+        // One retry allowed. A failure, a response with a tool call, then
+        // another failure: the second is again retry 1.
+        let mut adapter = Flaky {
+            failures: VecDeque::new(),
+            partial: "",
+            attempts: 0,
+            inner: ScriptedAdapter {
+                responses: VecDeque::from([calls(vec![list_call("a")]), answer("done")]),
+                requests: Vec::new(),
+            },
+        };
+        struct FailEveryOther(Flaky, bool);
+        #[async_trait]
+        impl AgentAdapter for FailEveryOther {
+            fn descriptor(&self) -> AgentDescriptor {
+                self.0.descriptor()
+            }
+            async fn chat_stream(
+                &mut self,
+                request: ChatRequest,
+                events: &mut (dyn FnMut(AgentEvent) + Send),
+            ) -> Result<AssistantResponse, AdapterError> {
+                self.1 = !self.1;
+                if self.1 {
+                    self.0.failures.push_back(timed_out());
+                }
+                self.0.chat_stream(request, events).await
+            }
+        }
+        adapter.partial = "";
+        let mut adapter = FailEveryOther(adapter, false);
+        let mut observer = scripted_observer();
+        let mut history = vec![ChatMessage::system("sys")];
+        let outcome = run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &retrying(1),
+            &mut observer,
+        )
+        .await;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(adapter.0.attempts, 4);
+        assert_eq!(retries(&observer.events), [(1, 1), (1, 1)]);
+        // The tool ran once: the retry after it did not repeat it.
+        assert_eq!(tool_results(&observer.events).len(), 1);
+        assert_tool_results_complete(&history);
+        // The request sent after the failure is the one that failed.
+        let sent = &adapter.0.inner.requests;
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].messages.len() > sent[0].messages.len());
+    }
+
+    #[tokio::test]
+    async fn the_wall_time_ends_a_wait_for_a_retry() {
+        let temporary = TempDir::new().unwrap();
+        let mut adapter = flaky([timed_out()], [answer("done")]);
+        let mut observer = scripted_observer();
+        let mut history = vec![ChatMessage::system("sys")];
+        let mut policy = TurnPolicy::new(ApprovalPolicy::Auto).with_limits(TurnLimits {
+            wall_time: Duration::from_millis(100),
+            ..TurnLimits::default()
+        });
+        policy.retry_delay = |_| Duration::from_secs(3600);
+        let started = std::time::Instant::now();
+        let error = run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &policy,
+            &mut observer,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(exhaustion(&error), BudgetExhausted::WallTime(_)));
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(adapter.attempts, 1);
+        assert_eq!(history.len(), 1);
     }
 
     #[tokio::test]

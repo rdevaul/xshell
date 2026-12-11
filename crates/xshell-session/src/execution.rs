@@ -1209,6 +1209,8 @@ impl DaemonObserver {
             ExecutionEvent::HistoryCompacted { report } => {
                 self.audit(crate::audit_compaction(report))
             }
+            // Not audited: a retry changes no state and grants nothing.
+            ExecutionEvent::ProviderRetry { .. } => {}
             ExecutionEvent::CredentialRefreshed { profile, reason } => {
                 self.audit(AuditEvent::CredentialRefreshed {
                     profile: profile.clone(),
