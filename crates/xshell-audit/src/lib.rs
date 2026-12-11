@@ -1,10 +1,17 @@
 mod client;
+mod explore;
 mod log;
 mod model;
 mod protocol;
+pub mod render;
 mod verify;
 
 pub use client::{AuditClient, DEFAULT_EXCHANGE_TIMEOUT};
+pub use explore::{
+    AuditDirectory, AuditView, ContextTracker, FlowEvent, FlowFilter, Followed, Follower, Health,
+    IndexRead, IndexStatus, Integrity, LogView, LoggedRecord, Origin, RecordContext, SessionKey,
+    SessionRef, SessionSummary, is_problem, short,
+};
 pub use log::{AuditLogWriter, SigningIdentity};
 pub use model::{
     AUDIT_FORMAT_VERSION, AUDIT_PROTOCOL_VERSION, AuditApproval, AuditCheckpoint, AuditConfig,
@@ -14,6 +21,6 @@ pub use model::{
 };
 pub use protocol::{ClientRequest, ServerResponse};
 pub use verify::{
-    HashingScheme, VerificationReport, VerifyOptions, session_id_from_path, verify_log,
-    verify_log_with,
+    CheckpointIndex, HashingScheme, LogVerifier, TrustedKey, VerificationReport, VerifiedEntry,
+    VerifyOptions, session_id_from_path, verify_log, verify_log_with,
 };
