@@ -198,6 +198,74 @@ unsigned. A log without a final checkpoint fails verification
 a log, for example one still being written, and still warns about its unsigned
 records.
 
+## Checking and exploring logs
+
+`xshell-audit` reads a whole audit directory. It takes the directory from
+`--dir PATH`, `$XSHELL_AUDIT_DIR`, or `audit.directory` in the xshell
+configuration, and the key from `--public-key PATH` or, with a note on standard
+error, the `signing-key.pub` beside the logs. Every command verifies each log
+before it shows anything from it, with the checks `xshell-audit-verify` makes,
+and shows a record only if its log verified up to that record. Text from
+records is printed with control characters and bidirectional overrides
+replaced, so recorded output cannot drive the terminal.
+
+```sh
+xshell-audit check                      # verify every log and the index
+xshell-audit sessions                   # one line per xshell session
+xshell-audit show SESSION               # the flow of events in a session
+xshell-audit event 4c959c05:17          # one record in full
+xshell-audit tail                       # new events as they are logged
+```
+
+`check` verifies every log, binds each to its file name, and compares each
+with `checkpoints.jsonl`: a log rolled back or replaced disagrees with the
+index, and a session the index holds with no log is reported as missing. It
+exits 0 when everything passes and 1 otherwise. A log without a final
+checkpoint is reported as open and does not fail the check, because a running
+session's log looks like that. So does a log whose records after its last
+checkpoint were removed, which nothing signed. `--require-final` makes an open
+log a failure.
+`--verbose` lists the verified logs too.
+
+`sessions` groups logs by xshell session. A session usually has two or more:
+one written by `xshelld` each time it hosted the session, and one by each CLI
+that attached to it. The list gives each session's times, records, turns, turns
+that did not complete, agent errors, reported tokens, and the worst integrity
+state among its logs. Logs that name no session, such as probes of the audit
+service, are listed only with `--all`.
+
+`show` prints one line per record in time order, merged across the session's
+logs by the audit service's timestamp. `SESSION` is an xshell session ID or
+its prefix, a session name, or an audit session ID or its prefix; without it
+every session is shown, with a column naming each record's session. Each line
+gives the time, the record's reference (`<audit session prefix>:<sequence>`),
+the event type and a summary. Records inside a turn are indented, and further
+inside a subagent. `!` marks a record of something going wrong, and `~` a
+record no signed checkpoint covers yet. Filters: `--type a,b`, `--turn ID`,
+`--grep TEXT`, `--problems`, `--last N`. `--checkpoints` adds the signed
+checkpoints. Lines are shortened to the terminal's width (`--width N`,
+`--wide`); output that is not a terminal is not shortened.
+
+`event` prints everything about one record: its session, log, time, peer UID,
+turn, hashes, the checkpoint that signs it or a statement that none does, the
+state of its log, every field of the event in full, and the other records of
+the same tool call.
+
+`tail` first prints the last events already logged (`-n N`, default 10), then
+each new record as it is appended, in every session including ones that start
+later. `--session` and the `show` filters narrow it. Each appended line is
+verified before it is printed. A log that stops verifying, shrinks, or is
+replaced or removed is reported on standard error and no longer followed.
+
+`show`, `sessions` and `event` exit 1, and name the log on standard error,
+when a log behind the answer failed verification; what verified before the
+failure is still shown. Exit status 2 is a usage or input error. `--json`
+prints one object for `check`, `sessions` and `event` and one object per line
+for `show` and `tail`; `--utc` shows UTC instead of local time.
+
+`xshell-audit-verify` remains the tool for one log file on its own. It fails
+for a log without a final checkpoint unless told `--allow-open`.
+
 ## Captured events and current limitations
 
 The initial implementation records session configuration (never API

@@ -473,6 +473,37 @@ pub enum AuditEvent {
     },
 }
 
+impl AuditEvent {
+    /// The event's `type` tag as the log stores it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::SessionStarted { .. } => "session_started",
+            Self::LogicalSessionAttached { .. } => "logical_session_attached",
+            Self::LogicalSessionDetached { .. } => "logical_session_detached",
+            Self::Input { .. } => "input",
+            Self::WorkingDirectoryChanged { .. } => "working_directory_changed",
+            Self::ModelSwitched { .. } => "model_switched",
+            Self::AgentResponse { .. } => "agent_response",
+            Self::AutoContinued { .. } => "auto_continued",
+            Self::AgentError { .. } => "agent_error",
+            Self::ToolRequested { .. } => "tool_requested",
+            Self::TurnStarted { .. } => "turn_started",
+            Self::TurnContext { .. } => "turn_context",
+            Self::TurnFinished { .. } => "turn_finished",
+            Self::ToolDecision { .. } => "tool_decision",
+            Self::ToolResult { .. } => "tool_result",
+            Self::ViewOperation { .. } => "view_operation",
+            Self::ShellFinished { .. } => "shell_finished",
+            Self::TerminalStream { .. } => "terminal_stream",
+            Self::HistoryCompacted { .. } => "history_compacted",
+            Self::CredentialRefreshed { .. } => "credential_refreshed",
+            Self::SubagentStarted { .. } => "subagent_started",
+            Self::SubagentFinished { .. } => "subagent_finished",
+            Self::SessionEnded { .. } => "session_ended",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AuditRecordBody {

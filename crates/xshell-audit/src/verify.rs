@@ -12,14 +12,14 @@ use crate::log::{
     encode_record_body, record_hash, witness_commitment,
 };
 use crate::model::{
-    AUDIT_FORMAT_VERSION, AuditRecordBody, CheckpointBody, MIN_SUPPORTED_AUDIT_FORMAT_VERSION,
-    STORED_BYTES_AUDIT_FORMAT_VERSION,
+    AUDIT_FORMAT_VERSION, AuditCheckpoint, AuditRecord, AuditRecordBody, CheckpointBody,
+    MIN_SUPPORTED_AUDIT_FORMAT_VERSION, STORED_BYTES_AUDIT_FORMAT_VERSION,
 };
 use anyhow::{Context, Result, bail};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -95,44 +95,114 @@ pub fn verify_log_with(
     let reader = BufReader::new(
         File::open(path).with_context(|| format!("cannot open audit log {}", path.display()))?,
     );
-    let mut session_id: Option<String> = None;
-    let mut format: Option<u32> = None;
-    let mut expected_sequence = 1_u64;
-    let mut chain_head = "0".repeat(64);
-    let mut checkpoints = 0_u64;
-    let mut checkpoint_head = "0".repeat(64);
-    let mut signed_records = 0_u64;
-    let mut final_checkpoint = false;
-    let mut last_checkpoint: Option<(u64, String)> = None;
-
+    let mut verifier = LogVerifier::new(key.clone());
     for (index, line) in reader.lines().enumerate() {
-        let line_number = index + 1;
-        let line = line.with_context(|| format!("cannot read line {line_number}"))?;
-        if final_checkpoint {
+        let line = line.with_context(|| format!("cannot read line {}", index + 1))?;
+        verifier.push_line(&line)?;
+    }
+    let mut report = verifier.report()?;
+    if let Some(expected) = &options.session_id
+        && expected != &report.session_id
+    {
+        bail!(
+            "the log holds audit session {}, not the expected {expected}",
+            report.session_id
+        );
+    }
+    if let Some(index) = &options.index {
+        CheckpointIndex::load(index, &key)
+            .and_then(|index| index.check(&report.session_id, verifier.last_checkpoint()))
+            .with_context(|| format!("checkpoint index {} disagrees", index.display()))?;
+        report.index_checked = true;
+    }
+    Ok(report)
+}
+
+/// One entry of a log that passed every check up to and including itself.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VerifiedEntry {
+    Record(AuditRecord),
+    Checkpoint(AuditCheckpoint),
+}
+
+/// Verifies a log one line at a time, so a reader can use each entry as soon
+/// as it is checked and can follow a log that is still being written.
+///
+/// It checks everything `verify_log` checks about the log's own contents.
+/// Binding the log to a session name or a checkpoint index is the caller's.
+#[derive(Debug, Clone)]
+pub struct LogVerifier {
+    key: TrustedKey,
+    line_number: usize,
+    failed: bool,
+    session_id: Option<String>,
+    format: Option<u32>,
+    expected_sequence: u64,
+    chain_head: String,
+    checkpoints: u64,
+    checkpoint_head: String,
+    signed_records: u64,
+    final_checkpoint: bool,
+    last_checkpoint: Option<(u64, String)>,
+}
+
+impl LogVerifier {
+    pub fn new(key: TrustedKey) -> Self {
+        Self {
+            key,
+            line_number: 0,
+            failed: false,
+            session_id: None,
+            format: None,
+            expected_sequence: 1,
+            chain_head: "0".repeat(64),
+            checkpoints: 0,
+            checkpoint_head: "0".repeat(64),
+            signed_records: 0,
+            final_checkpoint: false,
+            last_checkpoint: None,
+        }
+    }
+
+    /// Check the log's next line. After an error the log cannot be trusted
+    /// from that line on, and every later call fails.
+    pub fn push_line(&mut self, line: &str) -> Result<VerifiedEntry> {
+        if self.failed {
+            bail!("verification already failed on line {}", self.line_number);
+        }
+        self.line_number += 1;
+        let result = self.check_line(line);
+        self.failed = result.is_err();
+        result
+    }
+
+    fn check_line(&mut self, line: &str) -> Result<VerifiedEntry> {
+        let line_number = self.line_number;
+        if self.final_checkpoint {
             bail!("entry after the final checkpoint on line {line_number}");
         }
-        reject_duplicate_keys(&line)
+        reject_duplicate_keys(line)
             .with_context(|| format!("invalid audit entry on line {line_number}"))?;
-        let tag: EntryTag = serde_json::from_str(&line)
+        let tag: EntryTag = serde_json::from_str(line)
             .with_context(|| format!("invalid audit entry on line {line_number}"))?;
         match tag.entry {
             EntryKind::Record => {
-                let stored: StoredRecord<'_> = serde_json::from_str(&line)
+                let stored: StoredRecord<'_> = serde_json::from_str(line)
                     .with_context(|| format!("invalid audit record on line {line_number}"))?;
                 let body: AuditRecordBody = serde_json::from_str(stored.body.get())
                     .with_context(|| format!("invalid audit record on line {line_number}"))?;
-                check_format(&mut format, body.format_version, line_number)?;
-                match &session_id {
+                check_format(&mut self.format, body.format_version, line_number)?;
+                match &self.session_id {
                     Some(id) if id != &body.session_id => {
                         bail!("session ID changed on line {line_number}")
                     }
-                    None => session_id = Some(body.session_id.clone()),
+                    None => self.session_id = Some(body.session_id.clone()),
                     _ => {}
                 }
-                if body.sequence != expected_sequence {
+                if body.sequence != self.expected_sequence {
                     bail!("sequence gap on line {line_number}");
                 }
-                if body.previous_hash != chain_head {
+                if body.previous_hash != self.chain_head {
                     bail!("previous hash mismatch on line {line_number}");
                 }
                 let calculated = if stores_bytes(body.format_version) {
@@ -143,66 +213,101 @@ pub fn verify_log_with(
                 if stored.record_hash != calculated {
                     bail!("record hash mismatch on line {line_number}");
                 }
-                chain_head = calculated;
-                expected_sequence += 1;
+                self.chain_head = calculated;
+                self.expected_sequence += 1;
+                Ok(VerifiedEntry::Record(AuditRecord {
+                    body,
+                    record_hash: stored.record_hash,
+                }))
             }
             EntryKind::Checkpoint => {
-                let stored: StoredCheckpoint<'_> = serde_json::from_str(&line)
+                let stored: StoredCheckpoint<'_> = serde_json::from_str(line)
                     .with_context(|| format!("invalid checkpoint on line {line_number}"))?;
                 let body: CheckpointBody = serde_json::from_str(stored.body.get())
                     .with_context(|| format!("invalid checkpoint on line {line_number}"))?;
-                check_format(&mut format, body.format_version, line_number)?;
-                let expected_session = session_id
+                check_format(&mut self.format, body.format_version, line_number)?;
+                let expected_session = self
+                    .session_id
                     .get_or_insert_with(|| body.session_id.clone())
                     .clone();
                 if body.session_id != expected_session
-                    || body.checkpoint_sequence != checkpoints + 1
-                    || body.previous_checkpoint_hash != checkpoint_head
-                    || body.sequence != expected_sequence - 1
-                    || body.chain_head != chain_head
-                    || body.signing_key_id != key.key_id
+                    || body.checkpoint_sequence != self.checkpoints + 1
+                    || body.previous_checkpoint_hash != self.checkpoint_head
+                    || body.sequence != self.expected_sequence - 1
+                    || body.chain_head != self.chain_head
+                    || body.signing_key_id != self.key.key_id
                 {
                     bail!("checkpoint state mismatch on line {line_number}");
                 }
-                verify_checkpoint(&stored, &body, &key)
+                verify_checkpoint(&stored, &body, &self.key)
                     .with_context(|| format!("invalid checkpoint on line {line_number}"))?;
-                checkpoint_head = stored.checkpoint_hash.clone();
-                checkpoints += 1;
-                signed_records = body.sequence;
-                final_checkpoint = body.final_checkpoint;
-                last_checkpoint = Some((body.checkpoint_sequence, stored.checkpoint_hash));
+                self.checkpoint_head = stored.checkpoint_hash.clone();
+                self.checkpoints += 1;
+                self.signed_records = body.sequence;
+                self.final_checkpoint = body.final_checkpoint;
+                self.last_checkpoint =
+                    Some((body.checkpoint_sequence, stored.checkpoint_hash.clone()));
+                Ok(VerifiedEntry::Checkpoint(AuditCheckpoint {
+                    body,
+                    blinding_nonce: stored.blinding_nonce,
+                    witness: stored.witness,
+                    signature: stored.signature,
+                    checkpoint_hash: stored.checkpoint_hash,
+                }))
             }
         }
     }
 
-    let session_id = session_id.context("audit log contains no records")?;
-    let format_version = format.context("audit log contains no records")?;
-    if let Some(expected) = &options.session_id
-        && expected != &session_id
-    {
-        bail!("the log holds audit session {session_id}, not the expected {expected}");
+    /// The lines checked so far, counting one that failed.
+    pub fn lines(&self) -> usize {
+        self.line_number
     }
-    if let Some(index) = &options.index {
-        check_index(index, &session_id, last_checkpoint.as_ref(), &key)
-            .with_context(|| format!("checkpoint index {} disagrees", index.display()))?;
+
+    /// Records checked so far.
+    pub fn records(&self) -> u64 {
+        self.expected_sequence - 1
     }
-    let records = expected_sequence - 1;
-    Ok(VerificationReport {
-        session_id,
-        format_version,
-        hashing: if stores_bytes(format_version) {
-            HashingScheme::StoredBytes
-        } else {
-            HashingScheme::LegacyReencoded
-        },
-        records,
-        checkpoints,
-        final_checkpoint,
-        signed_records,
-        unsigned_records: records - signed_records,
-        chain_head,
-        index_checked: options.index.is_some(),
-    })
+
+    /// Records the last signed checkpoint covers.
+    pub fn signed_records(&self) -> u64 {
+        self.signed_records
+    }
+
+    /// The last entry was a final checkpoint.
+    pub fn is_final(&self) -> bool {
+        self.final_checkpoint
+    }
+
+    /// The sequence and hash of the last checkpoint.
+    pub fn last_checkpoint(&self) -> Option<&(u64, String)> {
+        self.last_checkpoint.as_ref()
+    }
+
+    /// What the lines so far amount to. Fails for a log without records.
+    pub fn report(&self) -> Result<VerificationReport> {
+        let session_id = self
+            .session_id
+            .clone()
+            .context("audit log contains no records")?;
+        let format_version = self.format.context("audit log contains no records")?;
+        let records = self.records();
+        Ok(VerificationReport {
+            session_id,
+            format_version,
+            hashing: if stores_bytes(format_version) {
+                HashingScheme::StoredBytes
+            } else {
+                HashingScheme::LegacyReencoded
+            },
+            records,
+            checkpoints: self.checkpoints,
+            final_checkpoint: self.final_checkpoint,
+            signed_records: self.signed_records,
+            unsigned_records: records - self.signed_records,
+            chain_head: self.chain_head.clone(),
+            index_checked: false,
+        })
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -210,13 +315,15 @@ struct EntryTag {
     entry: EntryKind,
 }
 
-struct TrustedKey {
+/// The public key a log's checkpoints must be signed with.
+#[derive(Debug, Clone)]
+pub struct TrustedKey {
     key: VerifyingKey,
     key_id: String,
 }
 
 impl TrustedKey {
-    fn load(path: &Path) -> Result<Self> {
+    pub fn load(path: &Path) -> Result<Self> {
         let public_hex = fs::read_to_string(path)
             .with_context(|| format!("cannot read public key {}", path.display()))?;
         let public_bytes = hex::decode(public_hex.trim()).context("invalid public key encoding")?;
@@ -227,6 +334,10 @@ impl TrustedKey {
             key: VerifyingKey::from_bytes(&public_bytes).context("invalid Ed25519 public key")?,
             key_id: hex::encode(&Sha256::digest(public_bytes)[..16]),
         })
+    }
+
+    pub fn key_id(&self) -> &str {
+        &self.key_id
     }
 }
 
@@ -292,74 +403,111 @@ fn verify_checkpoint(
         .context("checkpoint signature verification failed")
 }
 
-/// Check the log's last checkpoint against the latest signed checkpoint the
-/// index holds for the session. A log rolled back to an earlier checkpoint,
-/// cut before its first one, or swapped for another copy disagrees with it.
-fn check_index(
-    index: &Path,
-    session_id: &str,
-    last_checkpoint: Option<&(u64, String)>,
-    key: &TrustedKey,
-) -> Result<()> {
-    let reader = BufReader::new(File::open(index).context("cannot open the checkpoint index")?);
-    let mut latest: Option<(u64, String)> = None;
-    for (position, line) in reader.lines().enumerate() {
-        let line_number = position + 1;
-        let line = line.with_context(|| format!("cannot read index line {line_number}"))?;
-        reject_duplicate_keys(&line)
-            .with_context(|| format!("invalid index entry on line {line_number}"))?;
-        let stored: StoredCheckpoint<'_> = serde_json::from_str(&line)
-            .with_context(|| format!("invalid index entry on line {line_number}"))?;
-        if stored.entry.is_some() {
-            bail!("invalid index entry on line {line_number}: unexpected `entry`");
-        }
-        let body: CheckpointBody = serde_json::from_str(stored.body.get())
-            .with_context(|| format!("invalid index entry on line {line_number}"))?;
-        if body.session_id != session_id {
-            continue;
-        }
-        if !supported_format(body.format_version) || body.signing_key_id != key.key_id {
-            bail!("index entry on line {line_number} cannot be verified with this key");
-        }
-        verify_checkpoint(&stored, &body, key)
-            .with_context(|| format!("invalid index entry on line {line_number}"))?;
-        match &latest {
-            Some((sequence, hash)) if *sequence == body.checkpoint_sequence => {
-                if *hash != stored.checkpoint_hash {
-                    bail!(
-                        "the index holds two different checkpoints {sequence} for session {session_id}"
-                    );
-                }
+/// The latest signed checkpoint `checkpoints.jsonl` holds for each session.
+///
+/// A log rolled back to an earlier checkpoint, cut before its first one, or
+/// swapped for another copy disagrees with it.
+#[derive(Debug, Clone, Default)]
+pub struct CheckpointIndex {
+    /// Per session: the latest checkpoint's sequence and hash, or why the
+    /// session's entries cannot be trusted.
+    sessions: HashMap<String, Result<(u64, String), String>>,
+}
+
+impl CheckpointIndex {
+    /// Read an index, verifying every checkpoint in it. A line that is not a
+    /// checkpoint fails the whole index; a checkpoint that does not verify
+    /// fails its session.
+    pub fn load(index: &Path, key: &TrustedKey) -> Result<Self> {
+        let reader = BufReader::new(File::open(index).context("cannot open the checkpoint index")?);
+        let mut sessions: HashMap<String, Result<(u64, String), String>> = HashMap::new();
+        for (position, line) in reader.lines().enumerate() {
+            let line_number = position + 1;
+            let line = line.with_context(|| format!("cannot read index line {line_number}"))?;
+            reject_duplicate_keys(&line)
+                .with_context(|| format!("invalid index entry on line {line_number}"))?;
+            let stored: StoredCheckpoint<'_> = serde_json::from_str(&line)
+                .with_context(|| format!("invalid index entry on line {line_number}"))?;
+            if stored.entry.is_some() {
+                bail!("invalid index entry on line {line_number}: unexpected `entry`");
             }
-            Some((sequence, _)) if *sequence > body.checkpoint_sequence => {}
-            _ => latest = Some((body.checkpoint_sequence, stored.checkpoint_hash)),
+            let body: CheckpointBody = serde_json::from_str(stored.body.get())
+                .with_context(|| format!("invalid index entry on line {line_number}"))?;
+            if matches!(sessions.get(&body.session_id), Some(Err(_))) {
+                continue;
+            }
+            let checked =
+                if !supported_format(body.format_version) || body.signing_key_id != key.key_id {
+                    Err(format!(
+                        "index entry on line {line_number} cannot be verified with this key"
+                    ))
+                } else {
+                    verify_checkpoint(&stored, &body, key).map_err(|error| {
+                        format!("invalid index entry on line {line_number}: {error:#}")
+                    })
+                };
+            let entry = match (checked, sessions.remove(&body.session_id)) {
+                (Err(error), _) => Err(error),
+                (Ok(()), Some(Ok((sequence, hash)))) if sequence == body.checkpoint_sequence => {
+                    if hash == stored.checkpoint_hash {
+                        Ok((sequence, hash))
+                    } else {
+                        Err(format!(
+                            "the index holds two different checkpoints {sequence} for session {}",
+                            body.session_id
+                        ))
+                    }
+                }
+                (Ok(()), Some(Ok(latest))) if latest.0 > body.checkpoint_sequence => Ok(latest),
+                (Ok(()), _) => Ok((body.checkpoint_sequence, stored.checkpoint_hash)),
+            };
+            sessions.insert(body.session_id, entry);
         }
+        Ok(Self { sessions })
     }
-    let Some((indexed_sequence, indexed_hash)) = latest else {
-        bail!("the index has no checkpoint for session {session_id}");
-    };
-    let Some((log_sequence, log_hash)) = last_checkpoint else {
-        bail!(
-            "the index holds checkpoint {indexed_sequence} for this session but the log has none: \
-             the log was truncated or replaced"
-        );
-    };
-    if indexed_sequence > *log_sequence {
-        bail!(
-            "the index holds checkpoint {indexed_sequence} for this session but the log ends at \
-             checkpoint {log_sequence}: the log was truncated or rolled back"
-        );
+
+    /// Every session the index holds a checkpoint for.
+    pub fn sessions(&self) -> impl Iterator<Item = &str> {
+        self.sessions.keys().map(String::as_str)
     }
-    if indexed_sequence < *log_sequence {
-        bail!(
-            "the log holds checkpoint {log_sequence} but the index ends at checkpoint \
-             {indexed_sequence} for this session: the index was truncated or rolled back"
-        );
+
+    pub fn contains(&self, session_id: &str) -> bool {
+        self.sessions.contains_key(session_id)
     }
-    if indexed_hash != *log_hash {
-        bail!("checkpoint {log_sequence} differs from the one in the index: the log was replaced");
+
+    /// Check a log's last checkpoint (its sequence and hash) against the
+    /// latest one the index holds for the session.
+    pub fn check(&self, session_id: &str, last_checkpoint: Option<&(u64, String)>) -> Result<()> {
+        let (indexed_sequence, indexed_hash) = match self.sessions.get(session_id) {
+            None => bail!("the index has no checkpoint for session {session_id}"),
+            Some(Err(error)) => bail!("{error}"),
+            Some(Ok(latest)) => latest,
+        };
+        let Some((log_sequence, log_hash)) = last_checkpoint else {
+            bail!(
+                "the index holds checkpoint {indexed_sequence} for this session but the log has \
+                 none: the log was truncated or replaced"
+            );
+        };
+        if indexed_sequence > log_sequence {
+            bail!(
+                "the index holds checkpoint {indexed_sequence} for this session but the log ends \
+                 at checkpoint {log_sequence}: the log was truncated or rolled back"
+            );
+        }
+        if indexed_sequence < log_sequence {
+            bail!(
+                "the log holds checkpoint {log_sequence} but the index ends at checkpoint \
+                 {indexed_sequence} for this session: the index was truncated or rolled back"
+            );
+        }
+        if indexed_hash != log_hash {
+            bail!(
+                "checkpoint {log_sequence} differs from the one in the index: the log was replaced"
+            );
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Reject a JSON document that repeats a key in any object. Typed parsing
