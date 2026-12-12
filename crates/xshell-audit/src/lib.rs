@@ -4,6 +4,7 @@ mod log;
 mod model;
 mod protocol;
 pub mod render;
+pub mod tui;
 mod verify;
 
 pub use client::{AuditClient, DEFAULT_EXCHANGE_TIMEOUT};
