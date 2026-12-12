@@ -257,6 +257,20 @@ later. `--session` and the `show` filters narrow it. Each appended line is
 verified before it is printed. A log that stops verifying, shrinks, or is
 replaced or removed is reported on standard error and no longer followed.
 
+`tui` is a draft of a full-screen browser over the same views: the session
+list, a session's flow with a preview of the selected record, one record in
+full, and the state of every log (`c`). The title line always gives the count
+of verified, open and failed logs and turns red when anything failed. In a
+flow, `p` keeps only problems, `t` and `/` filter by type and text, `T` keeps
+the selected record's turn, `x` clears the filters, and `f` follows new
+records. Color says who acted and what to trust: user input is bold, model responses
+blue, tool calls cyan, turn and subagent boundaries magenta, shell activity
+green, session bookkeeping dim, and any problem red; integrity states are
+green for verified, yellow for open or unsigned, red for failed. `--color
+never` or `NO_COLOR` leaves weight and reverse video only. It reads and
+verifies the directory again whenever a log changes. It
+counts every character as one column, so wide characters can misalign a line.
+
 `show`, `sessions` and `event` exit 1, and name the log on standard error,
 when a log behind the answer failed verification; what verified before the
 failure is still shown. Exit status 2 is a usage or input error. `--json`

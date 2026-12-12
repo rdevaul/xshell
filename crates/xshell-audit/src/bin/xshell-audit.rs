@@ -111,6 +111,12 @@ enum Command {
         /// `<audit session ID or prefix>:<sequence>`, as `show` prints it.
         reference: String,
     },
+    /// Browse sessions, events and log states full-screen.
+    Tui {
+        /// Open on this session: an xshell session ID or its prefix, a
+        /// session name, or an audit session ID or its prefix.
+        session: Option<String>,
+    },
     /// Show events as they are logged, in every session.
     Tail {
         /// Follow only this session: an xshell session ID or its prefix, a
@@ -283,6 +289,15 @@ fn run(args: Args) -> Result<bool> {
                 );
             }
             Ok(event.log.health() != Health::Failed)
+        }
+        Command::Tui { session } => {
+            let mut app =
+                xshell_audit::tui::App::new(directory, key, adjacent_key, args.utc, style.color)?;
+            if let Some(session) = session {
+                app.open_selector(session)?;
+            }
+            xshell_audit::tui::run(app)?;
+            Ok(true)
         }
         Command::Tail {
             session,
