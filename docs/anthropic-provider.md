@@ -171,8 +171,17 @@ apply. Events are handled as follows:
 **Eager tool input.** With `eager_input_streaming`, the server no longer validates tool input,
 so a truncated stream can leave invalid JSON. OpenClaw repairs string literals (`:640-650`).
 xshell does not repair. It refuses the call as `InvalidToolArguments`, and the model sees the
-refusal and retries. A stop reason of `max_tokens` with an open tool call is reported as such,
-telling the operator to raise `max_output_tokens`.
+refusal and retries. A stop reason of `max_tokens` with a tool call in the response is
+`ToolCallCutOff`: none of the response's calls run. The engine drops the response, tells the
+model that it was cut off and to make smaller calls, and continues the turn. This counts
+against `auto_continues`. A second cut-off in a row, or one with no continuation left, fails
+the turn with a message telling the operator to raise `max_output_tokens`.
+
+**Tokens of a failed response.** A response that began and then failed (a cut-off tool call, a
+stream that ended before `message_stop`, an error inside the stream) was still generated and
+billed. The adapter keeps the usage that `message_start` and `message_delta` had reported, and
+the engine counts it toward the turn's `usage.tokens` and its `tokens` limit. The output count
+is the last one reported, which for a broken stream can be lower than what was generated.
 
 **`stop_reason` mapping** to `AssistantResponse.finish_reason`, which the engine's auto-continue
 logic reads (`engine.rs:582`):
@@ -181,7 +190,7 @@ logic reads (`engine.rs:582`):
 |---|---|---|
 | `end_turn`, `stop_sequence` | `stop` | Turn may end |
 | `tool_use` | `tool_calls` | Run tools |
-| `max_tokens`, `model_context_window_exceeded` | `length` | Not retried, as today |
+| `max_tokens`, `model_context_window_exceeded` | `length` | Text only: the turn ends with it. With a tool call: `ToolCallCutOff`, see above |
 | `pause_turn` | `pause` | Resend unchanged, counted against `auto_continues` (server tools only; not expected without them) |
 | `refusal` | `refusal` | Turn fails with a fixed reason. The category from `stop_details` goes in the record; the explanation text is the provider's, so it is capped and quoted |
 | `compaction` | `stop` | See §5.2 |

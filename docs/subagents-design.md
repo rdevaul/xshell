@@ -236,10 +236,10 @@ Step 2 implements this as `TurnLimits` (on `TurnPolicy`) and `TurnBudget`
 | `tool_calls_per_response` | 64 | Calls in one response | Calls past the limit are refused; the turn continues so the model can resend |
 | `wall_time` | 60 min | Elapsed time since the root turn started | Checked before every request and call, and enforced during provider requests; a running tool is bounded by its own timeout |
 | `shell_timeout` | 60 s | One `run_shell` call | The command's process group is killed and the call reports the timeout |
-| `auto_continues` | 2 | Automatic continuations per agent | The turn ends with the response it has |
+| `auto_continues` | 2 | Automatic continuations per agent, including one after a tool call cut off by the output token limit | The turn ends with the response it has; a cut-off tool call fails the turn |
 | `tool_output_bytes` | 8 MiB | Bytes of tool results returned to the model | The crossing result is kept; the turn fails at its next request or call |
 | `provider_retries` | 6 | Retries in a row of a provider request that failed for a transient reason | The turn fails with the last error |
-| `tokens` | none | Tokens the providers report: input, output, cache reads and cache writes | The crossing response is kept; the turn fails at its next request or call. A response with no usage also fails the turn |
+| `tokens` | none | Tokens the providers report: input, output, cache reads and cache writes. A response that failed after it began is counted too | The crossing response is kept; the turn fails at its next request or call. A response with no usage also fails the turn |
 
 The defaults are the built-in `default` profile; limit profiles are
 configurable, and the daemon clamps them to its `max_limits`

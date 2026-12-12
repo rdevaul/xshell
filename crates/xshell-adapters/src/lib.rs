@@ -7,7 +7,9 @@ mod openai;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use std::time::Duration;
-use xshell_core::{AdapterError, AgentDescriptor, AgentEvent, AssistantResponse, ChatRequest};
+use xshell_core::{
+    AdapterError, AgentDescriptor, AgentEvent, AssistantResponse, ChatRequest, TokenUsage,
+};
 
 pub use anthropic::{AnthropicAdapter, AnthropicAuth, AnthropicOptions, CacheTtl};
 pub use credential::{CredentialRefreshed, CredentialSource, IssuedCredential, RefreshReason};
@@ -199,11 +201,32 @@ pub trait AgentAdapter: Send {
         Vec::new()
     }
 
+    /// What the provider sent of the response that the last
+    /// [`Self::chat_stream`] call returned an error for, when a response had
+    /// begun. `None` when the last call succeeded, or failed before the
+    /// provider answered (a refused connection, an HTTP error status).
+    ///
+    /// A response that fails part-way was still generated, and is billed, so
+    /// the engine counts its tokens like any other response's.
+    fn take_failed_response(&mut self) -> Option<FailedResponse> {
+        None
+    }
+
     async fn chat_stream(
         &mut self,
         request: ChatRequest,
         events: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<AssistantResponse, AdapterError>;
+}
+
+/// A response that began and then failed: the stream broke, or it ended in
+/// a state that cannot be acted on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FailedResponse {
+    /// The tokens the provider had reported when the response failed, if it
+    /// had reported any. Output is the count at the last report, which can
+    /// be lower than what was generated.
+    pub usage: Option<TokenUsage>,
 }
 
 async fn stream_lines(
@@ -430,7 +453,12 @@ call(s) were not run"
     } else {
         match finish_reason {
             None | Some("stop" | "tool_calls" | "function_call") => return Ok(()),
-            Some("length") => "the response was cut off by the output token limit".to_owned(),
+            Some("length") => {
+                return Err(AdapterError::ToolCallCutOff {
+                    calls: tool_calls,
+                    tool: None,
+                });
+            }
             Some("content_filter") => {
                 "the response was stopped by the provider's content filter".to_owned()
             }

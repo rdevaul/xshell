@@ -209,7 +209,7 @@ incompatible change increments `schema`.
 | `turn_started` | `approval`, `limits`, `requested_approval`?, `requested_limits`? | The daemon started the turn with this approval mode and these limits; the `requested_*` fields appear when it lowered what was asked |
 | `text` | `text` | Streamed response text |
 | `assistant_message` | `content`, `tool_calls`, `finish_reason`?, `reasoning`?, `usage`? | One complete model response; `reasoning` is the readable reasoning the provider reported, such as an Anthropic profile's summarized thinking; `usage` is the response's token counts (`input`, `output`, `cache_read`, `cache_write`, `cache_write_1h`?), as in [Usage](#usage) |
-| `auto_continued` | `reason` | The turn continued automatically after an unfinished response |
+| `auto_continued` | `reason` | The turn continued automatically after an unfinished response. `tool_call_cut_off` means the output token limit stopped a response during a tool call: the call was not run, the response was dropped, and the model was told to make smaller calls |
 | `tool_requested` | `call_id`, `name`, `arguments` | The model asked for a tool |
 | `approval_needed` | `call_id`, `name`, `arguments`, `reason`? | A gated call needs a decision |
 | `approval_decided` | `call_id`, `decision`, `source` | The run's own decision on that call |
@@ -267,6 +267,10 @@ the turn and its subagents:
   lifetime, which is billed at a higher rate.
 - `unreported_responses` appears when some responses came from a provider
   that reported no usage, so the counts miss them.
+- A response that began and then failed is counted too, with the tokens
+  its provider had reported by then: a response cut off during a tool call,
+  or a stream that broke and was retried. A request that failed before the
+  provider answered counts for nothing.
 - `limit` appears when the turn has a token limit. It applies to
   `input + output + cache_read + cache_write`.
 

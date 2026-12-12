@@ -1,5 +1,5 @@
 use crate::images::{Laid, lay_out};
-use crate::{AgentAdapter, stream_lines};
+use crate::{AgentAdapter, FailedResponse, stream_lines};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,9 @@ pub struct OllamaAdapter {
     base_url: String,
     model: String,
     vision: bool,
+    /// Set when the last response failed after it began. Ollama reports no
+    /// token counts, so this only says that a response went uncounted.
+    failed: Option<FailedResponse>,
 }
 
 impl OllamaAdapter {
@@ -23,6 +26,7 @@ impl OllamaAdapter {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             model: model.into(),
             vision: false,
+            failed: None,
         }
     }
 
@@ -164,11 +168,16 @@ impl AgentAdapter for OllamaAdapter {
         self.vision
     }
 
+    fn take_failed_response(&mut self) -> Option<FailedResponse> {
+        self.failed.take()
+    }
+
     async fn chat_stream(
         &mut self,
         request: ChatRequest,
         events: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<AssistantResponse, AdapterError> {
+        self.failed = None;
         let messages = request.messages_with_context();
         let laid = lay_out(&messages, &request.images, self.vision);
         let messages = laid.iter().map(OllamaMessage::from).collect();
@@ -191,68 +200,77 @@ impl AgentAdapter for OllamaAdapter {
             });
         let response = crate::send_with_retry(request).await?;
 
-        let mut content = String::new();
-        let mut tool_calls = Vec::new();
-        let mut tool_argument_bytes = 0_usize;
-        let mut done = false;
-        let mut done_reason = None;
-        stream_lines(response, |line| {
-            if line.trim().is_empty() {
-                return Ok(());
-            }
-            let chunk: OllamaChunk = serde_json::from_str(line)
-                .map_err(|error| AdapterError::InvalidResponse(error.to_string()))?;
-            if let Some(error) = &chunk.error {
-                return Err(crate::stream_error(error));
-            }
-            if chunk.done {
-                done = true;
-                done_reason = chunk.done_reason;
-            }
-            if !chunk.message.content.is_empty() {
-                content.push_str(&chunk.message.content);
-                events(AgentEvent::TextDelta(chunk.message.content));
-            }
-            for call in chunk.message.tool_calls {
-                if tool_calls.len() >= crate::MAX_TOOL_CALLS {
-                    return Err(AdapterError::InvalidResponse(format!(
-                        "the agent endpoint returned more than {} tool calls",
-                        crate::MAX_TOOL_CALLS
-                    )));
+        let mut began = false;
+        let result = async {
+            let mut content = String::new();
+            let mut tool_calls = Vec::new();
+            let mut tool_argument_bytes = 0_usize;
+            let mut done = false;
+            let mut done_reason = None;
+            stream_lines(response, |line| {
+                if line.trim().is_empty() {
+                    return Ok(());
                 }
-                let argument_bytes = call.function.arguments.to_string().len();
-                tool_argument_bytes = tool_argument_bytes
-                    .checked_add(argument_bytes)
-                    .filter(|size| *size <= crate::MAX_TOOL_ARGUMENT_BYTES)
-                    .ok_or_else(|| {
-                        AdapterError::InvalidResponse(format!(
-                            "streamed tool arguments exceed {} bytes",
-                            crate::MAX_TOOL_ARGUMENT_BYTES
-                        ))
-                    })?;
-                if call.function.name.is_empty() {
-                    return Err(AdapterError::InvalidResponse(format!(
-                        "tool call {} has no function name",
-                        tool_calls.len()
-                    )));
+                began = true;
+                let chunk: OllamaChunk = serde_json::from_str(line)
+                    .map_err(|error| AdapterError::InvalidResponse(error.to_string()))?;
+                if let Some(error) = &chunk.error {
+                    return Err(crate::stream_error(error));
                 }
-                tool_calls.push(ToolCall {
-                    id: format!("ollama-call-{}", tool_calls.len()),
-                    name: call.function.name,
-                    arguments: call.function.arguments,
-                });
-            }
-            Ok(())
-        })
-        .await?;
+                if chunk.done {
+                    done = true;
+                    done_reason = chunk.done_reason;
+                }
+                if !chunk.message.content.is_empty() {
+                    content.push_str(&chunk.message.content);
+                    events(AgentEvent::TextDelta(chunk.message.content));
+                }
+                for call in chunk.message.tool_calls {
+                    if tool_calls.len() >= crate::MAX_TOOL_CALLS {
+                        return Err(AdapterError::InvalidResponse(format!(
+                            "the agent endpoint returned more than {} tool calls",
+                            crate::MAX_TOOL_CALLS
+                        )));
+                    }
+                    let argument_bytes = call.function.arguments.to_string().len();
+                    tool_argument_bytes = tool_argument_bytes
+                        .checked_add(argument_bytes)
+                        .filter(|size| *size <= crate::MAX_TOOL_ARGUMENT_BYTES)
+                        .ok_or_else(|| {
+                            AdapterError::InvalidResponse(format!(
+                                "streamed tool arguments exceed {} bytes",
+                                crate::MAX_TOOL_ARGUMENT_BYTES
+                            ))
+                        })?;
+                    if call.function.name.is_empty() {
+                        return Err(AdapterError::InvalidResponse(format!(
+                            "tool call {} has no function name",
+                            tool_calls.len()
+                        )));
+                    }
+                    tool_calls.push(ToolCall {
+                        id: format!("ollama-call-{}", tool_calls.len()),
+                        name: call.function.name,
+                        arguments: call.function.arguments,
+                    });
+                }
+                Ok(())
+            })
+            .await?;
 
-        crate::require_dispatchable(done, done_reason.as_deref(), tool_calls.len())?;
-        Ok(AssistantResponse {
-            content,
-            tool_calls,
-            finish_reason: done_reason,
-            ..Default::default()
-        })
+            crate::require_dispatchable(done, done_reason.as_deref(), tool_calls.len())?;
+            Ok(AssistantResponse {
+                content,
+                tool_calls,
+                finish_reason: done_reason,
+                ..Default::default()
+            })
+        }
+        .await;
+        if result.is_err() && began {
+            self.failed = Some(FailedResponse { usage: None });
+        }
+        result
     }
 }
 
@@ -325,6 +343,7 @@ mod tests {
             Err(
                 error @ (AdapterError::InvalidResponse(_)
                 | AdapterError::Interrupted(_)
+                | AdapterError::ToolCallCutOff { .. }
                 | AdapterError::StreamError(_)),
             ) => {
                 let message = error.to_string();
