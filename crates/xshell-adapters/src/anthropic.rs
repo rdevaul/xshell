@@ -10,7 +10,7 @@
 
 use crate::credential::Credentials;
 use crate::images::{Laid, lay_out};
-use crate::{AgentAdapter, CredentialRefreshed, CredentialSource, stream_lines};
+use crate::{AgentAdapter, CredentialRefreshed, CredentialSource, FailedResponse, stream_lines};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::Deserialize;
@@ -317,6 +317,8 @@ pub struct AnthropicAdapter {
     /// [`LONG_PAUSE`] or more. The daemon builds an adapter for each turn,
     /// so this is per turn there.
     long_pause: bool,
+    /// What arrived of the last response, when it failed after it began.
+    failed: Option<FailedResponse>,
 }
 
 impl AnthropicAdapter {
@@ -333,6 +335,7 @@ impl AnthropicAdapter {
             vision: false,
             options: AnthropicOptions::default(),
             long_pause: false,
+            failed: None,
         }
     }
 
@@ -906,6 +909,8 @@ struct Collected {
     /// The compaction steps of the latest `usage.iterations`, which the
     /// top-level counts leave out.
     compaction_usage: TokenUsage,
+    /// Whether any event of the response arrived.
+    began: bool,
 }
 
 impl Collected {
@@ -914,6 +919,7 @@ impl Collected {
         event: StreamEvent,
         events: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<(), AdapterError> {
+        self.began = true;
         match event.kind.as_str() {
             "content_block_start" => {
                 let index = event_index(&event)?;
@@ -1212,14 +1218,26 @@ impl Collected {
             .count()
     }
 
+    /// Every token reported so far: the message steps and the compaction
+    /// steps together.
+    fn reported_usage(&self) -> Option<TokenUsage> {
+        self.usage.map(|usage| TokenUsage {
+            compactions: self.compactions as u64,
+            ..usage + self.compaction_usage
+        })
+    }
+
     /// The response, once the stream has ended.
     fn finish(self, requested_model: &str) -> Result<AssistantResponse, AdapterError> {
         let calls = self.tool_calls.len() + self.open_tool_calls();
         if self.stop_reason.as_deref() == Some("max_tokens") && self.open_tool_calls() > 0 {
-            return Err(AdapterError::InvalidResponse(format!(
-                "the response was cut off by the output token limit in the middle of a tool \
-call; raise max_output_tokens. Its {calls} tool call(s) were not run"
-            )));
+            // The unfinished call: blocks arrive in index order, so it is
+            // the last one open.
+            let tool = self.open.values().rev().find_map(|block| match block {
+                Block::ToolUse { name, .. } => Some(name.clone()),
+                _ => None,
+            });
+            return Err(AdapterError::ToolCallCutOff { calls, tool });
         }
         if !self.stopped {
             return Err(AdapterError::Interrupted(format!(
@@ -1248,6 +1266,7 @@ call; raise max_output_tokens. Its {calls} tool call(s) were not run"
             }
         };
         crate::require_dispatchable(true, Some(finish_reason), self.tool_calls.len())?;
+        let usage = self.reported_usage();
         // Kept only when thinking or compaction needs exact replay;
         // otherwise the text and tool calls rebuild the same message.
         // A compaction block is replayed too: the API continues from it.
@@ -1277,10 +1296,7 @@ call; raise max_output_tokens. Its {calls} tool call(s) were not run"
             finish_reason: Some(finish_reason.to_owned()),
             provider_blocks,
             compaction,
-            usage: self.usage.map(|usage| TokenUsage {
-                compactions: self.compactions as u64,
-                ..usage + self.compaction_usage
-            }),
+            usage,
         })
     }
 }
@@ -1358,11 +1374,16 @@ impl AgentAdapter for AnthropicAdapter {
         self.credentials.take_refreshed()
     }
 
+    fn take_failed_response(&mut self) -> Option<FailedResponse> {
+        self.failed.take()
+    }
+
     async fn chat_stream(
         &mut self,
         request: ChatRequest,
         events: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<AssistantResponse, AdapterError> {
+        self.failed = None;
         self.note_pause(&request);
         let body = self.body(&request);
         let mut attempt = 0;
@@ -1415,7 +1436,12 @@ impl AgentAdapter for AnthropicAdapter {
             collected.handle(event, events)
         })
         .await;
-        match streamed {
+        // Taken before `finish` consumes the collector: a response that
+        // fails from here on was still generated and billed.
+        let failed = collected.began.then(|| FailedResponse {
+            usage: collected.reported_usage(),
+        });
+        let result = match streamed {
             // The API's answer to a request body over its size limit.
             Err(AdapterError::Http { status: 413, .. }) => Err(AdapterError::ContextOverflow {
                 prompt_tokens: None,
@@ -1423,7 +1449,11 @@ impl AgentAdapter for AnthropicAdapter {
             }),
             Err(error) => Err(error),
             Ok(()) => collected.finish(&self.model),
+        };
+        if result.is_err() {
+            self.failed = failed;
         }
+        result
     }
 }
 
@@ -1502,6 +1532,7 @@ mod tests {
                 error @ (AdapterError::InvalidResponse(_)
                 | AdapterError::Interrupted(_)
                 | AdapterError::StreamError(_)
+                | AdapterError::ToolCallCutOff { .. }
                 | AdapterError::InvalidToolArguments { .. }),
             ) => {
                 let message = error.to_string();
@@ -1829,7 +1860,96 @@ mod tests {
         events.extend(tool_block(0, "toolu_a", "write", &["{\"text\":\"abc"]));
         events.pop(); // the block never closes
         events.extend(stop("max_tokens"));
-        assert_refused(stream(sse(&events)).await, "raise max_output_tokens");
+        assert_refused(stream(sse(&events)).await, "Raise max_output_tokens");
+    }
+
+    /// Streams `events` to a new adapter, and returns what the adapter then
+    /// says of a failed response.
+    async fn failed_response_of(
+        events: &[Value],
+    ) -> (
+        Result<AssistantResponse, AdapterError>,
+        Option<FailedResponse>,
+    ) {
+        let (base_url, server) = serve_once("text/event-stream", sse(events));
+        let mut adapter = AnthropicAdapter::new(base_url, "m", None);
+        let result = adapter
+            .chat_stream(
+                ChatRequest::new(vec![ChatMessage::user("hello")], Vec::new()),
+                &mut |_| {},
+            )
+            .await;
+        server.join().unwrap();
+        let failed = adapter.take_failed_response();
+        assert_eq!(adapter.take_failed_response(), None, "taken once");
+        (result, failed)
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_tool_call_names_the_call_and_keeps_its_tokens() {
+        // A finished call, then one the limit stopped part-way.
+        let mut events = vec![start()];
+        events.extend(tool_block(0, "toolu_a", "read_file", &["{\"path\":\"a\"}"]));
+        events.extend(tool_block(
+            1,
+            "toolu_b",
+            "run_shell",
+            &["{\"command\":\"cat"],
+        ));
+        events.pop(); // the block never closes
+        events.push(
+            json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"},
+            "usage": {"output_tokens": 64_000}}),
+        );
+        events.push(json!({"type": "message_stop"}));
+        let (result, failed) = failed_response_of(&events).await;
+        match result {
+            Err(AdapterError::ToolCallCutOff { calls, tool }) => {
+                assert_eq!(calls, 2);
+                assert_eq!(tool.as_deref(), Some("run_shell"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let usage = failed.unwrap().usage.unwrap();
+        assert_eq!((usage.input, usage.output), (10, 64_000));
+    }
+
+    #[tokio::test]
+    async fn a_response_that_fails_after_it_began_keeps_the_tokens_reported() {
+        // The connection drops after `message_delta` and before
+        // `message_stop`.
+        let mut events = vec![start()];
+        events.extend(text_block(0, "half"));
+        events.push(stop("end_turn")[0].clone());
+        let (result, failed) = failed_response_of(&events).await;
+        assert!(
+            matches!(result, Err(AdapterError::Interrupted(_))),
+            "{result:?}"
+        );
+        let usage = failed.unwrap().usage.unwrap();
+        assert_eq!((usage.input, usage.output), (10, 5));
+
+        // Only `message_start` arrived: its counts are what is known.
+        let (result, failed) = failed_response_of(&[start()]).await;
+        assert!(
+            matches!(result, Err(AdapterError::Interrupted(_))),
+            "{result:?}"
+        );
+        let usage = failed.unwrap().usage.unwrap();
+        assert_eq!((usage.input, usage.output), (10, 1));
+
+        // Nothing arrived, so there is no response to count.
+        let (result, failed) = failed_response_of(&[]).await;
+        assert!(result.is_err());
+        assert_eq!(failed, None);
+
+        // A response that succeeded reports its tokens itself.
+        let mut events = vec![start()];
+        events.extend(text_block(0, "done"));
+        events.extend(stop("end_turn"));
+        let (result, failed) = failed_response_of(&events).await;
+        assert_eq!(result.unwrap().usage.unwrap().output, 5);
+        assert_eq!(failed, None);
     }
 
     #[tokio::test]

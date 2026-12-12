@@ -666,6 +666,20 @@ pub enum AdapterError {
     /// the connection is dropped. Nothing in it was acted on.
     #[error("the agent's response was cut off: {0}")]
     Interrupted(String),
+    /// The provider stopped the response at the output token limit while it
+    /// held a tool call, so the call's arguments may be incomplete. None of
+    /// the response's `calls` tool calls ran. `tool` is the name the model
+    /// gave the unfinished call, when the adapter knows it; it was never
+    /// checked against a toolset.
+    ///
+    /// The same request would be cut off again, so this is not transient.
+    /// The engine can still go on by telling the model what happened.
+    #[error(
+        "the agent returned an invalid response: the response was cut off by the output token \
+limit during a tool call, so its {calls} tool call(s) were not run. Raise max_output_tokens, or \
+have the agent make smaller calls"
+    )]
+    ToolCallCutOff { calls: usize, tool: Option<String> },
     /// The provider sent an error object or string inside an otherwise
     /// successful stream. The text is the provider's, quoted and capped.
     #[error("the agent endpoint reported an error mid-stream: {0}")]
@@ -710,6 +724,7 @@ impl AdapterError {
             Self::Unsupported(_)
             | Self::Credential(_)
             | Self::InvalidResponse(_)
+            | Self::ToolCallCutOff { .. }
             | Self::InvalidToolArguments { .. }
             | Self::ContextOverflow { .. } => false,
         }
@@ -737,6 +752,10 @@ impl AdapterError {
             }
             Self::InvalidResponse(_) => "the agent returned an invalid response".to_owned(),
             Self::Interrupted(_) => "the agent's response was cut off".to_owned(),
+            Self::ToolCallCutOff { calls, .. } => format!(
+                "the agent's response was cut off by the output token limit during a tool \
+                 call; its {calls} tool call(s) were not run"
+            ),
             Self::StreamError(_) => "the agent endpoint reported a stream error".to_owned(),
             Self::InvalidToolArguments { .. } => {
                 "the agent returned a tool call with invalid tool arguments".to_owned()

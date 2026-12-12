@@ -1,6 +1,6 @@
 use crate::credential::Credentials;
 use crate::images::{Laid, lay_out};
-use crate::{AgentAdapter, CredentialRefreshed, CredentialSource, stream_lines};
+use crate::{AgentAdapter, CredentialRefreshed, CredentialSource, FailedResponse, stream_lines};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,8 @@ pub struct OpenAiCompatibleAdapter {
     model: String,
     credentials: Credentials,
     vision: bool,
+    /// What arrived of the last response, when it failed after it began.
+    failed: Option<FailedResponse>,
 }
 
 impl OpenAiCompatibleAdapter {
@@ -32,6 +34,7 @@ impl OpenAiCompatibleAdapter {
             model: model.into(),
             credentials: Credentials::fixed(api_key),
             vision: false,
+            failed: None,
         }
     }
 
@@ -246,11 +249,16 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
         self.credentials.take_refreshed()
     }
 
+    fn take_failed_response(&mut self) -> Option<FailedResponse> {
+        self.failed.take()
+    }
+
     async fn chat_stream(
         &mut self,
         request: ChatRequest,
         events: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<AssistantResponse, AdapterError> {
+        self.failed = None;
         let messages = request.messages_with_context();
         let laid = lay_out(&messages, &request.images, self.vision);
         let messages = laid.iter().map(OpenAiMessage::from).collect();
@@ -293,130 +301,141 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
             break response;
         };
 
-        let mut content = String::new();
-        let mut reasoning = String::new();
-        let mut finish_reason = None;
-        let mut saw_done = false;
-        let mut partial_calls = BTreeMap::<usize, ToolCallAccumulator>::new();
-        let mut tool_argument_bytes = 0_usize;
+        // Outside the block that can fail, so a response that began and
+        // then failed still says what the provider reported for it.
         let mut usage = None;
-        stream_lines(response, |line| {
-            let Some(data) = line.trim().strip_prefix("data:") else {
-                return Ok(());
-            };
-            let data = data.trim();
-            if data == "[DONE]" {
-                saw_done = true;
-                return Ok(());
-            }
-            if data.is_empty() {
-                return Ok(());
-            }
-            let chunk: OpenAiChunk = serde_json::from_str(data)
-                .map_err(|error| AdapterError::InvalidResponse(error.to_string()))?;
-            if let Some(error) = &chunk.error {
-                return Err(crate::stream_error(error));
-            }
-            if let Some(reported) = chunk.usage.as_ref().and_then(openai_usage) {
-                usage = Some(reported);
-            }
-            for choice in chunk.choices {
-                if choice.index != 0 {
-                    return Err(AdapterError::InvalidResponse(format!(
-                        "the agent endpoint streamed choice {} although one was requested",
-                        choice.index
-                    )));
+        let mut began = false;
+        let result = async {
+            let mut content = String::new();
+            let mut reasoning = String::new();
+            let mut finish_reason = None;
+            let mut saw_done = false;
+            let mut partial_calls = BTreeMap::<usize, ToolCallAccumulator>::new();
+            let mut tool_argument_bytes = 0_usize;
+            stream_lines(response, |line| {
+                let Some(data) = line.trim().strip_prefix("data:") else {
+                    return Ok(());
+                };
+                let data = data.trim();
+                if data == "[DONE]" {
+                    saw_done = true;
+                    return Ok(());
                 }
-                if choice.finish_reason.is_some() {
-                    finish_reason = choice.finish_reason;
+                if data.is_empty() {
+                    return Ok(());
                 }
-                if let Some(delta) = choice.delta.reasoning_content.or(choice.delta.reasoning) {
-                    reasoning.push_str(&delta);
+                began = true;
+                let chunk: OpenAiChunk = serde_json::from_str(data)
+                    .map_err(|error| AdapterError::InvalidResponse(error.to_string()))?;
+                if let Some(error) = &chunk.error {
+                    return Err(crate::stream_error(error));
                 }
-                if let Some(delta) = choice.delta.content {
-                    content.push_str(&delta);
-                    events(AgentEvent::TextDelta(delta));
+                if let Some(reported) = chunk.usage.as_ref().and_then(openai_usage) {
+                    usage = Some(reported);
                 }
-                for delta in choice.delta.tool_calls {
-                    if !partial_calls.contains_key(&delta.index)
-                        && partial_calls.len() >= crate::MAX_TOOL_CALLS
-                    {
+                for choice in chunk.choices {
+                    if choice.index != 0 {
                         return Err(AdapterError::InvalidResponse(format!(
-                            "the agent endpoint returned more than {} tool calls",
-                            crate::MAX_TOOL_CALLS
+                            "the agent endpoint streamed choice {} although one was requested",
+                            choice.index
                         )));
                     }
-                    let call = partial_calls.entry(delta.index).or_default();
-                    if let Some(id) = delta.id {
-                        call.id.push_str(&id);
+                    if choice.finish_reason.is_some() {
+                        finish_reason = choice.finish_reason;
                     }
-                    if let Some(function) = delta.function {
-                        if let Some(name) = function.name {
-                            call.name.push_str(&name);
+                    if let Some(delta) = choice.delta.reasoning_content.or(choice.delta.reasoning) {
+                        reasoning.push_str(&delta);
+                    }
+                    if let Some(delta) = choice.delta.content {
+                        content.push_str(&delta);
+                        events(AgentEvent::TextDelta(delta));
+                    }
+                    for delta in choice.delta.tool_calls {
+                        if !partial_calls.contains_key(&delta.index)
+                            && partial_calls.len() >= crate::MAX_TOOL_CALLS
+                        {
+                            return Err(AdapterError::InvalidResponse(format!(
+                                "the agent endpoint returned more than {} tool calls",
+                                crate::MAX_TOOL_CALLS
+                            )));
                         }
-                        if let Some(arguments) = function.arguments {
-                            tool_argument_bytes = tool_argument_bytes
-                                .checked_add(arguments.len())
-                                .filter(|size| *size <= crate::MAX_TOOL_ARGUMENT_BYTES)
-                                .ok_or_else(|| {
-                                    AdapterError::InvalidResponse(format!(
-                                        "streamed tool arguments exceed {} bytes",
-                                        crate::MAX_TOOL_ARGUMENT_BYTES
-                                    ))
-                                })?;
-                            call.arguments.push_str(&arguments);
+                        let call = partial_calls.entry(delta.index).or_default();
+                        if let Some(id) = delta.id {
+                            call.id.push_str(&id);
+                        }
+                        if let Some(function) = delta.function {
+                            if let Some(name) = function.name {
+                                call.name.push_str(&name);
+                            }
+                            if let Some(arguments) = function.arguments {
+                                tool_argument_bytes = tool_argument_bytes
+                                    .checked_add(arguments.len())
+                                    .filter(|size| *size <= crate::MAX_TOOL_ARGUMENT_BYTES)
+                                    .ok_or_else(|| {
+                                        AdapterError::InvalidResponse(format!(
+                                            "streamed tool arguments exceed {} bytes",
+                                            crate::MAX_TOOL_ARGUMENT_BYTES
+                                        ))
+                                    })?;
+                                call.arguments.push_str(&arguments);
+                            }
                         }
                     }
                 }
-            }
-            Ok(())
-        })
-        .await?;
-
-        crate::require_dispatchable(
-            saw_done || finish_reason.is_some(),
-            finish_reason.as_deref(),
-            partial_calls.len(),
-        )?;
-        let tool_calls = partial_calls
-            .into_iter()
-            .map(|(index, call)| {
-                if call.name.is_empty() {
-                    return Err(AdapterError::InvalidResponse(format!(
-                        "tool call {index} has no function name"
-                    )));
-                }
-                let arguments = if call.arguments.trim().is_empty() {
-                    Value::Object(Default::default())
-                } else {
-                    serde_json::from_str(&call.arguments).map_err(|error| {
-                        AdapterError::InvalidToolArguments {
-                            tool: call.name.clone(),
-                            detail: error.to_string(),
-                        }
-                    })?
-                };
-                Ok(ToolCall {
-                    id: if call.id.is_empty() {
-                        format!("openai-call-{index}")
-                    } else {
-                        call.id
-                    },
-                    name: call.name,
-                    arguments,
-                })
+                Ok(())
             })
-            .collect::<Result<Vec<_>, AdapterError>>()?;
+            .await?;
 
-        Ok(AssistantResponse {
-            content,
-            tool_calls,
-            reasoning: Some(reasoning).filter(|text| !text.is_empty()),
-            finish_reason,
-            provider_blocks: None,
-            usage,
-            compaction: None,
-        })
+            crate::require_dispatchable(
+                saw_done || finish_reason.is_some(),
+                finish_reason.as_deref(),
+                partial_calls.len(),
+            )?;
+            let tool_calls = partial_calls
+                .into_iter()
+                .map(|(index, call)| {
+                    if call.name.is_empty() {
+                        return Err(AdapterError::InvalidResponse(format!(
+                            "tool call {index} has no function name"
+                        )));
+                    }
+                    let arguments = if call.arguments.trim().is_empty() {
+                        Value::Object(Default::default())
+                    } else {
+                        serde_json::from_str(&call.arguments).map_err(|error| {
+                            AdapterError::InvalidToolArguments {
+                                tool: call.name.clone(),
+                                detail: error.to_string(),
+                            }
+                        })?
+                    };
+                    Ok(ToolCall {
+                        id: if call.id.is_empty() {
+                            format!("openai-call-{index}")
+                        } else {
+                            call.id
+                        },
+                        name: call.name,
+                        arguments,
+                    })
+                })
+                .collect::<Result<Vec<_>, AdapterError>>()?;
+
+            Ok(AssistantResponse {
+                content,
+                tool_calls,
+                reasoning: Some(reasoning).filter(|text| !text.is_empty()),
+                finish_reason,
+                provider_blocks: None,
+                usage,
+                compaction: None,
+            })
+        }
+        .await;
+        if result.is_err() && began {
+            self.failed = Some(FailedResponse { usage });
+        }
+        result
     }
 }
 
@@ -561,6 +580,7 @@ mod tests {
             Err(
                 error @ (AdapterError::InvalidResponse(_)
                 | AdapterError::Interrupted(_)
+                | AdapterError::ToolCallCutOff { .. }
                 | AdapterError::StreamError(_)
                 | AdapterError::InvalidToolArguments { .. }),
             ) => {
@@ -609,6 +629,37 @@ mod tests {
                 expected,
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_tool_call_keeps_the_tokens_reported() {
+        let body = format!(
+            "{READ_CALL}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"length\"}}]}}\n\n\
+data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":40,\"completion_tokens\":4096}}}}\n\n\
+data: [DONE]\n\n"
+        );
+        let (base_url, server) = serve_once("text/event-stream", body);
+        let mut adapter = OpenAiCompatibleAdapter::new(base_url, "test-model", None);
+        let result = adapter
+            .chat_stream(
+                ChatRequest::new(vec![ChatMessage::user("hello")], Vec::new()),
+                &mut |_| {},
+            )
+            .await;
+        server.join().unwrap();
+        assert!(
+            matches!(
+                result,
+                Err(AdapterError::ToolCallCutOff {
+                    calls: 1,
+                    tool: None
+                })
+            ),
+            "{result:?}"
+        );
+        let usage = adapter.take_failed_response().unwrap().usage.unwrap();
+        assert_eq!((usage.input, usage.output), (40, 4096));
+        assert_eq!(adapter.take_failed_response(), None);
     }
 
     #[tokio::test]
