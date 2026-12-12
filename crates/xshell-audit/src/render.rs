@@ -501,6 +501,54 @@ fn shorten(text: &str, width: Option<usize>) -> String {
     }
 }
 
+/// The parts of a flow line, for a caller that lays out or colors them
+/// itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowParts {
+    /// The time of day.
+    pub time: String,
+    /// `<audit session prefix>:<sequence>`.
+    pub reference: String,
+    pub problem: bool,
+    /// No signed checkpoint covers the record, and the caller asked to mark
+    /// that.
+    pub unsigned: bool,
+    /// The record's session name, when the flow has a session column.
+    pub session: Option<String>,
+    pub depth: usize,
+    /// The event type as flows name it.
+    pub label: &'static str,
+    pub summary: String,
+}
+
+pub fn flow_parts(
+    audit_session: &str,
+    entry: &LoggedRecord,
+    signed: bool,
+    columns: FlowColumns,
+    utc: bool,
+) -> FlowParts {
+    let event = entry.event();
+    let (_, time) = date_and_time(entry.timestamp_ms(), utc);
+    FlowParts {
+        time,
+        reference: format!("{}:{}", short(audit_session), entry.sequence()),
+        problem: is_problem(event),
+        unsigned: columns.unsigned && !signed,
+        session: columns.session.then(|| {
+            let name = entry
+                .context
+                .session
+                .as_ref()
+                .map_or("-", |session| session.name.as_str());
+            one_line(name, 13)
+        }),
+        depth: entry.context.depth,
+        label: kind_label(event.kind()),
+        summary: summary(event),
+    }
+}
+
 /// One record of a flow as a line.
 pub fn flow_line(
     audit_session: &str,
@@ -509,50 +557,41 @@ pub fn flow_line(
     columns: FlowColumns,
     style: &Style,
 ) -> String {
-    let event = entry.event();
-    let (_, time) = date_and_time(entry.timestamp_ms(), style.utc);
-    let reference = format!("{}:{}", short(audit_session), entry.sequence());
-    let problem = is_problem(event);
-    let session = if columns.session {
-        let name = entry
-            .context
-            .session
-            .as_ref()
-            .map_or("-", |session| session.name.as_str());
-        format!("{:<14} ", one_line(name, 14))
-    } else {
-        String::new()
-    };
-    let indent = "  ".repeat(entry.context.depth);
-    let label = kind_label(event.kind());
+    let parts = flow_parts(audit_session, entry, signed, columns, style.utc);
+    let session = parts
+        .session
+        .as_ref()
+        .map(|name| format!("{name:<14} "))
+        .unwrap_or_default();
+    let indent = "  ".repeat(parts.depth);
     // Lay the line out plain to measure it, then color the parts.
-    let head = format!("{time} {reference:<13} ");
+    let head = format!("{} {:<13} ", parts.time, parts.reference);
     let marks = format!(
         "{}{} ",
-        if problem { '!' } else { ' ' },
-        if columns.unsigned && !signed {
-            '~'
-        } else {
-            ' '
-        }
+        if parts.problem { '!' } else { ' ' },
+        if parts.unsigned { '~' } else { ' ' }
     );
     let used =
         head.chars().count() + marks.chars().count() + session.chars().count() + indent.len() + 18;
     let text = shorten(
-        &summary(event),
+        &parts.summary,
         style.width.map(|width| width.saturating_sub(used).max(20)),
     );
     format!(
         "{}{}{}{indent}{} {}",
         style.dim(&head),
-        if problem {
+        if parts.problem {
             style.bad(&marks)
         } else {
             style.warn(&marks)
         },
         session,
-        style.kind(&format!("{label:<17}")),
-        if problem { style.bad(&text) } else { text }
+        style.kind(&format!("{:<17}", parts.label)),
+        if parts.problem {
+            style.bad(&text)
+        } else {
+            text
+        }
     )
 }
 
@@ -668,7 +707,7 @@ pub fn sessions_table(sessions: &[SessionSummary], style: &Style) -> String {
         let (first_date, first_time) = date_and_time(session.first_ms, style.utc);
         let (last_date, last_time) = date_and_time(session.last_ms, style.utc);
         let name = match &session.key {
-            SessionKey::Xshell(_) => one_line(&session.name, 18),
+            SessionKey::Xshell(_) => one_line(&session.name, 17),
             SessionKey::Audit(_) if session.incidental => "(no session)".into(),
             SessionKey::Audit(_) => "(standalone cli)".into(),
         };
