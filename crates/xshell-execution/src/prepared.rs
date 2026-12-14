@@ -66,6 +66,7 @@ pub(crate) struct PreparedObject {
     descriptor: OwnedFd,
     path: PathBuf,
     sensitive: bool,
+    identities: Vec<(u64, u64)>,
 }
 
 impl PreparedObject {
@@ -76,6 +77,14 @@ impl PreparedObject {
 
     pub(crate) fn sensitive(&self) -> bool {
         self.sensitive
+    }
+
+    /// The device and inode of the object, of every directory the walk
+    /// passed through to reach it, and of the root's own ancestors. A path
+    /// protected by identity is recognised in this list however the path was
+    /// spelled (F32).
+    pub(crate) fn identities(&self) -> &[(u64, u64)] {
+        &self.identities
     }
 
     /// Read at most `max_bytes` from the prepared file, reporting whether more
@@ -231,6 +240,19 @@ pub(crate) fn prepare(
         .iter()
         .skip(1)
         .fold(root.clone(), |path, (_, name)| path.join(name));
+    // What the walk holds open, plus the directories above the root, which
+    // the walk never opens: the root may itself be inside a protected one.
+    let mut identities = Vec::with_capacity(opened.len());
+    for (descriptor, _) in &opened {
+        let status = stat_descriptor(descriptor.as_raw_fd())
+            .with_context(|| format!("cannot inspect {}", path.display()))?;
+        identities.push(identity(&status));
+    }
+    identities.extend(root.ancestors().skip(1).filter_map(|ancestor| {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::metadata(ancestor).ok()?;
+        Some((metadata.dev(), metadata.ino()))
+    }));
     let (descriptor, _) = opened.pop().expect("the root is always present");
     let status = stat_descriptor(descriptor.as_raw_fd())
         .with_context(|| format!("cannot inspect {}", path.display()))?;
@@ -244,7 +266,15 @@ pub(crate) fn prepare(
         descriptor,
         path,
         sensitive,
+        identities,
     })
+}
+
+/// The device and inode `status` reports. The casts widen: the fields are
+/// narrower than 64 bits on some platforms.
+#[allow(clippy::unnecessary_cast, clippy::cast_sign_loss)]
+fn identity(status: &libc::stat) -> (u64, u64) {
+    (status.st_dev as u64, status.st_ino as u64)
 }
 
 /// `requested` as a path relative to the canonical `root`. Absolute paths,
@@ -432,6 +462,7 @@ pub(crate) struct WriteTarget {
     sensitive: bool,
     exists: bool,
     must_exist: bool,
+    identities: Vec<(u64, u64)>,
 }
 
 /// Resolve `requested` beneath `root` as a file to create or replace (or,
@@ -496,10 +527,14 @@ pub(crate) fn prepare_write(
         .iter()
         .fold(directory.path.clone(), |path, name| path.join(name))
         .join(&name);
+    let mut identities = directory.identities.clone();
     let exists = if missing.is_empty() {
         match stat_at(directory.descriptor.as_raw_fd(), &c_name(&name)?) {
             Ok(status) => match file_type(&status) {
-                libc::S_IFREG => true,
+                libc::S_IFREG => {
+                    identities.push(identity(&status));
+                    true
+                }
                 libc::S_IFLNK => bail!(
                     "{} is a symbolic link; write to the file it points to instead",
                     path.display()
@@ -526,6 +561,7 @@ pub(crate) fn prepare_write(
         sensitive,
         exists,
         must_exist,
+        identities,
     })
 }
 
@@ -553,6 +589,12 @@ impl WriteTarget {
     }
 
     /// Whether the file existed when the target was prepared.
+    /// As [`PreparedObject::identities`]: the existing directories on the
+    /// way to the target, and the file itself when it exists.
+    pub(crate) fn identities(&self) -> &[(u64, u64)] {
+        &self.identities
+    }
+
     pub(crate) fn exists(&self) -> bool {
         self.exists
     }

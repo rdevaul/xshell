@@ -592,10 +592,14 @@ pub(crate) async fn prepare_call(
         })
         .await
         {
-            Ok(target) if blocked.matches(target.path()) => Preparation::Blocked(format!(
-                "tool error: {} is blocked by the session host's policy",
-                target.path().display()
-            )),
+            Ok(target)
+                if blocked.matches(target.path()) || blocked.protects(target.identities()) =>
+            {
+                Preparation::Blocked(format!(
+                    "tool error: {} is blocked by the session host's policy",
+                    target.path().display()
+                ))
+            }
             Ok(target) => Preparation::Write(target),
             Err(error) => Preparation::Failed(format!("tool error: {error:#}")),
         };
@@ -609,10 +613,12 @@ pub(crate) async fn prepare_call(
     let sensitive = sensitive.clone();
     match run_blocking(move || prepared::prepare(&root, &path, kind, &sensitive)).await {
         // A blocked path is never read, whatever the approval policy says.
-        Ok(object) if blocked.matches(object.path()) => Preparation::Blocked(format!(
-            "tool error: {} is blocked by the session host's policy",
-            object.path().display()
-        )),
+        Ok(object) if blocked.matches(object.path()) || blocked.protects(object.identities()) => {
+            Preparation::Blocked(format!(
+                "tool error: {} is blocked by the session host's policy",
+                object.path().display()
+            ))
+        }
         Ok(object) => Preparation::Read(object),
         Err(error) => Preparation::Failed(format!("tool error: {error:#}")),
     }
@@ -1964,6 +1970,71 @@ print $f $$; close $f; sleep 1000000' & sleep 1000000",
 
     /// F13: on a case-insensitive volume, the `block` class, the `prompt`
     /// class and a policy's path denial all hold under any case spelling.
+    #[tokio::test]
+    async fn f32_a_protected_path_is_blocked_by_any_path_that_leads_to_it() {
+        let temporary = tempfile::TempDir::new().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let state = root.join("state");
+        std::fs::create_dir_all(state.join("images")).unwrap();
+        std::fs::write(state.join("sessions.json"), "history").unwrap();
+        std::fs::write(state.join("images/one"), "image").unwrap();
+        std::fs::write(root.join("config.toml"), "config").unwrap();
+        std::fs::hard_link(root.join("config.toml"), root.join("notes.toml")).unwrap();
+        std::fs::create_dir_all(root.join("project")).unwrap();
+        std::fs::write(root.join("project/main.rs"), "code").unwrap();
+        std::os::unix::fs::symlink(&state, root.join("project/link")).unwrap();
+
+        let sensitive = SensitivePaths::none();
+        // By identity alone: no pattern names these paths.
+        let blocked =
+            SensitivePaths::none().with_protected([state.clone(), root.join("config.toml")]);
+        let read = |path: &str| tool("read_file", json!({"path": path}));
+        let blocked_at = async |call: ToolCall, root: &Path| {
+            let preparation = prepare_call(&call, root, &sensitive, &blocked).await;
+            matches!(preparation, Preparation::Blocked(_))
+        };
+        for path in [
+            "state/sessions.json",
+            "state/images/one",
+            "project/link/sessions.json",
+            "config.toml",
+            // Another name for the protected file.
+            "notes.toml",
+        ] {
+            assert!(blocked_at(read(path), &root).await, "{path} was read");
+        }
+        assert!(blocked_at(tool("list_directory", json!({"path": "state"})), &root).await);
+        for (name, path) in [
+            ("write_file", "state/new.json"),
+            ("write_file", "state/deep/new.json"),
+            ("write_file", "config.toml"),
+            ("write_file", "notes.toml"),
+        ] {
+            let call = tool(name, json!({"path": path, "content": "x"}));
+            assert!(blocked_at(call, &root).await, "{path} could be written");
+        }
+        // A tool root inside the protected directory.
+        assert!(blocked_at(read("one"), &state.join("images")).await);
+        // Everything else is as before.
+        assert!(!blocked_at(read("project/main.rs"), &root).await);
+        let call = tool(
+            "write_file",
+            json!({"path": "project/new.rs", "content": "x"}),
+        );
+        assert!(!blocked_at(call, &root).await);
+
+        // macOS: the data volume is also mounted at /System/Volumes/Data, so
+        // every file has a second canonical path that no pattern for the
+        // first one matches.
+        let alias = Path::new("/System/Volumes/Data").join(root.strip_prefix("/").unwrap());
+        if alias.join("state/sessions.json").exists() {
+            let by_text = SensitivePaths::new([format!("{}/**", state.display())]);
+            assert!(!by_text.matches(&alias.join("state/sessions.json")));
+            assert!(blocked_at(read("state/sessions.json"), &alias).await);
+            assert!(blocked_at(read("images/one"), &alias.join("state")).await);
+        }
+    }
+
     #[tokio::test]
     async fn f13_block_prompt_and_policy_denials_hold_under_any_case() {
         use crate::PolicyDecision;

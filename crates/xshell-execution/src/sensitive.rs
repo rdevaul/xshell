@@ -34,7 +34,7 @@
 //! matches its `always_allowed` and `allowed` path patterns case-sensitively
 //! ([`SensitivePaths::matches_exact`]); see `crate::policy`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Default patterns. Kept deliberately narrow: things that are almost always
 /// credentials or keys, never general source or config.
@@ -101,6 +101,9 @@ pub const WRITE_SENSITIVE_PATTERNS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct SensitivePaths {
     patterns: Vec<String>,
+    /// Files and directories matched by what they are, not by how their
+    /// path is spelled; see [`Self::with_protected`].
+    protected: Vec<PathBuf>,
 }
 
 impl Default for SensitivePaths {
@@ -117,7 +120,39 @@ impl SensitivePaths {
                 .map(|p| p.trim().trim_start_matches("./").to_owned())
                 .filter(|p| !p.is_empty())
                 .collect(),
+            protected: Vec::new(),
         }
+    }
+
+    /// Also match `paths` by identity: each file, and everything in each
+    /// directory, whatever path leads to it.
+    ///
+    /// A pattern is compared with the text of a canonical path, and one file
+    /// can have more than one canonical path: on macOS everything under
+    /// `/Users` is also under `/System/Volumes/Data/Users`, and a bind mount
+    /// does the same on Linux (F32). A path here is compared by device and
+    /// inode with every directory a walk passed through and with the object
+    /// it opened, so no spelling gets around it.
+    pub fn with_protected(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.protected.extend(paths);
+        self
+    }
+
+    /// The paths matched by identity.
+    pub fn protected(&self) -> &[PathBuf] {
+        &self.protected
+    }
+
+    /// Whether any of `identities`, the device and inode of each directory a
+    /// walk passed through and of the object it opened, is a protected path.
+    /// The protected paths are looked up now, so one created after start-up
+    /// is matched too.
+    pub fn protects(&self, identities: &[(u64, u64)]) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        self.protected.iter().any(|path| {
+            std::fs::metadata(path)
+                .is_ok_and(|metadata| identities.contains(&(metadata.dev(), metadata.ino())))
+        })
     }
 
     /// [`WRITE_SENSITIVE_PATTERNS`].
@@ -129,6 +164,7 @@ impl SensitivePaths {
     pub fn none() -> Self {
         Self {
             patterns: Vec::new(),
+            protected: Vec::new(),
         }
     }
 
