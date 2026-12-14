@@ -181,7 +181,10 @@ pub(crate) fn resume_active_session(
         // Showing past output is a convenience; never let it block following
         // the session's live turn.
         if let Err(error) = crate::backlog::redraw_if_pending(sessions, render_options) {
-            eprintln!("xshell: could not redraw session output: {error:#}");
+            eprintln!(
+                "xshell: could not redraw session output: {}",
+                crate::util::shown(&error)
+            );
         }
         if let Some(turn_id) = sessions.active_turn_id().map(str::to_owned) {
             println!("reattaching to active turn {turn_id}");
@@ -441,7 +444,7 @@ pub(crate) fn choose_session_interactively(
             index + 1,
             session.host_alias,
             session.name,
-            session.cwd.display()
+            crate::util::shown_path(&session.cwd)
         );
     }
     let host = &targets[current].host_alias;

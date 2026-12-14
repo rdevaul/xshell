@@ -724,8 +724,136 @@ impl SessionClient {
     }
 
     fn receive(&mut self) -> Result<ServerResponse> {
-        receive_response(&mut self.reader)
+        let response = receive_response(&mut self.reader)?;
+        // Before the handshake there is no host to compare with.
+        if !self.host_id.is_empty() {
+            check_host(&response, &self.host_id)?;
+        }
+        Ok(response)
     }
+}
+
+/// The longest name a daemon may report for its host or its user.
+const MAX_REMOTE_LABEL_BYTES: usize = 255;
+/// The longest identifier a daemon may report.
+const MAX_REMOTE_ID_BYTES: usize = 128;
+/// The longest string a daemon may report in a model binding.
+const MAX_REMOTE_MODEL_BYTES: usize = 2048;
+
+/// Check what a daemon reports about itself and its sessions before any of
+/// it is used or shown (F22).
+///
+/// The daemon checks these values too, but a client cannot rely on that: the
+/// daemon may be another host's, and a hostile one would send a name holding
+/// terminal control sequences. Names and identifiers that break the rules the
+/// daemon itself applies make the whole response an error. Error text, which
+/// has no fixed form, has what could change the terminal removed instead.
+fn check_response(response: ServerResponse) -> Result<ServerResponse> {
+    match response {
+        ServerResponse::Opened {
+            ref client_id,
+            ref host_id,
+            ref host_alias,
+            ref user,
+            ..
+        } => {
+            check_identifier("client ID", client_id)?;
+            check_identifier("host ID", host_id)?;
+            check_host_alias(host_alias)?;
+            check_label("user name", user)?;
+        }
+        ServerResponse::Catalog { ref sessions } => {
+            for session in sessions {
+                check_descriptor(session)?;
+            }
+        }
+        ServerResponse::Created { ref session }
+        | ServerResponse::Attached { ref session, .. }
+        | ServerResponse::Snapshot { ref session } => check_descriptor(&session.descriptor)?,
+        ServerResponse::Updated { ref session } => check_descriptor(session)?,
+        ServerResponse::Error { code, message } => {
+            return Ok(ServerResponse::Error {
+                code: xshell_core::text::escape_for_prompt(&code),
+                message: xshell_core::text::strip_terminal_controls(&message),
+            });
+        }
+        _ => {}
+    }
+    Ok(response)
+}
+
+/// Refuse a session a daemon reports for a host other than its own. Sessions
+/// are addressed by host, so a daemon naming another host's ID could stand in
+/// for that host's sessions.
+fn check_host(response: &ServerResponse, host_id: &str) -> Result<()> {
+    let same_host = |session: &SessionDescriptor| session.host_id == host_id;
+    let consistent = match response {
+        ServerResponse::Catalog { sessions } => sessions.iter().all(same_host),
+        ServerResponse::Created { session }
+        | ServerResponse::Attached { session, .. }
+        | ServerResponse::Snapshot { session } => same_host(&session.descriptor),
+        ServerResponse::Updated { session } => same_host(session),
+        _ => true,
+    };
+    if !consistent {
+        bail!("session service reported a session that belongs to another host");
+    }
+    Ok(())
+}
+
+fn check_descriptor(session: &SessionDescriptor) -> Result<()> {
+    check_identifier("session ID", &session.id)?;
+    check_identifier("host ID", &session.host_id)?;
+    if crate::registry::validate_name(&session.name).is_err() {
+        bail!("session service reported a session name that is not valid");
+    }
+    check_host_alias(&session.host_alias)?;
+    check_label("user name", &session.user)?;
+    let model = &session.model;
+    for (what, value) in [
+        ("model profile name", model.profile_name.as_deref()),
+        ("model provider", Some(model.provider.as_str())),
+        ("model name", Some(model.model.as_str())),
+        ("model base URL", Some(model.base_url.as_str())),
+        ("model key variable", model.api_key_env.as_deref()),
+    ] {
+        // These may be empty; they may not hold anything hidden.
+        if let Some(value) = value
+            && !value.is_empty()
+            && !xshell_core::text::is_plain_label(value, MAX_REMOTE_MODEL_BYTES)
+        {
+            bail!("session service reported a {what} that is not valid");
+        }
+    }
+    Ok(())
+}
+
+/// An identifier the daemon generates: ASCII letters, digits, `-` and `_`.
+fn check_identifier(what: &str, value: &str) -> Result<()> {
+    let valid = !value.is_empty()
+        && value.len() <= MAX_REMOTE_ID_BYTES
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'));
+    if !valid {
+        bail!("session service reported a {what} that is not valid");
+    }
+    Ok(())
+}
+
+/// The daemon's own rule for a host alias, plus no invisible characters.
+fn check_host_alias(value: &str) -> Result<()> {
+    if value.contains([':', '/', '#']) {
+        bail!("session service reported a host alias that is not valid");
+    }
+    check_label("host alias", value)
+}
+
+fn check_label(what: &str, value: &str) -> Result<()> {
+    if !xshell_core::text::is_plain_label(value, MAX_REMOTE_LABEL_BYTES) {
+        bail!("session service reported a {what} that is not valid");
+    }
+    Ok(())
 }
 
 /// Refuse a request that needs session protocol `needed` when the daemon
@@ -848,7 +976,9 @@ fn receive_response(reader: &mut dyn BufRead) -> Result<ServerResponse> {
     if bytes.len() > MAX_RESPONSE_BYTES || bytes.last() != Some(&b'\n') {
         bail!("session service response exceeds {MAX_RESPONSE_BYTES} bytes");
     }
-    serde_json::from_slice(&bytes).context("session service returned an invalid response")
+    let response =
+        serde_json::from_slice(&bytes).context("session service returned an invalid response")?;
+    check_response(response)
 }
 
 fn response_error<T>(operation: &str, response: ServerResponse) -> Result<T> {
@@ -881,6 +1011,148 @@ fn set_close_on_exec(stream: &UnixStream) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+
+    fn read(json: &serde_json::Value) -> Result<ServerResponse> {
+        let mut bytes = serde_json::to_vec(json).unwrap();
+        bytes.push(b'\n');
+        receive_response(&mut bytes.as_slice())
+    }
+
+    fn opened() -> serde_json::Value {
+        serde_json::json!({
+            "response": "opened",
+            "protocol_version": SESSION_PROTOCOL_VERSION,
+            "client_id": "0a4d8c58-5f43-4b77-9b0d-3c8a2f1e6d70",
+            "host_id": "7f0b2a9e-1c3d-4e5f-8a6b-9c0d1e2f3a4b",
+            "host_alias": "build-host",
+            "user": "dev",
+        })
+    }
+
+    fn descriptor() -> serde_json::Value {
+        serde_json::json!({
+            "id": "5e1f0c2a-7b3d-4a6e-9c8b-1d2e3f4a5b6c",
+            "name": "main",
+            "host_id": "7f0b2a9e-1c3d-4e5f-8a6b-9c0d1e2f3a4b",
+            "host_alias": "build-host",
+            "user": "dev",
+            "model": {
+                "profile_name": "default",
+                "provider": "anthropic",
+                "model": "claude-opus-5-5",
+                "base_url": "https://api.anthropic.com",
+                "api_key_env": "ANTHROPIC_API_KEY",
+            },
+            "cwd": "/srv/project",
+            "persistence": "durable",
+            "visibility": "host_only",
+            "access_mode": "single_user",
+            "status": "detached",
+            "activity": {"kind": "idle"},
+            "attached_clients": 0,
+            "created_at_unix_ms": 1,
+            "last_active_at_unix_ms": 1,
+        })
+    }
+
+    #[test]
+    fn f22_a_response_with_valid_names_is_accepted_unchanged() {
+        assert!(matches!(read(&opened()), Ok(ServerResponse::Opened { .. })));
+        let catalog = serde_json::json!({"response": "catalog", "sessions": [descriptor()]});
+        let Ok(ServerResponse::Catalog { sessions }) = read(&catalog) else {
+            panic!("a valid catalog was refused");
+        };
+        assert_eq!(sessions[0].name, "main");
+        assert_eq!(sessions[0].host_alias, "build-host");
+        assert_eq!(sessions[0].model.model, "claude-opus-5-5");
+    }
+
+    #[test]
+    fn f22_a_name_a_daemon_reports_cannot_hold_control_or_hidden_text() {
+        let hostile = [
+            "x\u{1b}]52;c;Zm9v\u{7}",
+            "x\u{1b}[2J",
+            "x\ny",
+            "x\u{202e}y",
+            "x\u{200b}y",
+            "",
+        ];
+        for value in hostile {
+            for field in ["client_id", "host_id", "host_alias", "user"] {
+                let mut response = opened();
+                response[field] = value.into();
+                let error = read(&response).expect_err(field).to_string();
+                assert!(!error.contains(['\u{1b}', '\u{202e}', '\n']), "{error:?}");
+            }
+            for field in ["id", "name", "host_id", "host_alias", "user"] {
+                let mut session = descriptor();
+                session[field] = value.into();
+                for response in [
+                    serde_json::json!({"response": "catalog", "sessions": [session.clone()]}),
+                    serde_json::json!({"response": "updated", "session": session.clone()}),
+                    serde_json::json!({
+                        "response": "snapshot",
+                        "session": {"descriptor": session.clone(), "history": []},
+                    }),
+                ] {
+                    assert!(read(&response).is_err(), "{field} {value:?}");
+                }
+            }
+            if value.is_empty() {
+                // A model binding may leave a field empty.
+                continue;
+            }
+            for field in [
+                "profile_name",
+                "provider",
+                "model",
+                "base_url",
+                "api_key_env",
+            ] {
+                let mut session = descriptor();
+                session["model"][field] = value.into();
+                let response = serde_json::json!({"response": "catalog", "sessions": [session]});
+                assert!(read(&response).is_err(), "model {field} {value:?}");
+            }
+        }
+        // The daemon's own rules for a session name and a host alias.
+        let mut session = descriptor();
+        session["name"] = "other:main".into();
+        assert!(read(&serde_json::json!({"response": "updated", "session": session})).is_err());
+        let mut response = opened();
+        response["host_alias"] = "host/other".into();
+        assert!(read(&response).is_err());
+    }
+
+    #[test]
+    fn f22_error_text_from_a_daemon_loses_what_could_change_the_terminal() {
+        let response = serde_json::json!({
+            "response": "error",
+            "code": "bad\u{1b}[2Jcode",
+            "message": "no such session\u{1b}]52;c;Zm9v\u{7}\u{202e}\nsecond line",
+        });
+        let Ok(ServerResponse::Error { code, message }) = read(&response) else {
+            panic!("an error response was refused");
+        };
+        assert_eq!(code, "bad\\u{1b}[2Jcode");
+        assert_eq!(message, "no such session]52;c;Zm9v\nsecond line");
+    }
+
+    #[test]
+    fn f22_a_session_reported_for_another_host_is_refused() {
+        let catalog = serde_json::json!({"response": "catalog", "sessions": [descriptor()]});
+        let response = read(&catalog).unwrap();
+        assert!(check_host(&response, "7f0b2a9e-1c3d-4e5f-8a6b-9c0d1e2f3a4b").is_ok());
+        assert!(check_host(&response, "00000000-0000-4000-8000-000000000000").is_err());
+        let snapshot = serde_json::json!({
+            "response": "attached",
+            "role": "owner",
+            "session": {"descriptor": descriptor(), "history": []},
+        });
+        let response = read(&snapshot).unwrap();
+        assert!(check_host(&response, "00000000-0000-4000-8000-000000000000").is_err());
+        assert!(check_host(&read(&opened()).unwrap(), "anything").is_ok());
+    }
 
     fn report(protocol: u32, daemon: DaemonProbeStatus) -> RemoteDaemonProbe {
         ranged_report(None, protocol, daemon)

@@ -2282,6 +2282,7 @@ dependencies = [
  "serde",
  "terminal_size",
  "unicode-width",
+ "xshell-core",
 ]
 
 [[package]]

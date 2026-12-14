@@ -39,7 +39,10 @@ impl AuditRuntime {
                 "required auditing is unavailable; xshell will not start without an audit trail",
             ),
             Err(error) => {
-                eprintln!("xshell audit warning: {error:#}; auditing is disabled for this session");
+                eprintln!(
+                    "xshell audit warning: {}; auditing is disabled for this session",
+                    crate::util::shown(&error)
+                );
                 Ok(Self {
                     client: None,
                     required: false,
@@ -74,7 +77,10 @@ impl AuditRuntime {
                     "required audit append failed; refusing to continue the audited action",
                 );
             }
-            eprintln!("xshell audit warning: {error:#}; auditing is disabled for this session");
+            eprintln!(
+                "xshell audit warning: {}; auditing is disabled for this session",
+                crate::util::shown(&error)
+            );
             self.client = None;
         }
         Ok(())
@@ -106,7 +112,10 @@ impl AuditRuntime {
             Ok(()) => Ok(()),
             Err(error) if self.required => Err(error).context("could not finalize required audit"),
             Err(error) => {
-                eprintln!("xshell audit warning: could not finalize audit: {error:#}");
+                eprintln!(
+                    "xshell audit warning: could not finalize audit: {}",
+                    crate::util::shown(&error)
+                );
                 Ok(())
             }
         }

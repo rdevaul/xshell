@@ -1262,13 +1262,13 @@ impl Output {
 
     fn progress(&mut self, message: &str) {
         if self.format == OutputFormat::Text {
-            eprintln!("xshell: {message}");
+            eprintln!("xshell: {}", for_stderr(message));
         }
     }
 
     fn warning(&mut self, message: &str) {
         match self.format {
-            OutputFormat::Text => eprintln!("xshell: warning: {message}"),
+            OutputFormat::Text => eprintln!("xshell: warning: {}", for_stderr(message)),
             OutputFormat::Jsonl => self.event(json!({"event": "warning", "message": message})),
         }
     }
@@ -1287,7 +1287,10 @@ impl Output {
                 let turn = turn_id
                     .map(|id| format!(" (turn {id})"))
                     .unwrap_or_default();
-                println!("{session}: {}{turn}", activity.replace('_', " "));
+                println!(
+                    "{}",
+                    for_stdout(&format!("{session}: {}{turn}", activity.replace('_', " ")))
+                );
             }
         }
     }
@@ -1316,13 +1319,13 @@ impl Output {
             OutputFormat::Text if outcome == Outcome::Detached => {
                 // The session name is what `xshell wait --session` needs.
                 if let Some(session) = &summary.session {
-                    println!("{session}");
+                    println!("{}", for_stdout(session));
                 }
             }
             OutputFormat::Text => {
                 if !summary.answer.is_empty() {
                     let mut stdout = std::io::stdout().lock();
-                    let _ = writeln!(stdout, "{}", summary.answer.trim_end());
+                    let _ = writeln!(stdout, "{}", for_stdout(summary.answer.trim_end()));
                 }
                 match (outcome, summary.message.as_deref()) {
                     (Outcome::Completed, _) => {}
@@ -1330,15 +1333,40 @@ impl Output {
                         "xshell: the turn is still running; `xshell wait --session {}` follows it",
                         summary.session.as_deref().unwrap_or("NAME")
                     ),
-                    (Outcome::Usage, Some(message)) => eprintln!("xshell: {message}"),
+                    (Outcome::Usage, Some(message)) => {
+                        eprintln!("xshell: {}", for_stderr(message));
+                    }
                     (_, message) => eprintln!(
                         "xshell: run {}{}",
                         outcome.name().replace('_', " "),
-                        message.map(|text| format!(": {text}")).unwrap_or_default()
+                        message
+                            .map(|text| format!(": {}", for_stderr(text)))
+                            .unwrap_or_default()
                     ),
                 }
             }
         }
+    }
+}
+
+/// Text for stdout in text mode. On a terminal, control sequences are
+/// removed: the text is the model's, and could otherwise write the clipboard
+/// or redraw the screen (F22). Into a pipe or a file it is left exactly as it
+/// is, since the reader there is a program.
+fn for_stdout(text: &str) -> std::borrow::Cow<'_, str> {
+    for_stream(text, std::io::stdout().is_terminal())
+}
+
+/// Text for stderr in text mode, by the rule of [`for_stdout`].
+fn for_stderr(text: &str) -> std::borrow::Cow<'_, str> {
+    for_stream(text, std::io::stderr().is_terminal())
+}
+
+fn for_stream(text: &str, terminal: bool) -> std::borrow::Cow<'_, str> {
+    if terminal {
+        xshell_view::sanitize_terminal_text(text).into()
+    } else {
+        text.into()
     }
 }
 
@@ -1439,6 +1467,13 @@ requests (such as a long tool run) outlasted the cache lifetime",
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f22_text_mode_cleans_output_for_a_terminal_and_leaves_a_pipe_exact() {
+        let answer = "done\x1b]52;c;Zm9v\x07\x1b[2J\n";
+        assert_eq!(for_stream(answer, true), "done\n");
+        assert_eq!(for_stream(answer, false), answer);
+    }
 
     #[test]
     fn warns_when_cache_writes_are_never_read() {

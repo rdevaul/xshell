@@ -105,7 +105,7 @@ impl XshellHelper {
             };
             let client = guard.as_mut()?;
             return match client.complete_shell(remote.session_id.clone(), line.into(), pos) {
-                Ok(result) => Some(result),
+                Ok(result) => checked_remote_completion(result, line, pos),
                 Err(_) => {
                     *guard = None;
                     None
@@ -114,6 +114,30 @@ impl XshellHelper {
         }
         complete_shell(line, pos, &self.cwd).ok()
     }
+}
+
+/// A completion result from a session daemon, checked before the line editor
+/// uses it (F22). The editor replaces `line[start..pos]`, and panics on a
+/// `start` past the cursor or inside a character, so such a result is
+/// dropped. A candidate holding a control or invisible character is left out,
+/// as local completion leaves out such file names.
+fn checked_remote_completion(
+    mut result: ShellCompletionResult,
+    line: &str,
+    pos: usize,
+) -> Option<ShellCompletionResult> {
+    if result.start > pos || !line.is_char_boundary(result.start) {
+        return None;
+    }
+    let hidden = |text: &str| {
+        text.chars().any(|character| {
+            character.is_control() || xshell_core::text::is_invisible_format(character)
+        })
+    };
+    result
+        .candidates
+        .retain(|candidate| !hidden(&candidate.display) && !hidden(&candidate.replacement));
+    Some(result)
 }
 
 impl Helper for XshellHelper {}
@@ -462,6 +486,36 @@ fn profile_candidates(prefix: &str, profiles: &[String], replacement_prefix: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f22_a_remote_completion_result_is_checked_before_the_editor_uses_it() {
+        let candidate =
+            |display: &str, replacement: &str| xshell_session::ShellCompletionCandidate {
+                display: display.into(),
+                replacement: replacement.into(),
+            };
+        let result = |start| ShellCompletionResult {
+            start,
+            candidates: vec![
+                candidate("notes.txt", "notes.txt"),
+                candidate("bad\x1b]0;t\x07", "bad"),
+                candidate("bad", "bad\rname"),
+                candidate("bad\u{202e}", "bad"),
+            ],
+        };
+        // "$cat é" is 7 bytes; byte 6 is inside the "é".
+        let line = "$cat é";
+        let checked = checked_remote_completion(result(5), line, line.len()).unwrap();
+        assert_eq!(checked.start, 5);
+        assert_eq!(
+            checked.candidates,
+            vec![candidate("notes.txt", "notes.txt")]
+        );
+        assert!(checked_remote_completion(result(line.len()), line, line.len()).is_some());
+        assert!(checked_remote_completion(result(6), line, line.len()).is_none());
+        assert!(checked_remote_completion(result(8), line, line.len()).is_none());
+        assert!(checked_remote_completion(result(5), line, 4).is_none());
+    }
     use rustyline::history::DefaultHistory;
     use std::path::PathBuf;
 

@@ -244,7 +244,9 @@ async fn stream_lines(
         }
         return Err(AdapterError::Http {
             status: status.as_u16(),
-            body,
+            // The body is whatever the endpoint sent. It is shown and logged
+            // as part of the error, so nothing in it may change a terminal.
+            body: xshell_core::text::strip_terminal_controls(&body),
         });
     }
 

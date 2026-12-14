@@ -464,7 +464,10 @@ fn display_view_with(
         match page(pager, bytes) {
             Ok(PagerOutcome::Displayed) => return Ok(DisplayMethod::Pager),
             Ok(PagerOutcome::Unavailable(error)) if pagination == PaginationMode::Auto => {
-                eprintln!("xshell: pager unavailable; displaying inline: {error:#}");
+                eprintln!(
+                    "xshell: pager unavailable; displaying inline: {}",
+                    crate::util::shown(&error)
+                );
             }
             Ok(PagerOutcome::Unavailable(error)) => return Err(error),
             Err(error) => return Err(error),
