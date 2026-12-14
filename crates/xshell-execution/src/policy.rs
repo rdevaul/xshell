@@ -594,7 +594,10 @@ fn allow_matches(pattern: &[String], command: &str) -> bool {
     let [segment] = segments.as_slice() else {
         return false;
     };
+    // A redirection's file is not among the words the pattern is compared
+    // with: `sh < script` is not the `sh` an entry allowed (F34).
     if segment.writes_file
+        || segment.reads_file
         || segment
             .words
             .iter()
@@ -1184,6 +1187,49 @@ mod tests {
                 ..shell("sweep -rf build")
             };
             assert_eq!(base(&rules, &call), [Deny, Deny, Deny]);
+        }
+    }
+
+    #[test]
+    fn f34_an_allow_entry_matches_no_command_that_redirects_to_or_from_a_file() {
+        let pattern = |text: &str| text.split(' ').map(String::from).collect::<Vec<_>>();
+        // The file after `<` is the program an interpreter runs, and it is
+        // not among the words the entry is compared with.
+        for (entry, command) in [
+            ("sh", "sh < payload.sh"),
+            ("sh", "sh 0< payload.sh"),
+            ("sh", "sh<payload.sh"),
+            ("sh", "sh <> payload.sh"),
+            ("python3", "python3 < payload.py"),
+            ("cat *", "cat < notes.txt"),
+            ("cat *", "cat notes.txt < other.txt"),
+            // The shell reads these as a file to write, not a descriptor.
+            ("make *", "make >&1build.log"),
+            ("make *", "make >&2-x"),
+            ("make *", "make >&build.log"),
+            ("make *", "make > build.log"),
+            ("make *", "make &> build.log"),
+            ("echo tag hello", "echo >&2tag hello"),
+            ("make *", "make <&input"),
+        ] {
+            assert!(
+                !allow_matches(&pattern(entry), command),
+                "{entry:?} matched {command:?}"
+            );
+        }
+        // Copying or closing a descriptor names no file.
+        for (entry, command) in [
+            ("make *", "make 2>&1"),
+            ("make *", "make test 2>&1"),
+            ("make *", "make >&2"),
+            ("make *", "make 2>&-"),
+            ("make *", "make <&0"),
+            ("make *", "make 2>&1 test"),
+        ] {
+            assert!(
+                allow_matches(&pattern(entry), command),
+                "{entry:?} refused {command:?}"
+            );
         }
     }
 
