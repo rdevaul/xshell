@@ -63,11 +63,16 @@ pub(crate) struct Word {
     pub expands: bool,
 }
 
-/// One simple command: its words, and whether it redirects output to a file.
+/// One simple command: its words, and whether it redirects output to a file
+/// or takes its input from one. A redirection's target is not among the
+/// words, so a rule that reads the words does not see the file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Segment {
     pub words: Vec<Word>,
     pub writes_file: bool,
+    /// Input comes from a file (`< file`), which for an interpreter is the
+    /// program it runs.
+    pub reads_file: bool,
 }
 
 /// Characters that substitute or expand text anywhere in a command, so the
@@ -201,21 +206,32 @@ pub(crate) fn segments(command: &str) -> Option<Vec<Segment>> {
                     }
                     Some('&') => {
                         index += 1;
-                        // `2>&1`, `>&-`: a descriptor, not a file.
-                        let start = index;
-                        while index < chars.len()
-                            && (chars[index].is_ascii_digit() || chars[index] == '-')
+                        // `2>&1`, `>&-`: a descriptor, not a file. Only when
+                        // the digits or `-` are the whole word: the shell
+                        // reads `>&1build.log` as a file to write.
+                        let mut end = index;
+                        while end < chars.len()
+                            && (chars[end].is_ascii_digit() || chars[end] == '-')
                         {
-                            index += 1;
+                            end += 1;
                         }
-                        if index > start {
+                        let whole_word = chars.get(end).is_none_or(|next| {
+                            matches!(next, ' ' | '\t' | '\n' | ';' | '|' | '&' | '<' | '>')
+                        });
+                        if end > index && whole_word {
+                            index = end;
                             continue;
                         }
+                        // `>&file` and `<&file`: the shell opens the file,
+                        // or fails. Either way this is not a descriptor.
+                        output = true;
                     }
                     _ => {}
                 }
                 if output {
                     current.writes_file = true;
+                } else {
+                    current.reads_file = true;
                 }
                 target_pending = true;
             }
@@ -300,7 +316,8 @@ pub(crate) fn segments(command: &str) -> Option<Vec<Segment>> {
             segment.words.remove(0);
         }
     }
-    segments.retain(|segment| !segment.words.is_empty() || segment.writes_file);
+    segments
+        .retain(|segment| !segment.words.is_empty() || segment.writes_file || segment.reads_file);
     Some(segments)
 }
 
