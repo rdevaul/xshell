@@ -30,7 +30,11 @@
 //!
 //! - shell reserved words and other wrappers that run a program the policy
 //!   cannot see ([`OPAQUE`]): `sudo`, `xargs`, `coproc`, `repeat`, `eval`,
-//!   `source`, `timeout`, `nice`, `setsid`, and the rest of that list;
+//!   `source`, `timeout`, `nice`, `setsid`, `ssh`, `tmux`, editors such as
+//!   `vim`, package runners such as `npx`, and the rest of that list;
+//! - a program used with a subcommand that runs the command after it
+//!   ([`LAUNCH_SUBCOMMANDS`]): `npm exec`, `uv run`, `docker run`,
+//!   `bundle exec` and the like;
 //! - every shell ([`SHELLS`]), whatever its arguments, and other
 //!   interpreters ([`INTERPRETERS`]) unless their first argument is an
 //!   existing script file: `python -c`, `perl -e`, `node -e`, reading a
@@ -42,6 +46,18 @@
 //!   part runs: a name-binding or file-writing command ([`BINDERS`]: `hash`,
 //!   `alias`, `ln`, `cp`, `curl`, ...) or an output redirection in any part
 //!   but the last, and a command word with `/` in any part but the first.
+//!
+//! - a program a denial names with a fixed argument (`git push *`), run with
+//!   an option where that argument would be (`git -C . push`): the denial's
+//!   words are compared by position, so it cannot tell what such a command
+//!   does (see `Policy::decide`).
+//!
+//! The lists of programs that run other programs are lists of known cases,
+//! and cannot be complete: a program that is on none of them and starts
+//! another program gets past a denial. A shell denial is a guard against
+//! mistakes, not a barrier against a model that is trying to get around it.
+//! The control that holds is an explicit `allowed` list, which names what
+//! may run and leaves everything else to a prompt.
 //!
 //! Residual limits: the policy reads the command, not the programs it runs.
 //! A script, a Makefile, or any allowed program can still do internally what
@@ -414,7 +430,95 @@ pub(crate) const OPAQUE: &[&str] = &[
     "batch",
     "crontab",
     "launchctl",
+    "arch",
+    "xcrun",
+    "setpriv",
+    "prlimit",
+    "cgexec",
+    "systemd-inhibit",
+    "dbus-run-session",
+    "chpst",
+    "daemon",
+    "start-stop-daemon",
+    "rlwrap",
+    "torsocks",
+    "proxychains",
+    "proxychains4",
+    "hyperfine",
+    "entr",
+    "watchexec",
+    // Terminal multiplexers and remote shells, which take a command.
+    "tmux",
+    "screen",
+    "zellij",
+    "ssh",
+    "sshpass",
+    "autossh",
+    "mosh",
+    "rsh",
+    // Editors, which run commands from their options or scripts.
+    "vi",
+    "vim",
+    "nvim",
+    "view",
+    "ex",
+    "vimdiff",
+    "gvim",
+    "mvim",
+    "emacs",
+    "emacsclient",
+    "ed",
+    // Package runners, which fetch and run a program by name.
+    "npx",
+    "pnpx",
+    "bunx",
+    "uvx",
+    "pipx",
 ];
+
+/// Programs with a subcommand that runs whatever command follows it, such as
+/// `npm exec` and `docker run`. The subcommand is looked for among all the
+/// arguments, since these programs take options before it; an argument that
+/// only happens to spell a subcommand makes the command uncheckable too.
+pub(crate) const LAUNCH_SUBCOMMANDS: &[(&str, &[&str])] = &[
+    ("npm", &["exec", "x"]),
+    ("pnpm", &["exec", "dlx"]),
+    ("yarn", &["exec", "dlx"]),
+    ("uv", &["run", "tool", "x"]),
+    ("poetry", &["run", "shell"]),
+    ("pipenv", &["run", "shell"]),
+    ("pdm", &["run"]),
+    ("hatch", &["run", "shell"]),
+    ("rye", &["run"]),
+    ("conda", &["run"]),
+    ("mamba", &["run"]),
+    ("micromamba", &["run"]),
+    ("bundle", &["exec"]),
+    ("direnv", &["exec"]),
+    ("mise", &["exec", "x"]),
+    ("asdf", &["exec"]),
+    ("pyenv", &["exec"]),
+    ("rbenv", &["exec"]),
+    ("nix", &["run", "shell", "develop"]),
+    ("docker", &["run", "exec"]),
+    ("podman", &["run", "exec"]),
+    ("nerdctl", &["run", "exec"]),
+    ("kubectl", &["run", "exec", "debug"]),
+    ("op", &["run"]),
+    ("aws-vault", &["exec"]),
+    ("dotenv", &["run"]),
+];
+
+/// Whether `argv` is a program from [`LAUNCH_SUBCOMMANDS`] used with one of
+/// its launching subcommands.
+fn launches_by_subcommand(names: &[String], argv: &[String]) -> bool {
+    LAUNCH_SUBCOMMANDS.iter().any(|(program, subcommands)| {
+        names.iter().any(|name| name == program)
+            && argv[1..]
+                .iter()
+                .any(|word| subcommands.contains(&word.as_str()))
+    })
+}
 
 /// Shells: whatever their arguments, they run commands the policy cannot see.
 pub(crate) const SHELLS: &[&str] = &[
@@ -720,6 +824,9 @@ pub(crate) fn analyze(command: &str, lookup: &Lookup) -> Option<Vec<Invocation>>
         }
         let (names, identity) = lookup.program(first);
         if named(&names, OPAQUE) || named(&names, SHELLS) {
+            return None;
+        }
+        if launches_by_subcommand(&names, &argv) {
             return None;
         }
         let interpreter = names.iter().any(|name| {

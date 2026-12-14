@@ -171,8 +171,13 @@ first rule that matches:
   tilde, so `run_shell: cat docs/*` does not allow
   `cat docs/../../etc/passwd`, and `run_shell: rm -rf build/*` does not
   allow `rm -rf build/../..`. Only a bare `run_shell` entry matches compound
-  commands. A pattern that allows an interpreter or a script (`python *`,
-  `./build.sh`) allows whatever that program does.
+  commands. A pattern word with a directory before its `*` (`docs/*`) is a
+  grant for that directory: the argument is resolved through symbolic links
+  when the call is decided, and the pattern does not match when it leads
+  outside the directory. An allow pattern allows whatever the program it
+  names can do with the arguments it matches. `python *` and `./build.sh`
+  allow whatever that code does, and `git *`, `find *` or `make *` allow the
+  options of those programs that run other commands.
 - **Deny patterns** are checked against every program a command would run
   (F19). The command is split with the shell's quoting rules, so a quoted
   `;` is text and a redirection target is not a command. Each command word
@@ -191,6 +196,15 @@ first rule that matches:
   - shell grammar and wrappers that run a program the policy cannot see:
     `sudo`, `xargs`, `coproc`, `repeat`, `eval`, `source`, `.`, `nice`,
     `timeout`, `setsid`, `watch`, `flock`, `chroot`, `script` and similar;
+  - other programs that take a command to run: `arch`, `ssh`, `tmux`,
+    `screen`, editors (`vim -c`, `emacs --eval`), package runners (`npx`,
+    `bunx`, `uvx`), and a program used with a launching subcommand
+    (`npm exec`, `pnpm dlx`, `uv run`, `bundle exec`, `docker run`,
+    `kubectl exec` and the like);
+  - a program a denial names with a fixed argument, run with an option
+    where that argument would be. Pattern words are compared by position,
+    so under `run_shell: git push *` the command `git -C . push` cannot be
+    checked, and neither can `git --version`;
   - every shell (`sh -c '…'`, `echo … | sh`, `busybox`), and interpreters
     given inline code or standard input (`python -c`, `perl -e`, `node -e`,
     `awk` without `-f`, `sed` with its `e` command or `s///e`); an
@@ -207,7 +221,11 @@ first rule that matches:
   programs it runs: a script, a Makefile, or any allowed program can still
   do internally what a denied program would, so a deny list is a guard
   against the shell, not isolation (H6 in
-  [FutureShell status](futureshell-status.md)). Names are resolved with the
+  [FutureShell status](futureshell-status.md)). The programs treated as
+  running other programs are a list of known cases, which cannot be
+  complete: a program on no list that starts another program gets past a
+  denial. A shell denial guards against mistakes. It does not hold against
+  a model that is trying to get around it. Names are resolved with the
   daemon's `PATH` when the call is decided; a shell startup file that
   changes `PATH` or defines aliases or functions is not seen, and a copy
   (not a link) of a denied program made by an earlier call is not
