@@ -253,13 +253,25 @@ impl SessionConfig {
         {
             directories.push(parent.to_path_buf());
         }
-        for directory in directories {
-            patterns.push(format!("{}/**", anchored(&directory)));
+        // The service's logs hold session names, working directories and
+        // client errors (F32).
+        directories.extend(service_log_directory());
+        for directory in &directories {
+            patterns.push(format!("{}/**", anchored(directory)));
         }
         if let Some(file) = config_file {
             patterns.push(anchored(file));
         }
-        xshell_execution::SensitivePaths::new(patterns)
+        // An audit signing key, wherever an audit directory is: one that
+        // `xshell-auditd --directory` names is not known here.
+        patterns.push("signing-key".to_owned());
+        // The same files and directories by identity, so that another path
+        // to them (a firmlink, a bind mount) is blocked as well.
+        xshell_execution::SensitivePaths::new(patterns).with_protected(
+            directories
+                .into_iter()
+                .chain(config_file.map(std::path::Path::to_path_buf)),
+        )
     }
 
     fn class_patterns(&self, action: SensitivityAction) -> impl Iterator<Item = String> + '_ {
@@ -333,6 +345,17 @@ impl SessionConfig {
                 .map(|directory| directory.join("xshelld.sock"))
         })
     }
+}
+
+/// Where the per-user service writes `xshelld`'s output: the directory
+/// `xshelld service install` gives the service manager.
+pub fn service_log_directory() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    Some(if cfg!(target_os = "macos") {
+        home.join("Library/Logs/xshell")
+    } else {
+        home.join(".local/state/xshell")
+    })
 }
 
 /// `path` as an anchored pattern: canonical where it exists (matching is on
@@ -922,6 +945,16 @@ mod tests {
         // Case variants are blocked too (F13 folding).
         let upper = state.join("SESSIONS.JSON");
         assert!(blocked.matches(&upper));
+        // The same places are protected by identity, an audit signing key is
+        // blocked wherever it is, and so are the service's logs (F32).
+        for path in [&state, &audit, &config_dir, &config_file] {
+            assert!(blocked.protected().contains(path), "{}", path.display());
+        }
+        assert!(blocked.matches(&root.join("elsewhere/audit/signing-key")));
+        if let Some(logs) = service_log_directory() {
+            assert!(blocked.matches(&logs.join("xshelld.err.log")));
+            assert!(blocked.protected().contains(&logs));
+        }
         // A project beside them is not.
         assert!(!blocked.matches(&root.join("project/src/main.rs")));
 

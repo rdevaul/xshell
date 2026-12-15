@@ -288,12 +288,26 @@ that reads or writes such a file is governed by the policy's `run_shell` rules.
   the image store and turn records;
 - the audit log directory (`audit.directory`);
 - the configuration file in use, and its whole directory when that is
-  xshell's own (`~/.config/xshell`).
+  xshell's own (`~/.config/xshell`);
+- the per-user service's log directory (`~/Library/Logs/xshell` on macOS,
+  `~/.local/state/xshell` on Linux), whose logs hold session names, working
+  directories and client errors;
+- any file named `signing-key`, which is what an audit directory calls its
+  signing key.
 
 Each is matched at its resolved absolute path and ignoring case, so a session
 whose working directory is the home folder cannot read back another
 session's conversation, or a secret it was once approved to see, without
-approval.
+approval. The directories and the configuration file are also matched by
+what they are, their device and inode, against every directory a file tool
+passes through and the file it opens. A second path to the same place is
+therefore blocked too: `/System/Volumes/Data/Users/...` on macOS, a bind
+mount on Linux, or a hard link to the configuration file.
+
+A standalone `xshell` knows only its own configuration. It does not block
+the state of a daemon started with another `--state-directory`, or an audit
+directory that only `xshell-auditd --directory` names, apart from the
+signing key.
 
 **One daemon per state directory.** `xshelld` locks its state directory at
 startup and refuses to replace a socket another daemon is still serving, so a
