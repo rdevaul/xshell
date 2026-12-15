@@ -580,12 +580,24 @@ struct Span {
 }
 
 impl Span {
+    /// A span of `text`, without control characters.
+    ///
+    /// The input was sanitized before it was parsed, but the Markdown parser
+    /// decodes character references afterwards: `&#27;` becomes ESC and
+    /// `&#7;` BEL. Whatever the parser hands back is therefore filtered
+    /// again here, the one place parsed text becomes output (F35).
     fn new(text: impl Into<String>, style: Style) -> Self {
-        Self {
-            text: text.into(),
-            style,
+        let mut text = text.into();
+        if text.contains(is_unsafe_control) {
+            text.retain(|character| !is_unsafe_control(character));
         }
+        Self { text, style }
     }
+}
+
+/// A control character other than a tab or a newline.
+fn is_unsafe_control(character: char) -> bool {
+    character.is_control() && !matches!(character, '\t' | '\n')
 }
 
 fn inline_spans(markdown: &str) -> Vec<Span> {
@@ -1390,6 +1402,54 @@ mod tests {
             renderer.push("m red\u{7}\n", &mut output).unwrap();
             renderer.finish(&mut output).unwrap();
             assert_eq!(String::from_utf8(output).unwrap(), "safe text red\n");
+        }
+    }
+
+    #[test]
+    fn f35_character_references_cannot_produce_control_characters() {
+        // The parser decodes these after the input was sanitized.
+        let hostile = "Looks tidy.&#27;[8m hidden &#x1b;]52;c;cGF3bmVk&#7; **bold&#27;[2J** \
+[link&#155;2J](http://h/&#27;x) &#8;&#127;&#133; `&#27;[8m`\n\n# Title&#27;[8m\n\n- item&#27;[8m\n";
+        for ansi in [true, false] {
+            let mut renderer = AgentRenderer::new(RenderOptions {
+                markdown: true,
+                ansi,
+                width: 80,
+            });
+            let mut output = Vec::new();
+            renderer.push(hostile, &mut output).unwrap();
+            renderer.finish(&mut output).unwrap();
+            let text = String::from_utf8(output).unwrap();
+            // The renderer's own styling is the only source of ESC, and it
+            // writes SGR sequences only.
+            let mut rest = text.as_str();
+            while let Some(escape) = rest.find('\u{1b}') {
+                assert!(ansi, "ESC without color: {text:?}");
+                let sequence = &rest[escape + 1..];
+                let end = sequence.find('m').expect("an SGR sequence");
+                assert!(
+                    sequence.starts_with('[')
+                        && sequence[1..end]
+                            .chars()
+                            .all(|c| c.is_ascii_digit() || c == ';'),
+                    "not an SGR sequence: {text:?}"
+                );
+                assert_ne!(&sequence[..=end], "[8m", "concealed: {text:?}");
+                rest = &sequence[end..];
+            }
+            assert!(
+                !text
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\u{1b}')),
+                "{text:?}"
+            );
+            // The printable remainder of each sequence stays, as text.
+            assert!(
+                text.contains("Looks tidy.[8m hidden ]52;c;cGF3bmVk"),
+                "{text:?}"
+            );
+            // A code span keeps the reference as written.
+            assert!(text.contains("&#27;[8m"), "{text:?}");
         }
     }
 

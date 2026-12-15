@@ -355,7 +355,7 @@ fn confirm_daemon_tool(
     let mut keys = ApprovalKeys::default();
     loop {
         controller.discard_pending()?;
-        print!("{prompt}");
+        print!("{}{prompt}", prompt_reset());
         io::stdout().flush()?;
         let settled = std::time::Instant::now() + APPROVAL_SETTLE;
         let mut discarded = false;
@@ -867,6 +867,17 @@ pub(crate) fn print_approval_preview(call: &ToolCall, target: Option<&str>) {
     }
 }
 
+/// Written before an approval prompt on a terminal. Whatever was printed
+/// before the prompt must not leave a text attribute in force, such as
+/// "concealed", that would hide the prompt (F35).
+fn prompt_reset() -> &'static str {
+    if io::IsTerminal::is_terminal(&io::stdout()) {
+        "\x1b[0m"
+    } else {
+        ""
+    }
+}
+
 pub(crate) fn confirm_tool(call: &ToolCall, reason: GateReason) -> Result<ApprovalDecision> {
     loop {
         // Tool arguments are model-controlled. Escape them so the command the
@@ -882,7 +893,8 @@ pub(crate) fn confirm_tool(call: &ToolCall, reason: GateReason) -> Result<Approv
         // is discarded rather than taken as the answer.
         crate::approval_keys::discard_line_typeahead()?;
         print!(
-            "Approve `{}`{why}? [y/N/q] ",
+            "{}Approve `{}`{why}? [y/N/q] ",
+            prompt_reset(),
             escape_for_prompt(&tools::summary(call))
         );
         io::stdout()
