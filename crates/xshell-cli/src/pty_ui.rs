@@ -527,6 +527,7 @@ mod tests {
                 reserve_output_tokens: None,
                 vision: false,
                 anthropic: Default::default(),
+                subagents: None,
             },
             cwd: PathBuf::from("/tmp"),
             persistence: PersistenceMode::Daemon,

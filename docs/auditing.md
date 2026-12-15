@@ -421,6 +421,7 @@ it:
 | 13 | 12 | `usage` on `agent_response` |
 | 14 | 13 | `kind`, `tokens_before` and `tokens_after` on `history_compacted`, for a provider's compaction; `compactions` in `usage` |
 | 15 | 14 | `credential_refreshed` events: a model profile's credential command produced a new credential (`profile`, and `reason`: `initial`, `expired` or `rejected`) |
+| 16 | 15 | `model` on `subagent_started`: the model the subagent ran on, when it was not its parent's |
 
 Image records hold the hash, media type, dimensions, byte length, and label,
 never the image bytes. Upgrade and restart `xshell-auditd` together with

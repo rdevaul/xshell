@@ -3,7 +3,10 @@ use crate::{
     AgentTurnPhase, ApprovalReply, CredentialRoutes, EventBatch, ModelBinding, SessionActivity,
     SessionEvent, SessionEventKind, SessionRegistry, SessionTools, TurnInput,
 };
-use crate::{TurnAuditRef, TurnFailureReason, TurnLocation, TurnOutcome, TurnRecord, TurnStore};
+use crate::{
+    SubagentBindings, TurnAuditRef, TurnFailureReason, TurnLocation, TurnOutcome, TurnRecord,
+    TurnStore,
+};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -17,9 +20,10 @@ use xshell_core::ToolCall;
 use xshell_execution::{
     AdapterConfig, ApprovalAnswer, ApprovalDecision, ApprovalPolicy, ApprovalRules, ApprovalSource,
     Approver, BudgetExhausted, CancellationFlag, CompactionConfig, ContextProvider, ContextRequest,
-    ExecutionEvent, GateReason, ModelBudget, Policy, SensitivePaths, ToolRegistry, ToolSet,
-    TurnBudget, TurnContext, TurnLimits, TurnObserver, TurnPolicy, TurnUsage, build_adapter,
-    resolve_turn_context, run_agent_turn_with_budget, run_direct_shell_streaming_cancellable,
+    DelegatedTools, ExecutionEvent, GateReason, ModelBudget, Policy, SensitivePaths, SubagentModel,
+    SubagentModels, ToolRegistry, ToolSet, TurnBudget, TurnContext, TurnLimits, TurnObserver,
+    TurnPolicy, TurnUsage, build_adapter, resolve_turn_context, run_agent_turn_with_budget,
+    run_direct_shell_streaming_cancellable,
 };
 use xshell_platform::LockExt;
 
@@ -215,17 +219,31 @@ impl ExecutionCoordinator {
         &self.inner.policy.tools
     }
 
-    /// Refuse a session tool selection that names a tool this daemon does
-    /// not offer, or names one twice, so a typo fails when the session is
-    /// created instead of silently leaving the agent without the tool.
     /// Refuse a model binding that would send one of this daemon's
     /// credentials somewhere its configuration does not send it. The binding
     /// is the client's; the credential and the decision where it may go are
-    /// the daemon's.
+    /// the daemon's. The models the binding names for subagents are held to
+    /// the same rules.
     pub fn check_model_binding(&self, model: &ModelBinding) -> Result<()> {
-        self.inner.policy.credential_routes.check(model)
+        self.inner.policy.credential_routes.check(model)?;
+        for (role, binding) in model.subagents.iter().flat_map(|models| models.bindings()) {
+            if binding.subagents.is_some() {
+                bail!(
+                    "the {role} subagent model names subagent models of its own; subagents do not delegate"
+                );
+            }
+            self.inner
+                .policy
+                .credential_routes
+                .check(binding)
+                .with_context(|| format!("the {role} subagent model"))?;
+        }
+        Ok(())
     }
 
+    /// Refuse a session tool selection that names a tool this daemon does
+    /// not offer, or names one twice, so a typo fails when the session is
+    /// created instead of silently leaving the agent without the tool.
     pub fn check_session_tools(&self, tools: &SessionTools) -> Result<()> {
         let SessionTools::Only(names) = tools else {
             return Ok(());
@@ -722,8 +740,12 @@ on its model profile to attach images"
         let keep_record = snapshot.descriptor.persistence != crate::PersistenceMode::Ephemeral;
         // The session's provider credential stays out of every shell, a
         // direct `$` command included, even before its first agent turn.
-        if let Some(variable) = &snapshot.descriptor.model.api_key_env {
-            xshell_execution::protect_credential_variable(variable);
+        let model = &snapshot.descriptor.model;
+        let subagent_models = model.subagents.iter().flat_map(|models| models.bindings());
+        for binding in std::iter::once(model).chain(subagent_models.map(|(_, binding)| binding)) {
+            if let Some(variable) = &binding.api_key_env {
+                xshell_execution::protect_credential_variable(variable);
+            }
         }
         let result = runtime.block_on(async {
             match input {
@@ -733,18 +755,13 @@ on its model profile to attach images"
                     // session restored from disk carries the binding it was
                     // saved with, and the configuration may have changed.
                     self.check_model_binding(model)?;
-                    let mut agent = build_adapter(&AdapterConfig {
-                        provider: model.provider.clone(),
-                        model: model.model.clone(),
-                        base_url: model.base_url.clone(),
-                        api_key_env: model.api_key_env.clone(),
-                        // This host's own command for the binding's
-                        // profile; `check_model_binding` just confirmed
-                        // the profile, provider and endpoint.
-                        api_key_command: self.inner.policy.credential_routes.command(model),
-                        vision: model.vision,
-                        anthropic: model.anthropic.clone(),
-                    })?;
+                    // This host's own command for the binding's profile;
+                    // `check_model_binding` just confirmed the profile,
+                    // provider and endpoint.
+                    let mut agent = build_adapter(&adapter_config(
+                        model,
+                        &self.inner.policy.credential_routes,
+                    ))?;
                     // Built before anything else runs in the turn, and
                     // recorded before the model sees it. A provider that
                     // fails here fails the turn: an agent without its
@@ -803,6 +820,13 @@ on its model profile to attach images"
                                 .reserving(context_bytes),
                         )
                         .with_message_images(images);
+                    if let Some(models) = &model.subagents {
+                        policy = policy.with_subagent_models(Arc::new(DaemonSubagentModels {
+                            bindings: (**models).clone(),
+                            routes: self.inner.policy.credential_routes.clone(),
+                            compaction: self.inner.policy.compaction.clone(),
+                        }));
+                    }
                     // The session's own store: a turn can only show its model
                     // images stored for this session.
                     if model.vision {
@@ -1217,13 +1241,17 @@ impl DaemonObserver {
                     reason: reason.clone(),
                 })
             }
-            ExecutionEvent::SubagentStarted { agent, task, tools } => {
-                self.audit(AuditEvent::SubagentStarted {
-                    agent: agent.clone(),
-                    task: task.clone(),
-                    tools: tools.clone(),
-                })
-            }
+            ExecutionEvent::SubagentStarted {
+                agent,
+                task,
+                tools,
+                model,
+            } => self.audit(AuditEvent::SubagentStarted {
+                agent: agent.clone(),
+                task: task.clone(),
+                tools: tools.clone(),
+                model: model.clone(),
+            }),
             ExecutionEvent::Subagent { event, .. } => self.audit_execution(event),
             ExecutionEvent::SubagentFinished {
                 agent,
@@ -1279,6 +1307,55 @@ fn finish_locked(state: &mut ExecutionState, turn_id: &str) {
     state
         .approvals
         .retain(|(pending_turn, _), _| pending_turn != turn_id);
+}
+
+/// The adapter settings for `model`, with this host's credential command
+/// for it when it asks for one.
+fn adapter_config(model: &ModelBinding, routes: &CredentialRoutes) -> AdapterConfig {
+    AdapterConfig {
+        provider: model.provider.clone(),
+        model: model.model.clone(),
+        base_url: model.base_url.clone(),
+        api_key_env: model.api_key_env.clone(),
+        api_key_command: routes.command(model),
+        vision: model.vision,
+        anthropic: model.anthropic.clone(),
+    }
+}
+
+/// A session's subagent models, built by the daemon that holds the
+/// credentials. The bindings were checked against this host's credential
+/// routes when the session was created or updated, and again when the turn
+/// started.
+struct DaemonSubagentModels {
+    bindings: SubagentBindings,
+    routes: CredentialRoutes,
+    compaction: CompactionConfig,
+}
+
+impl SubagentModels for DaemonSubagentModels {
+    fn model_for(&self, tools: DelegatedTools) -> Result<Option<SubagentModel>> {
+        let Some(binding) = self.bindings.for_tools(tools) else {
+            return Ok(None);
+        };
+        let adapter = build_adapter(&adapter_config(binding, &self.routes))?;
+        // The subagent's history is compacted for its own model.
+        let compactor = self
+            .compaction
+            .for_model(ModelBudget {
+                max_history_bytes: binding.max_history_bytes,
+                context_tokens: binding.context_tokens,
+                reserve_output_tokens: binding.reserve_output_tokens,
+            })
+            .unless_server_compacts(binding.anthropic.compacts_on_server())
+            .build();
+        Ok(Some(SubagentModel {
+            adapter,
+            name: binding.label(),
+            compactor: Some(Arc::from(compactor)),
+            vision: binding.vision,
+        }))
+    }
 }
 
 /// Append an agent turn's `turn_finished` audit record and return where it

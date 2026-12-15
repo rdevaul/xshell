@@ -10,13 +10,13 @@ use xshell_core::ChatMessage;
 use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 mod common;
 
-use common::{connect_when_ready, serve_sse, sse_text, sse_tool_call};
+use common::{connect_when_ready, serve_sse, serve_sse_recording, sse_text, sse_tool_call};
 use xshell_session::{
     AttachmentRole, ClientPtyFrame, ClientRequest, IsolatedShell, MIN_SESSION_PROTOCOL_VERSION,
     ModelBinding, PersistenceMode, PtySize, PtyStreamClient, SESSION_PROTOCOL_VERSION,
     ServerPtyFrame, ServerResponse, SessionActivity, SessionClient, SessionCreation,
-    SessionEventKind, ShellContainment, ShellNetwork, TurnInput, Visibility, read_server_frame,
-    write_client_frame,
+    SessionEventKind, ShellContainment, ShellNetwork, SubagentBindings, TurnInput, Visibility,
+    read_server_frame, write_client_frame,
 };
 
 /// Limits for a turn whose provider failure is the thing under test: the
@@ -50,6 +50,7 @@ fn model(name: &str) -> ModelBinding {
         reserve_output_tokens: None,
         vision: false,
         anthropic: Default::default(),
+        subagents: None,
     }
 }
 
@@ -1450,6 +1451,7 @@ fn f3_sigterm_cancels_agent_tool_process_group_before_exit() {
                 reserve_output_tokens: None,
                 vision: false,
                 anthropic: Default::default(),
+                subagents: None,
             },
             cwd: temporary.path().into(),
             persistence: PersistenceMode::Durable,
@@ -1709,6 +1711,7 @@ fn attached_and_viewed_images_reach_the_model_re_encoded_and_bounded() {
         reserve_output_tokens: None,
         vision,
         anthropic: Default::default(),
+        subagents: None,
     };
     let creation = |name: &str, vision| SessionCreation {
         name: name.into(),
@@ -1886,6 +1889,7 @@ fn a_vision_model_is_shown_the_sessions_stored_images() {
         reserve_output_tokens: None,
         vision,
         anthropic: Default::default(),
+        subagents: None,
     };
     let session = client
         .create(SessionCreation {
@@ -2138,6 +2142,7 @@ fn agent_turn_waits_for_remote_approval_then_continues() {
                 reserve_output_tokens: None,
                 vision: false,
                 anthropic: Default::default(),
+                subagents: None,
             },
             cwd: temporary.path().into(),
             persistence: PersistenceMode::Daemon,
@@ -2300,6 +2305,7 @@ fn f9_tool_call_from_an_unfinished_stream_never_runs() {
                 reserve_output_tokens: None,
                 vision: false,
                 anthropic: Default::default(),
+                subagents: None,
             },
             cwd: temporary.path().into(),
             persistence: PersistenceMode::Daemon,
@@ -2401,6 +2407,7 @@ fn a_dropped_response_is_retried_and_the_turn_completes() {
                 reserve_output_tokens: None,
                 vision: false,
                 anthropic: Default::default(),
+                subagents: None,
             },
             cwd: temporary.path().into(),
             persistence: PersistenceMode::Daemon,
@@ -2534,6 +2541,7 @@ fn subagent_approval_round_trips_through_the_daemon_under_its_scoped_id() {
                 reserve_output_tokens: None,
                 vision: false,
                 anthropic: Default::default(),
+                subagents: None,
             },
             cwd: temporary.path().into(),
             persistence: PersistenceMode::Daemon,
@@ -2638,6 +2646,196 @@ fn subagent_approval_round_trips_through_the_daemon_under_its_scoped_id() {
     model_server.join().unwrap();
 }
 
+/// A binding for the fake provider at `base_url`, as model `model`.
+fn fake_binding(model: &str, base_url: &str) -> ModelBinding {
+    ModelBinding {
+        profile_name: None,
+        provider: "openai".into(),
+        model: model.into(),
+        base_url: base_url.into(),
+        ..self::model("unused")
+    }
+}
+
+#[test]
+fn subagents_run_on_the_models_the_session_names_for_them() {
+    // The parent delegates twice: a read-only task, then one with its
+    // tools. Each model is its own server, so each request shows which
+    // model it went to.
+    let (parent_url, parent_server, parent_requests) = serve_sse_recording(vec![
+        sse_tool_call(
+            "call_1",
+            "delegate_task",
+            serde_json::json!({"task": "read something"}),
+        ),
+        sse_tool_call(
+            "call_2",
+            "delegate_task",
+            serde_json::json!({"task": "change something", "tools": "inherit"}),
+        ),
+        sse_text("parent finished"),
+    ]);
+    let (reader_url, reader_server, reader_requests) =
+        serve_sse_recording(vec![sse_text("read it")]);
+    let (actor_url, actor_server, actor_requests) =
+        serve_sse_recording(vec![sse_text("changed it")]);
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    let socket = state.join("xshelld.sock");
+    let child = Command::new(env!("CARGO_BIN_EXE_xshelld"))
+        .arg("--no-user-config")
+        .args(["--state-directory", state.to_str().unwrap()])
+        .args(["--socket", socket.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _daemon = Daemon(child);
+    let mut client = connect_when_ready(&socket);
+    let mut binding = fake_binding("parent-model", &parent_url);
+    binding.subagents = Some(Box::new(SubagentBindings {
+        default: Some(fake_binding("reader-model", &reader_url)),
+        inherit: Some(ModelBinding {
+            profile_name: Some("actor".into()),
+            ..fake_binding("actor-model", &actor_url)
+        }),
+    }));
+    let session = client
+        .create(SessionCreation {
+            name: "subagent-models".into(),
+            model: binding.clone(),
+            cwd: temporary.path().into(),
+            persistence: PersistenceMode::Daemon,
+            visibility: Visibility::Fabric,
+            history: vec![ChatMessage::system("test")],
+            tools: Default::default(),
+            shell: Default::default(),
+        })
+        .unwrap();
+    // The session keeps the subagents' models.
+    assert_eq!(session.descriptor.model, binding);
+    client
+        .submit(
+            session.descriptor.id.clone(),
+            TurnInput::Agent {
+                message: "delegate both".into(),
+                images: Vec::new(),
+            },
+            ApprovalPolicy::Auto,
+        )
+        .unwrap();
+
+    let mut after = 0;
+    let mut started = Vec::new();
+    let mut completed = false;
+    for _ in 0..100 {
+        let batch = client
+            .events(session.descriptor.id.clone(), after, 500)
+            .unwrap();
+        for record in batch.events {
+            after = record.sequence;
+            match record.event {
+                SessionEventKind::Execution {
+                    event: ExecutionEvent::SubagentStarted { agent, model, .. },
+                } => started.push((agent, model)),
+                SessionEventKind::TurnCompleted => completed = true,
+                SessionEventKind::TurnFailed { message, .. } => panic!("turn failed: {message}"),
+                _ => {}
+            }
+        }
+        if completed {
+            break;
+        }
+    }
+    assert!(completed, "the turn did not complete");
+    assert_eq!(
+        started,
+        [
+            ("delegate-1".to_owned(), Some("reader-model".to_owned())),
+            (
+                "delegate-2".to_owned(),
+                Some("actor (actor-model)".to_owned())
+            ),
+        ]
+    );
+    parent_server.join().unwrap();
+    reader_server.join().unwrap();
+    actor_server.join().unwrap();
+    let model_of = |body: &String| -> String {
+        serde_json::from_str::<serde_json::Value>(body).unwrap()["model"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let parent = parent_requests.lock().unwrap();
+    assert_eq!(parent.len(), 3);
+    assert!(parent.iter().all(|body| model_of(body) == "parent-model"));
+    let reader = reader_requests.lock().unwrap();
+    assert_eq!(model_of(&reader[0]), "reader-model");
+    assert!(reader[0].contains("read something"));
+    let actor = actor_requests.lock().unwrap();
+    assert_eq!(model_of(&actor[0]), "actor-model");
+    assert!(actor[0].contains("change something"));
+    // The parent got each subagent's answer as the tool result.
+    assert!(parent[2].contains("read it") && parent[2].contains("changed it"));
+}
+
+#[test]
+fn a_subagent_model_is_held_to_the_hosts_credential_routes() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    let socket = state.join("xshelld.sock");
+    let child = Command::new(env!("CARGO_BIN_EXE_xshelld"))
+        .arg("--no-user-config")
+        .args(["--state-directory", state.to_str().unwrap()])
+        .args(["--socket", socket.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _daemon = Daemon(child);
+    let mut client = connect_when_ready(&socket);
+    let creation = |binding: ModelBinding| SessionCreation {
+        name: "refused".into(),
+        model: binding,
+        cwd: temporary.path().into(),
+        persistence: PersistenceMode::Daemon,
+        visibility: Visibility::Fabric,
+        history: Vec::new(),
+        tools: Default::default(),
+        shell: Default::default(),
+    };
+
+    // A credential this host has no profile for may not go to a subagent's
+    // model any more than to the session's own.
+    let mut binding = fake_binding("m", "http://127.0.0.1:1");
+    binding.subagents = Some(Box::new(SubagentBindings {
+        default: None,
+        inherit: Some(ModelBinding {
+            api_key_env: Some("SOMEONE_ELSES_KEY".into()),
+            ..fake_binding("m", "https://elsewhere.example")
+        }),
+    }));
+    let error = format!("{:#}", client.create(creation(binding)).unwrap_err());
+    assert!(error.contains("the inherit subagent model"), "{error}");
+    assert!(
+        error.contains("no model profile that sends that credential"),
+        "{error}"
+    );
+
+    // Subagents do not delegate, so their models name no subagents.
+    let mut nested = fake_binding("m", "http://127.0.0.1:1");
+    nested.subagents = Some(Box::new(SubagentBindings::default()));
+    let mut binding = fake_binding("m", "http://127.0.0.1:1");
+    binding.subagents = Some(Box::new(SubagentBindings {
+        default: Some(nested),
+        inherit: None,
+    }));
+    let error = format!("{:#}", client.create(creation(binding)).unwrap_err());
+    assert!(error.contains("subagents do not delegate"), "{error}");
+    assert!(client.list().unwrap().is_empty());
+}
+
 #[test]
 fn f1_failed_agent_effect_survives_durable_session_reload() {
     let temporary = TempDir::new().unwrap();
@@ -2678,6 +2876,7 @@ fn f1_failed_agent_effect_survives_durable_session_reload() {
                     reserve_output_tokens: None,
                     vision: false,
                     anthropic: Default::default(),
+                    subagents: None,
                 },
                 cwd: temporary.path().into(),
                 persistence: PersistenceMode::Durable,
@@ -3101,6 +3300,7 @@ fn daemon_clamps_client_approval_to_its_configured_ceiling() {
                 reserve_output_tokens: None,
                 vision: false,
                 anthropic: Default::default(),
+                subagents: None,
             },
             cwd: temporary.path().into(),
             persistence: PersistenceMode::Daemon,
@@ -3328,6 +3528,7 @@ fn h3_audit_records_turn_authority_and_what_decided_each_call() {
                 reserve_output_tokens: None,
                 vision: false,
                 anthropic: Default::default(),
+                subagents: None,
             },
             cwd: temporary.path().into(),
             persistence: PersistenceMode::Daemon,
@@ -4045,6 +4246,7 @@ fn daemon_clamps_requested_limits_to_its_ceiling_and_enforces_them() {
                 reserve_output_tokens: None,
                 vision: false,
                 anthropic: Default::default(),
+                subagents: None,
             },
             cwd: temporary.path().into(),
             persistence: PersistenceMode::Daemon,
@@ -4160,6 +4362,7 @@ fn f23_binding(base_url: &str, api_key_env: Option<&str>) -> ModelBinding {
         reserve_output_tokens: None,
         vision: false,
         anthropic: Default::default(),
+        subagents: None,
     }
 }
 
@@ -4440,6 +4643,7 @@ fn f30_adopted_orphans_are_reaped() {
                 reserve_output_tokens: None,
                 vision: false,
                 anthropic: Default::default(),
+                subagents: None,
             },
             cwd: temporary.path().into(),
             persistence: PersistenceMode::Daemon,

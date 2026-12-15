@@ -29,7 +29,8 @@ use std::path::PathBuf;
 /// - 13: adds `kind`, `tokens_before` and `tokens_after` on
 ///   `AuditEvent::HistoryCompacted`, and `compactions` on `AuditTokenUsage`.
 /// - 14: adds `AuditEvent::CredentialRefreshed`.
-pub const AUDIT_FORMAT_VERSION: u32 = 14;
+/// - 15: adds the `model` field on `AuditEvent::SubagentStarted`.
+pub const AUDIT_FORMAT_VERSION: u32 = 15;
 pub const MIN_SUPPORTED_AUDIT_FORMAT_VERSION: u32 = 1;
 /// The first format whose hashes and signatures cover the stored body bytes.
 pub const STORED_BYTES_AUDIT_FORMAT_VERSION: u32 = 10;
@@ -55,11 +56,12 @@ pub const STORED_BYTES_AUDIT_FORMAT_VERSION: u32 = 10;
 /// - 14: adds the provider-compaction fields on `HistoryCompacted` and
 ///   `compactions` on the token usage (format 13).
 /// - 15: adds `CredentialRefreshed` (format 14).
+/// - 16: adds `model` on `SubagentStarted` (format 15).
 ///
 /// Tagged enum variants are not forward-compatible in serde, so mixed-version
 /// peers must fail at handshake. New fields are not either: an older service
 /// would drop them and sign a record without them.
-pub const AUDIT_PROTOCOL_VERSION: u32 = 15;
+pub const AUDIT_PROTOCOL_VERSION: u32 = 16;
 
 /// Tokens a provider reported for one model response. `input` excludes
 /// input read from or written to a prompt cache.
@@ -459,6 +461,10 @@ pub enum AuditEvent {
         agent: String,
         task: String,
         tools: Vec<String>,
+        /// The model the subagent ran on, when it was not its parent's.
+        /// Skipped when absent, so earlier records hash unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     /// `outcome` is `completed`, `aborted`, `cancelled`, `budget_exhausted`,
     /// or `failed`.

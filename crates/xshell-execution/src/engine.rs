@@ -310,6 +310,10 @@ pub enum ExecutionEvent {
         agent: String,
         task: String,
         tools: Vec<String>,
+        /// The model the subagent runs on, when it is not its parent's (see
+        /// [`SubagentModels`]). Absent from events written before it existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     /// An event emitted by the subagent named `agent`.
     Subagent {
@@ -534,6 +538,43 @@ pub struct TurnPolicy {
     /// number from zero. [`crate::provider_retry_delay`] unless a test
     /// shortens it.
     pub retry_delay: fn(usize) -> Duration,
+    /// Where a `delegate_task` subagent gets a model of its own. `None`, or
+    /// a source with nothing for that kind of subagent, runs the subagent
+    /// on its parent's adapter.
+    pub subagent_models: Option<Arc<dyn SubagentModels>>,
+}
+
+/// Which tools a `delegate_task` subagent was given, which is what picks its
+/// model (see [`SubagentModels`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelegatedTools {
+    /// `"tools": "read_only"`, the default.
+    ReadOnly,
+    /// `"tools": "inherit"`: the parent's tools, which can act.
+    Inherit,
+}
+
+/// A model for one subagent, built for it alone.
+pub struct SubagentModel {
+    pub adapter: Box<dyn AgentAdapter>,
+    /// How events and audit records name the model, such as its profile.
+    pub name: String,
+    /// The history budget for this model, when it differs from the
+    /// parent's.
+    pub compactor: Option<Arc<dyn Compactor>>,
+    /// Whether the model takes images. Without it the subagent is not
+    /// offered `view_image`, even when its parent is.
+    pub vision: bool,
+}
+
+/// Builds the model a subagent runs on. A daemon implements it with the
+/// bindings a session names, resolved where the credentials are, so no
+/// credential is chosen by the model or crosses the protocol.
+pub trait SubagentModels: Send + Sync {
+    /// The model for a subagent given `tools`, or `None` to reuse the
+    /// parent's adapter. An error refuses the delegation; the parent's model
+    /// is told why.
+    fn model_for(&self, tools: DelegatedTools) -> Result<Option<SubagentModel>>;
 }
 
 impl std::fmt::Debug for TurnPolicy {
@@ -555,6 +596,7 @@ impl std::fmt::Debug for TurnPolicy {
             .field("images", &self.images.is_some())
             .field("message_images", &self.message_images)
             .field("limits", &self.limits)
+            .field("subagent_models", &self.subagent_models.is_some())
             .finish()
     }
 }
@@ -576,6 +618,7 @@ impl Clone for TurnPolicy {
             message_images: self.message_images.clone(),
             limits: self.limits,
             retry_delay: self.retry_delay,
+            subagent_models: self.subagent_models.clone(),
         }
     }
 }
@@ -597,7 +640,14 @@ impl TurnPolicy {
             message_images: Vec::new(),
             limits: TurnLimits::default(),
             retry_delay: crate::provider_retry_delay,
+            subagent_models: None,
         }
+    }
+
+    /// Give `delegate_task` subagents models from `models`.
+    pub fn with_subagent_models(mut self, models: Arc<dyn SubagentModels>) -> Self {
+        self.subagent_models = Some(models);
+        self
     }
 
     /// Attach `images` to the turn's user message.
@@ -1111,6 +1161,9 @@ Start a new session with //new or lower max_history_bytes to continue.",
             });
         }
         budget.record_tokens(response.usage);
+        if policy.agent_scope.is_none() {
+            budget.record_root_prompt(response.usage);
+        }
         observer.emit(ExecutionEvent::AgentResponse {
             content: response.content.clone(),
             tool_call_count: response.tool_calls.len(),
@@ -1565,8 +1618,9 @@ struct Delegation {
 
 /// Run a `delegate_task` call as a nested turn and return its tool result.
 ///
-/// The subagent reuses the parent's adapter (the parent is not using it while
-/// a tool runs), draws from the parent's budget and cancellation, inherits
+/// The subagent runs on the model the policy's [`SubagentModels`] give it, or
+/// else reuses the parent's adapter (the parent is not using it while a tool
+/// runs). It draws from the parent's budget and cancellation, inherits
 /// the parent's approval policy and sensitive paths, and gets at most the
 /// parent's tools minus `delegate_task`, so it cannot exceed the parent's
 /// authority or start agents of its own. Delegation is therefore not gated
@@ -1592,13 +1646,13 @@ async fn run_delegation(
         Some(task) if !task.trim().is_empty() => task.to_owned(),
         _ => return refused("delegate_task requires a non-empty string argument \"task\"".into()),
     };
-    let requested = match call
+    let (kind, requested) = match call
         .arguments
         .get("tools")
         .and_then(serde_json::Value::as_str)
     {
-        None | Some("read_only") => policy.tools.read_only_subset(),
-        Some("inherit") => policy.tools.clone(),
+        None | Some("read_only") => (DelegatedTools::ReadOnly, policy.tools.read_only_subset()),
+        Some("inherit") => (DelegatedTools::Inherit, policy.tools.clone()),
         Some(other) => {
             return refused(format!(
                 "delegate_task \"tools\" must be \"read_only\" or \"inherit\", not {other:?}"
@@ -1610,9 +1664,20 @@ async fn run_delegation(
         Some(scope) => format!("{scope}/delegate-{number}"),
         None => format!("delegate-{number}"),
     };
+    let own_model = match policy
+        .subagent_models
+        .as_ref()
+        .map(|models| models.model_for(kind))
+        .transpose()
+    {
+        Ok(model) => model.flatten(),
+        Err(error) => {
+            return refused(format!("cannot start the subagent's model: {error:#}"));
+        }
+    };
     // The subagent's task is text only: images attached to the parent's
     // message stay with the parent.
-    let child_policy = policy
+    let mut child_policy = policy
         .clone()
         .with_tools(tools.clone())
         .with_agent_scope(name.clone())
@@ -1620,10 +1685,31 @@ async fn run_delegation(
         // The turn's context is written for the session's own agent. A
         // subagent gets its task from its parent and nothing else.
         .with_context(None);
+    // A subagent never delegates, so it needs no models of its own.
+    child_policy.subagent_models = None;
+    let (mut own_adapter, model) = match own_model {
+        Some(model) => {
+            if let Some(compactor) = model.compactor {
+                child_policy.compactor = compactor;
+            }
+            if !model.vision {
+                child_policy.images = None;
+            }
+            (Some(model.adapter), Some(model.name))
+        }
+        None => (None, None),
+    };
+    // The parent is not using its adapter while a tool runs, so a subagent
+    // without a model of its own borrows it.
+    let agent: &mut dyn AgentAdapter = match own_adapter.as_mut() {
+        Some(adapter) => adapter.as_mut(),
+        None => agent,
+    };
     observer.emit(ExecutionEvent::SubagentStarted {
         agent: name.clone(),
         task: task.clone(),
         tools: tools.names(),
+        model,
     });
 
     let mut history = vec![ChatMessage::system(format!(
@@ -3696,6 +3782,7 @@ mod tests {
             agent: "delegate-1".into(),
             task: "Find the config files.".into(),
             tools: vec!["read_file".into(), "list_directory".into()],
+            model: None,
         }));
         let child = subagent_events(&observer.events, "delegate-1");
         assert!(child.iter().any(|event| matches!(
@@ -3917,6 +4004,287 @@ mod tests {
         let results = tool_results(&observer.events);
         assert!(results[0].1.contains("non-empty string argument \"task\""));
         assert!(results[1].1.contains("not \"everything\""));
+    }
+
+    /// An adapter whose requests the test can read after the adapter is
+    /// gone, as a subagent's is when its delegation ends.
+    struct Recorded {
+        name: String,
+        responses: VecDeque<AssistantResponse>,
+        requests: Arc<std::sync::Mutex<Vec<(String, ChatRequest)>>>,
+    }
+
+    #[async_trait]
+    impl AgentAdapter for Recorded {
+        fn descriptor(&self) -> AgentDescriptor {
+            AgentDescriptor {
+                id: self.name.clone(),
+                display_name: self.name.clone(),
+                model: self.name.clone(),
+                capabilities: Vec::new(),
+            }
+        }
+
+        async fn chat_stream(
+            &mut self,
+            request: ChatRequest,
+            _events: &mut (dyn FnMut(AgentEvent) + Send),
+        ) -> Result<AssistantResponse, AdapterError> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push((self.name.clone(), request));
+            self.responses
+                .pop_front()
+                .ok_or_else(|| AdapterError::InvalidResponse("script exhausted".into()))
+        }
+    }
+
+    /// Subagent models from a script: one model for read-only subagents,
+    /// one for those that inherit their parent's tools, each answering with
+    /// its own responses.
+    struct ScriptedModels {
+        read_only: Option<(&'static str, std::sync::Mutex<VecDeque<AssistantResponse>>)>,
+        inherit: Option<(&'static str, std::sync::Mutex<VecDeque<AssistantResponse>>)>,
+        fail: bool,
+        requests: Arc<std::sync::Mutex<Vec<(String, ChatRequest)>>>,
+    }
+
+    impl SubagentModels for ScriptedModels {
+        fn model_for(&self, tools: DelegatedTools) -> Result<Option<SubagentModel>> {
+            if self.fail {
+                bail!("no credential for the subagent's model");
+            }
+            let role = match tools {
+                DelegatedTools::ReadOnly => &self.read_only,
+                DelegatedTools::Inherit => &self.inherit,
+            };
+            let Some((name, responses)) = role else {
+                return Ok(None);
+            };
+            // Each delegation gets the next response only.
+            let response = responses.lock().unwrap().pop_front().unwrap();
+            Ok(Some(SubagentModel {
+                adapter: Box::new(Recorded {
+                    name: (*name).into(),
+                    responses: VecDeque::from([response]),
+                    requests: Arc::clone(&self.requests),
+                }),
+                name: (*name).into(),
+                compactor: None,
+                vision: false,
+            }))
+        }
+    }
+
+    fn scripted_models(
+        read_only: Option<(&'static str, Vec<AssistantResponse>)>,
+        inherit: Option<(&'static str, Vec<AssistantResponse>)>,
+    ) -> ScriptedModels {
+        let script = |role: Option<(&'static str, Vec<AssistantResponse>)>| {
+            role.map(|(name, responses)| (name, std::sync::Mutex::new(responses.into())))
+        };
+        ScriptedModels {
+            read_only: script(read_only),
+            inherit: script(inherit),
+            fail: false,
+            requests: Arc::default(),
+        }
+    }
+
+    fn started_models(events: &[ExecutionEvent]) -> Vec<(&str, Option<&str>)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::SubagentStarted { agent, model, .. } => {
+                    Some((agent.as_str(), model.as_deref()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_subagent_runs_on_the_model_for_the_tools_it_was_given() {
+        let temporary = TempDir::new().unwrap();
+        let mut parent = ScriptedAdapter {
+            responses: VecDeque::from([
+                calls(vec![
+                    delegate_call("r", "Read the notes.", None),
+                    delegate_call("i", "Tidy the notes.", Some("inherit")),
+                ]),
+                answer("Done."),
+            ]),
+            requests: Vec::new(),
+        };
+        let models = Arc::new(scripted_models(
+            Some(("small", vec![answer("Read them.")])),
+            Some(("actor", vec![answer("Tidied them.")])),
+        ));
+        let requests = Arc::clone(&models.requests);
+        let mut observer = recording_observer([]);
+        let mut history = vec![ChatMessage::system("parent prompt")];
+        run_agent_turn(
+            &mut parent,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &TurnPolicy::new(ApprovalPolicy::Auto).with_subagent_models(models),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+
+        // The parent's model saw only the parent's requests.
+        assert_eq!(parent.requests.len(), 2);
+        let requests = requests.lock().unwrap();
+        let served: Vec<(&str, &str)> = requests
+            .iter()
+            .map(|(model, request)| (model.as_str(), request.messages[1].content.as_str()))
+            .collect();
+        assert_eq!(
+            served,
+            [("small", "Read the notes."), ("actor", "Tidy the notes.")]
+        );
+        // The read-only subagent is offered only reading tools on its model;
+        // the other, its parent's tools except delegate_task.
+        assert_eq!(offered(&requests[0].1), ["read_file", "list_directory"]);
+        assert!(offered(&requests[1].1).contains(&"run_shell"));
+        assert!(!offered(&requests[1].1).contains(&"delegate_task"));
+        assert_eq!(
+            started_models(&observer.events),
+            [("delegate-1", Some("small")), ("delegate-2", Some("actor"))]
+        );
+        assert_eq!(
+            tool_results(&observer.events),
+            [("r", "Read them."), ("i", "Tidied them.")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_subagent_without_a_model_of_its_own_uses_its_parents() {
+        let temporary = TempDir::new().unwrap();
+        let mut parent = ScriptedAdapter {
+            responses: VecDeque::from([
+                calls(vec![delegate_call("r", "Read the notes.", None)]),
+                answer("Read them on the parent's model."),
+                answer("Done."),
+            ]),
+            requests: Vec::new(),
+        };
+        // Only acting subagents have a model of their own.
+        let models = Arc::new(scripted_models(
+            None,
+            Some(("actor", vec![answer("unused")])),
+        ));
+        let requests = Arc::clone(&models.requests);
+        let mut observer = recording_observer([]);
+        let mut history = vec![ChatMessage::system("parent prompt")];
+        run_agent_turn(
+            &mut parent,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &TurnPolicy::new(ApprovalPolicy::Auto).with_subagent_models(models),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(parent.requests.len(), 3);
+        assert!(requests.lock().unwrap().is_empty());
+        assert_eq!(started_models(&observer.events), [("delegate-1", None)]);
+        assert_eq!(
+            tool_results(&observer.events),
+            [("r", "Read them on the parent's model.")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_subagent_model_that_cannot_start_refuses_the_delegation() {
+        let temporary = TempDir::new().unwrap();
+        let mut parent = ScriptedAdapter {
+            responses: VecDeque::from([
+                calls(vec![delegate_call("r", "Read the notes.", None)]),
+                answer("I couldn't delegate."),
+            ]),
+            requests: Vec::new(),
+        };
+        let mut models = scripted_models(Some(("small", vec![answer("unused")])), None);
+        models.fail = true;
+        let mut observer = recording_observer([]);
+        let mut history = vec![ChatMessage::system("parent prompt")];
+        run_agent_turn(
+            &mut parent,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &TurnPolicy::new(ApprovalPolicy::Auto).with_subagent_models(Arc::new(models)),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+
+        // The parent's model is told, and no subagent started.
+        assert!(started_models(&observer.events).is_empty());
+        let results = tool_results(&observer.events);
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0]
+                .1
+                .contains("cannot start the subagent's model: no credential"),
+            "{}",
+            results[0].1
+        );
+        assert_eq!(parent.requests.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_last_prompt_is_the_root_agents_and_not_a_subagents() {
+        let temporary = TempDir::new().unwrap();
+        let usage = |input, cache_read| {
+            Some(xshell_core::TokenUsage {
+                input,
+                output: 5,
+                cache_read,
+                cache_write: 1,
+                ..Default::default()
+            })
+        };
+        let mut delegate = calls(vec![delegate_call("r", "Read the notes.", None)]);
+        delegate.usage = usage(100, 1000);
+        // The parent's last response reports no usage, so the prompt that
+        // counts is the delegating one's, not the subagent's that followed.
+        let done = answer("Done.");
+        let mut parent = ScriptedAdapter {
+            responses: VecDeque::from([delegate, done]),
+            requests: Vec::new(),
+        };
+        let mut child = answer("Read them.");
+        child.usage = usage(9000, 0);
+        let models = Arc::new(scripted_models(Some(("small", vec![child])), None));
+        let policy = TurnPolicy::new(ApprovalPolicy::Auto).with_subagent_models(models);
+        let budget = TurnBudget::new(policy.limits);
+        let mut observer = recording_observer([]);
+        let mut history = vec![ChatMessage::system("parent prompt")];
+        run_agent_turn_with_budget(
+            &mut parent,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &policy,
+            &budget,
+            &mut observer,
+        )
+        .await
+        .unwrap();
+
+        let tokens = budget.usage().tokens;
+        // Every response counts toward the turn's use...
+        assert_eq!(tokens.input, Some(9100));
+        // ...but how full the conversation is comes from the root agent's
+        // requests alone: 100 + 1000 + 1.
+        assert_eq!(tokens.last_prompt, Some(1101));
     }
 
     #[test]

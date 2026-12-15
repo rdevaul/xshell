@@ -395,6 +395,8 @@ impl Drop for BudgetInner {
 #[derive(Debug, Default)]
 struct TokenTally {
     total: TokenUsage,
+    /// The prompt of the root agent's latest response that reported usage.
+    root_prompt: Option<u64>,
     /// Responses whose provider reported usage, and those whose did not.
     reported: u64,
     unreported: u64,
@@ -435,6 +437,24 @@ impl TurnBudget {
                 tally.reported += 1;
             }
             None => tally.unreported += 1,
+        }
+    }
+
+    /// Note the prompt size of a response to the root agent: how much of
+    /// the model's context window the conversation filled. Subagents have
+    /// their own conversations, so theirs are not noted.
+    pub fn record_root_prompt(&self, usage: Option<TokenUsage>) {
+        if let Some(usage) = usage {
+            self.0
+                .tokens
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .root_prompt = Some(
+                usage
+                    .input
+                    .saturating_add(usage.cache_read)
+                    .saturating_add(usage.cache_write),
+            );
         }
     }
 
@@ -555,6 +575,7 @@ impl TurnBudget {
             cache_write_1h: Some(tally.total.cache_write_1h).filter(|tokens| *tokens > 0),
             compactions: Some(tally.total.compactions).filter(|count| *count > 0),
             unreported_responses: Some(tally.unreported).filter(|count| *count > 0),
+            last_prompt: tally.root_prompt,
             assurance: if limit.is_some() {
                 Assurance::Enforced
             } else {
@@ -628,6 +649,12 @@ pub struct TokenMeasure {
     /// output + cache_read + cache_write`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u64>,
+    /// The prompt of the root agent's last request, `input + cache_read +
+    /// cache_write`: how much of the model's context window the
+    /// conversation took up. Unlike the sums above it counts the history
+    /// once, however many requests the turn made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_prompt: Option<u64>,
     pub assurance: Assurance,
 }
 
@@ -642,6 +669,7 @@ impl Default for TokenMeasure {
             compactions: None,
             unreported_responses: None,
             limit: None,
+            last_prompt: None,
             assurance: Assurance::Unavailable,
         }
     }
