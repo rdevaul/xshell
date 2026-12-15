@@ -101,31 +101,20 @@ impl SessionRegistry {
             for mut snapshot in state.sessions {
                 validate_name(&snapshot.descriptor.name)?;
                 // A durable session whose directory has gone (a deleted
-                // project, an ejected volume) must not keep the daemon from
-                // starting (F21): it moves to a fallback directory, and its
-                // history says so.
+                // project, a volume not mounted yet) must not keep the daemon
+                // from starting (F21). It keeps its directory and is not
+                // moved anywhere else: a move to the home directory or `/`
+                // would widen what its agent can reach, and for good (F33).
+                // Agent turns are refused until the directory is back or a
+                // client sets another one.
                 match validate_working_directory(&snapshot.descriptor.cwd) {
                     Ok(cwd) => snapshot.descriptor.cwd = cwd,
-                    Err(error) => {
-                        let fallback = fallback_working_directory();
-                        eprintln!(
-                            "xshelld warning: durable session {:?}: its working directory {} is \
-unavailable ({error:#}); using {}",
-                            snapshot.descriptor.name,
-                            snapshot.descriptor.cwd.display(),
-                            fallback.display()
-                        );
-                        snapshot
-                            .history
-                            .push(xshell_core::ChatMessage::system(format!(
-                                "[xshell recovery] the working directory {} was unavailable when \
-the session host started; the session now runs in {}",
-                                snapshot.descriptor.cwd.display(),
-                                fallback.display()
-                            )));
-                        snapshot.descriptor.cwd = fallback;
-                        recovered_in_flight = true;
-                    }
+                    Err(error) => eprintln!(
+                        "xshelld warning: durable session {:?}: its working directory {} is \
+unavailable ({error:#}); agent turns are refused until it returns or another is set",
+                        snapshot.descriptor.name,
+                        snapshot.descriptor.cwd.display(),
+                    ),
                 }
                 if snapshot.descriptor.persistence != PersistenceMode::Durable {
                     bail!("non-durable session found in durable state");
@@ -447,7 +436,11 @@ close one to create another",
         cwd: PathBuf,
         history: Vec<xshell_core::ChatMessage>,
     ) -> Result<SessionDescriptor> {
-        let cwd = validate_working_directory(&cwd)?;
+        // A directory removed while the turn ran must not lose the turn's
+        // history or leave its in-flight marker behind (F33). The session
+        // keeps the directory as named; its next agent turn is refused
+        // until the directory is back or another is set.
+        let cwd = validate_working_directory(&cwd).unwrap_or(cwd);
         if !self.sessions.contains_key(session_id) {
             // The session was closed while the turn ran. Its in-flight
             // marker goes with it, so no stale marker is persisted (F21).
@@ -752,15 +745,6 @@ fn validate_name(name: &str) -> Result<()> {
         bail!("session names may contain only ASCII letters, digits, '-' and '_'");
     }
     Ok(())
-}
-
-/// Where a durable session whose directory has gone runs instead: the
-/// user's home directory, or `/` without one.
-fn fallback_working_directory() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .and_then(|home| validate_working_directory(&home).ok())
-        .unwrap_or_else(|| PathBuf::from("/"))
 }
 
 fn ensure_state_directory(path: &Path) -> Result<()> {
@@ -1156,7 +1140,7 @@ mod tests {
     }
 
     #[test]
-    fn f21_a_session_whose_directory_is_gone_moves_instead_of_blocking_startup() {
+    fn f33_a_session_whose_directory_is_gone_keeps_it_and_startup_goes_on() {
         let temp = TempDir::new().unwrap();
         let project = temp.path().join("project");
         std::fs::create_dir(&project).unwrap();
@@ -1175,23 +1159,44 @@ mod tests {
             .unwrap();
         registry.detach("client", &created.descriptor.id).unwrap();
         drop(registry);
+        let stored = created.descriptor.cwd;
+        let saved = std::fs::read_to_string(temp.path().join("sessions.json")).unwrap();
         std::fs::remove_dir(&project).unwrap();
 
+        // The session loads where it was: not in the home directory, not in
+        // `/`, and with nothing added to its history or written to disk.
         let restored = load(temp.path()).unwrap();
         let snapshot = restored.snapshot("project").unwrap();
-        assert_ne!(snapshot.descriptor.cwd, project);
-        assert!(snapshot.descriptor.cwd.is_dir());
-        let note = &snapshot.history.last().unwrap().content;
-        assert!(note.contains("was unavailable"), "{note}");
-        // The move is saved, so the next start loads cleanly too.
+        assert_eq!(snapshot.descriptor.cwd, stored);
+        assert_eq!(snapshot.history, vec![ChatMessage::user("hello")]);
+        drop(restored);
         assert_eq!(
-            load(temp.path())
-                .unwrap()
-                .snapshot("project")
-                .unwrap()
-                .history,
-            snapshot.history
+            std::fs::read_to_string(temp.path().join("sessions.json")).unwrap(),
+            saved
         );
+
+        // When the directory returns, so does the session, unchanged.
+        std::fs::create_dir(&project).unwrap();
+        let returned = load(temp.path()).unwrap();
+        assert_eq!(returned.snapshot("project").unwrap().descriptor.cwd, stored);
+    }
+
+    #[test]
+    fn f33_a_directory_removed_during_a_turn_keeps_the_history_and_clears_the_marker() {
+        let temp = TempDir::new().unwrap();
+        create_durable(temp.path(), Vec::new());
+        let mut registry = load(temp.path()).unwrap();
+        let id = registry.snapshot("ornithopter").unwrap().descriptor.id;
+        registry.begin_execution(&id, "turn-1", "agent").unwrap();
+        let gone = temp.path().join("gone");
+        let history = vec![ChatMessage::user("kept")];
+        let descriptor = registry
+            .update_execution_state(&id, gone.clone(), history.clone())
+            .unwrap();
+        assert_eq!(descriptor.cwd, gone);
+        assert_eq!(registry.snapshot(&id).unwrap().history, history);
+        // The marker is gone, so the next operation is accepted.
+        registry.begin_execution(&id, "turn-2", "shell").unwrap();
     }
 
     fn create_durable(path: &Path, history: Vec<ChatMessage>) {

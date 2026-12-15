@@ -2096,6 +2096,76 @@ fn f21_a_second_daemon_does_not_take_over_a_running_one() {
 }
 
 #[test]
+fn f33_an_agent_turn_is_refused_while_the_working_directory_is_gone() {
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    let socket = state.join("xshelld.sock");
+    let project = temporary.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_xshelld"))
+        .arg("--no-user-config")
+        .args(["--state-directory", state.to_str().unwrap()])
+        .args(["--socket", socket.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _daemon = Daemon(child);
+    let mut client = connect_when_ready(&socket);
+    let session = client
+        .create(SessionCreation {
+            name: "moved".into(),
+            model: model("local"),
+            cwd: project.clone(),
+            persistence: PersistenceMode::Daemon,
+            visibility: Visibility::Fabric,
+            history: vec![ChatMessage::system("test")],
+            tools: Default::default(),
+            shell: Default::default(),
+        })
+        .unwrap();
+    let id = session.descriptor.id.clone();
+    std::fs::remove_dir(&project).unwrap();
+
+    let agent = || TurnInput::Agent {
+        message: "hello".into(),
+        images: Vec::new(),
+    };
+    let refused = client
+        .submit(id.clone(), agent(), ApprovalPolicy::Ask)
+        .unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("working directory is unavailable"),
+        "{refused:#}"
+    );
+    // The session did not move, and a refused turn leaves it free.
+    assert_eq!(
+        client.snapshot(id.clone()).unwrap().descriptor.cwd,
+        session.descriptor.cwd
+    );
+
+    // `cd` is still accepted and recovers the session.
+    let elsewhere = temporary.path().canonicalize().unwrap();
+    complete_turn(
+        &mut client,
+        &id,
+        TurnInput::Shell {
+            command: format!("cd {}", elsewhere.display()),
+        },
+    );
+    assert_eq!(
+        client.snapshot(id.clone()).unwrap().descriptor.cwd,
+        elsewhere
+    );
+    if let Err(error) = client.submit(id, agent(), ApprovalPolicy::Ask) {
+        assert!(
+            !format!("{error:#}").contains("working directory is unavailable"),
+            "{error:#}"
+        );
+    }
+}
+
+#[test]
 fn agent_turn_waits_for_remote_approval_then_continues() {
     let tool_response = concat!(
         "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,",

@@ -387,6 +387,18 @@ on its model profile to attach images"
             ),
             TurnInput::Shell { command } => ("shell", format!("${command}"), Vec::new()),
         };
+        // An agent runs only in a directory that is there (F33). A shell
+        // command is still accepted, so `cd` can move the session.
+        if matches!(input, TurnInput::Agent { .. })
+            && let Err(error) =
+                xshell_execution::validate_working_directory(&snapshot.descriptor.cwd)
+        {
+            execution.finish(&turn_id);
+            return Err(error.context(
+                "the session's working directory is unavailable; restore it, or set another \
+with `cd`",
+            ));
+        }
         let first_record = match audit.append_with_receipt(AuditEvent::Input {
             route: route.into(),
             text,
