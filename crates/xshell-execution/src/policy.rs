@@ -43,7 +43,9 @@
 //! such as `sudo` or `xargs`, a compound command that binds names or writes
 //! files before a later part runs), it is never run unattended: it is
 //! prompted in `ask` mode and denied otherwise. A deny list still cannot see
-//! what an allowed program does internally (H6).
+//! what an allowed program does internally (H6), and the list of programs
+//! that run other programs cannot be complete, so a shell denial guards
+//! against mistakes and does not hold against a model working around it.
 
 use crate::shell_policy::{self, Lookup, plain_command_word};
 use crate::{ApprovalPolicy, SensitivePaths};
@@ -174,7 +176,7 @@ impl Rule {
             Self::Tool(_) => true,
             Self::Shell(pattern) => call
                 .command
-                .is_some_and(|command| allow_matches(pattern, command)),
+                .is_some_and(|command| allow_matches(pattern, command, call.cwd)),
             // Exact: an allow must not reach a differently cased object.
             Self::Path { pattern, .. } => call
                 .path
@@ -452,9 +454,16 @@ impl Policy {
                 .denied
                 .iter()
                 .any(|rule| matches!(rule, Rule::Shell(_)))
-            && call
-                .command
-                .is_none_or(|command| shell_policy::analyze(command, &lookup(call)).is_none())
+            && call.command.is_none_or(|command| {
+                let lookup = lookup(call);
+                match shell_policy::analyze(command, &lookup) {
+                    None => true,
+                    Some(invocations) => self.denied.iter().any(|rule| {
+                        matches!(rule, Rule::Shell(pattern)
+                            if option_displaces_pattern(pattern, &invocations, &lookup))
+                    }),
+                }
+            })
     }
 
     fn decide_by_rules(
@@ -587,14 +596,23 @@ fn lookup<'a>(call: &CallFacts<'a>) -> Lookup<'a> {
 ///   unquoted glob or tilde the shell would expand: `cat docs/*` must not
 ///   allow `cat docs/../../etc/passwd`, and `rm -rf build/*` must not allow
 ///   `rm -rf build/../..`.
-fn allow_matches(pattern: &[String], command: &str) -> bool {
+///
+/// A pattern word with a directory before its `*`, such as `docs/*`, is a
+/// grant for that directory. The argument it matches is resolved through
+/// symbolic links, and no match is made when it leads outside the directory
+/// (F31). The check is made when the command is decided: a link changed
+/// between the decision and the run is not seen.
+fn allow_matches(pattern: &[String], command: &str, cwd: Option<&Path>) -> bool {
     let Some(segments) = shell_policy::segments(command) else {
         return false;
     };
     let [segment] = segments.as_slice() else {
         return false;
     };
+    // A redirection's file is not among the words the pattern is compared
+    // with: `sh < script` is not the `sh` an entry allowed (F34).
     if segment.writes_file
+        || segment.reads_file
         || segment
             .words
             .iter()
@@ -609,6 +627,58 @@ fn allow_matches(pattern: &[String], command: &str) -> bool {
     plain_command_word(first)
         && wildcard(pattern_first, first, true)
         && arguments_match(&pattern[1..], &words[1..], true)
+        && pattern[1..]
+            .iter()
+            .zip(&words[1..])
+            .all(|(pattern, word)| stays_in_pattern_directory(pattern, word, cwd))
+}
+
+/// Whether `word`, an argument matched by `pattern`, still lies in the
+/// directory the pattern names once symbolic links are followed. True for a
+/// pattern that names no directory before its first `*`.
+fn stays_in_pattern_directory(pattern: &str, word: &str, cwd: Option<&Path>) -> bool {
+    let Some(star) = pattern.find('*') else {
+        return true;
+    };
+    let Some(slash) = pattern[..star].rfind('/') else {
+        return true;
+    };
+    let directory = Path::new(&pattern[..=slash]);
+    let absolute = |path: &Path| {
+        if path.is_absolute() {
+            Some(path.to_owned())
+        } else {
+            cwd.map(|cwd| cwd.join(path))
+        }
+    };
+    // Without a working directory a relative path cannot be resolved, so
+    // there is nothing to compare.
+    let (Some(directory), Some(target)) = (absolute(directory), absolute(Path::new(word))) else {
+        return true;
+    };
+    resolve_existing(&target).starts_with(resolve_existing(&directory))
+}
+
+/// `path` with symbolic links followed as far as it exists: the longest
+/// existing leading part is made canonical and the rest is appended.
+fn resolve_existing(path: &Path) -> std::path::PathBuf {
+    let mut rest = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(current) {
+            return rest
+                .iter()
+                .rev()
+                .fold(canonical, |path, part| path.join(part));
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                current = parent;
+            }
+            _ => return path.to_owned(),
+        }
+    }
 }
 
 fn has_parent_component(word: &str) -> bool {
@@ -646,6 +716,44 @@ fn deny_matches(pattern: &[String], command: &str, lookup: &Lookup) -> bool {
             matches(argv, &names, identity)
         }),
     }
+}
+
+/// Whether `command` runs the program a deny pattern names, with an option
+/// where the pattern has a fixed word (F31).
+///
+/// A pattern's words are compared by position, so `git push *` does not match
+/// `git -C . push`. What follows an option cannot be read without knowing the
+/// program's options, so such a command is one the denial cannot be checked
+/// against.
+fn option_displaces_pattern(
+    pattern: &[String],
+    invocations: &[shell_policy::Invocation],
+    lookup: &Lookup,
+) -> bool {
+    let Some(pattern_first) = pattern.first() else {
+        return false;
+    };
+    let (pattern_names, _) = lookup.program(pattern_first);
+    let pattern_name = pattern_names.first().cloned().unwrap_or_default();
+    invocations.iter().any(|invocation| {
+        // By name only, the command word's and that of the file it resolves
+        // to. File identity is left out: one file can answer to many names
+        // (on macOS `git`, `make` and `clang` are one file), and every such
+        // program run with an option would be capped.
+        let program = invocation
+            .names
+            .iter()
+            .any(|name| wildcard(&pattern_name, name, false));
+        program
+            && pattern[1..]
+                .iter()
+                .zip(&invocation.argv[1..])
+                // Up to the first position where the two differ.
+                .find(|(expected, word)| *expected != "*" && !wildcard(expected, word, false))
+                .is_some_and(|(expected, word)| {
+                    word.starts_with('-') && !expected.starts_with(['-', '*'])
+                })
+    })
 }
 
 /// The words of each part of a command that cannot be analysed, split at
@@ -1056,7 +1164,7 @@ mod tests {
     #[test]
     fn word_patterns_match_exactly_or_with_wildcards() {
         let words = |text: &str| shell_words::split(text).unwrap();
-        let allows = |pattern: &str, command: &str| allow_matches(&words(pattern), command);
+        let allows = |pattern: &str, command: &str| allow_matches(&words(pattern), command, None);
         assert!(allows("git status", "git status"));
         assert!(!allows("git status", "git status -s"));
         assert!(allows("git *", "git"));
@@ -1131,6 +1239,117 @@ mod tests {
     }
 
     #[test]
+    fn f31_programs_that_run_a_command_never_run_unattended_under_a_denial() {
+        let rules = everything_but_rm();
+        for command in [
+            "arch -arm64 rm -rf build",
+            "tmux new-session -d 'rm -rf build'",
+            "screen -dm rm -rf build",
+            "vim -c '!rm -rf build' -c q",
+            "nvim --headless -c '!rm -rf build' -c q",
+            "emacs --batch --eval '(delete-directory \"build\" t)'",
+            "ssh localhost rm -rf build",
+            "npx rimraf build",
+            "bunx rimraf build",
+            "uvx some-tool build",
+            "npm exec -- rimraf build",
+            "npm --prefix . exec rimraf build",
+            "pnpm dlx rimraf build",
+            "uv run rm -rf build",
+            "poetry run rm -rf build",
+            "bundle exec rm -rf build",
+            "docker run -v .:/w alpine rm -rf /w/build",
+            "kubectl exec pod -- rm -rf build",
+            "entr rm -rf build",
+            "xcrun rm -rf build",
+        ] {
+            assert_eq!(
+                base(&rules, &shell(command)),
+                [Deny, Prompt, Deny],
+                "{command}"
+            );
+        }
+        // The same programs used otherwise are read as before.
+        for command in ["npm install", "npm run build", "docker ps", "uv sync"] {
+            assert_eq!(base(&rules, &shell(command)), [Deny, Run, Run], "{command}");
+        }
+    }
+
+    #[test]
+    fn f31_an_option_where_a_denial_has_a_fixed_word_makes_the_command_uncheckable() {
+        let rules = policy(&["run_shell"], None, &["run_shell: git push *"]);
+        assert_eq!(
+            base(&rules, &shell("git push origin main")),
+            [Deny, Deny, Deny]
+        );
+        for command in [
+            "git -C . push",
+            "git --no-pager push origin main",
+            "git --git-dir=.git push",
+            "command git -C . push",
+            "ls && git -C . push",
+            "/usr/bin/git -C . push",
+        ] {
+            assert_eq!(
+                base(&rules, &shell(command)),
+                [Deny, Prompt, Deny],
+                "{command}"
+            );
+        }
+        // Another subcommand, or another program, is not affected.
+        for command in ["git status", "git log --oneline -5", "ls -la", "make -j4"] {
+            assert_eq!(base(&rules, &shell(command)), [Deny, Run, Run], "{command}");
+        }
+        // A pattern whose own word is an option is compared as written.
+        let rules = policy(&["run_shell"], None, &["run_shell: rm -rf *"]);
+        assert_eq!(base(&rules, &shell("rm -r build")), [Deny, Run, Run]);
+        assert_eq!(base(&rules, &shell("rm -rf build")), [Deny, Deny, Deny]);
+        // A later fixed word is covered as well.
+        let rules = policy(&["run_shell"], None, &["run_shell: gh repo delete *"]);
+        assert_eq!(
+            base(&rules, &shell("gh repo --verbose delete x")),
+            [Deny, Prompt, Deny]
+        );
+        assert_eq!(base(&rules, &shell("gh repo view")), [Deny, Run, Run]);
+    }
+
+    #[test]
+    fn f31_an_allow_for_a_directory_does_not_follow_a_link_out_of_it() {
+        let temporary = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(temporary.path()).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        std::fs::write(root.join("docs/guide.md"), "guide").unwrap();
+        std::fs::write(root.join("outside/secret"), "secret").unwrap();
+        std::os::unix::fs::symlink(root.join("outside/secret"), root.join("docs/link")).unwrap();
+        std::os::unix::fs::symlink(root.join("docs/guide.md"), root.join("docs/inside")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), root.join("docs/dir")).unwrap();
+
+        let absolute = format!("run_shell: cat {}/docs/*", root.display());
+        let rules = policy(&["run_shell: cat docs/*", &absolute], None, &[]);
+        let decide = |command: &str| {
+            let call = CallFacts {
+                cwd: Some(&root),
+                ..shell(command)
+            };
+            base(&rules, &call)
+        };
+        assert_eq!(decide("cat docs/guide.md"), [Deny, Run, Run]);
+        // A link that stays in the directory, and a file not yet there.
+        assert_eq!(decide("cat docs/inside"), [Deny, Run, Run]);
+        assert_eq!(decide("cat docs/new.md"), [Deny, Run, Run]);
+        assert_eq!(decide("cat docs/link"), [Deny, Prompt, Run]);
+        assert_eq!(
+            decide(&format!("cat {}/docs/guide.md", root.display())),
+            [Deny, Run, Run]
+        );
+        assert_eq!(
+            decide(&format!("cat {}/docs/link", root.display())),
+            [Deny, Prompt, Run]
+        );
+    }
+
+    #[test]
     fn f19_wrappers_and_spellings_of_a_denied_program_are_denied() {
         let rules = everything_but_rm();
         for command in [
@@ -1184,6 +1403,49 @@ mod tests {
                 ..shell("sweep -rf build")
             };
             assert_eq!(base(&rules, &call), [Deny, Deny, Deny]);
+        }
+    }
+
+    #[test]
+    fn f34_an_allow_entry_matches_no_command_that_redirects_to_or_from_a_file() {
+        let pattern = |text: &str| text.split(' ').map(String::from).collect::<Vec<_>>();
+        // The file after `<` is the program an interpreter runs, and it is
+        // not among the words the entry is compared with.
+        for (entry, command) in [
+            ("sh", "sh < payload.sh"),
+            ("sh", "sh 0< payload.sh"),
+            ("sh", "sh<payload.sh"),
+            ("sh", "sh <> payload.sh"),
+            ("python3", "python3 < payload.py"),
+            ("cat *", "cat < notes.txt"),
+            ("cat *", "cat notes.txt < other.txt"),
+            // The shell reads these as a file to write, not a descriptor.
+            ("make *", "make >&1build.log"),
+            ("make *", "make >&2-x"),
+            ("make *", "make >&build.log"),
+            ("make *", "make > build.log"),
+            ("make *", "make &> build.log"),
+            ("echo tag hello", "echo >&2tag hello"),
+            ("make *", "make <&input"),
+        ] {
+            assert!(
+                !allow_matches(&pattern(entry), command, None),
+                "{entry:?} matched {command:?}"
+            );
+        }
+        // Copying or closing a descriptor names no file.
+        for (entry, command) in [
+            ("make *", "make 2>&1"),
+            ("make *", "make test 2>&1"),
+            ("make *", "make >&2"),
+            ("make *", "make 2>&-"),
+            ("make *", "make <&0"),
+            ("make *", "make 2>&1 test"),
+        ] {
+            assert!(
+                allow_matches(&pattern(entry), command, None),
+                "{entry:?} refused {command:?}"
+            );
         }
     }
 

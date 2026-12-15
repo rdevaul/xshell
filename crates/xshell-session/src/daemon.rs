@@ -501,11 +501,8 @@ fn service_definition(config_path: Option<&Path>) -> Result<(ServiceDefinition, 
         .context("HOME is required to locate this user's service directory")?;
     let program = std::env::current_exe().context("cannot determine the running xshelld path")?;
     let program = program.canonicalize().unwrap_or(program);
-    let log_directory = if cfg!(target_os = "macos") {
-        home.join("Library/Logs/xshell")
-    } else {
-        home.join(".local/state/xshell")
-    };
+    let log_directory = crate::model::service_log_directory()
+        .context("HOME is required to locate this user's service directory")?;
     Ok((
         ServiceDefinition {
             program,
@@ -1712,6 +1709,13 @@ fn with_blocked_file(
             .iter()
             .cloned()
             .chain(std::iter::once(anchored.to_string_lossy().into_owned())),
+    )
+    .with_protected(
+        blocked
+            .protected()
+            .iter()
+            .cloned()
+            .chain(std::iter::once(file.to_path_buf())),
     )
 }
 
