@@ -165,6 +165,16 @@ pub(crate) fn prepare(
     kind: ObjectKind,
     sensitive: &SensitivePaths,
 ) -> Result<PreparedObject> {
+    prepare_path(root, Path::new(requested), kind, sensitive)
+}
+
+/// As [`prepare`], for a path that need not be UTF-8.
+fn prepare_path(
+    root: &Path,
+    requested: &Path,
+    kind: ObjectKind,
+    sensitive: &SensitivePaths,
+) -> Result<PreparedObject> {
     let spelled_root = root;
     let root = root
         .canonicalize()
@@ -175,7 +185,7 @@ pub(crate) fn prepare(
     let mut pending = VecDeque::new();
     push_front_components(
         &mut pending,
-        &relative_to_root(&root, spelled_root, Path::new(requested))?,
+        &relative_to_root(&root, spelled_root, requested)?,
     );
 
     // The directories opened so far, root first, with the name each was
@@ -201,7 +211,7 @@ pub(crate) fn prepare(
         if file_type(&status) == libc::S_IFLNK {
             hops += 1;
             if hops > MAX_SYMLINK_HOPS {
-                bail!("too many symbolic links resolving {requested}");
+                bail!("too many symbolic links resolving {}", requested.display());
             }
             let target = PathBuf::from(read_link_at(parent, &name).with_context(|| {
                 format!("cannot read link {}", display(&root, &opened, &component))
@@ -455,7 +465,10 @@ pub(crate) const MAX_EDIT_BYTES: usize = 8 << 20;
 ///   refused, as is anything that is not a regular file.
 #[derive(Debug)]
 pub(crate) struct WriteTarget {
+    root: PathBuf,
     directory: OwnedFd,
+    /// The path the walk took to `directory`.
+    directory_path: PathBuf,
     missing: Vec<OsString>,
     name: OsString,
     path: PathBuf,
@@ -554,6 +567,8 @@ pub(crate) fn prepare_write(
     }
     let sensitive = sensitive.matches(&path) || write_targets().matches(&path);
     Ok(WriteTarget {
+        root: root.to_owned(),
+        directory_path: directory.path,
         directory: directory.descriptor,
         missing,
         name,
@@ -613,6 +628,7 @@ impl WriteTarget {
     /// prepared is replaced keeping its mode; when it did not exist, a file
     /// that appeared since (during an approval wait) is not replaced.
     pub(crate) fn write(self, bytes: &[u8]) -> Result<bool> {
+        self.check_in_place()?;
         let directory = self.create_directories()?;
         let mode = if self.exists {
             match stat_at(directory.as_raw_fd(), &c_name(&self.name)?) {
@@ -638,6 +654,7 @@ impl WriteTarget {
     /// `change`, and write what it returns in place of the file, as
     /// [`Self::write`] does.
     pub(crate) fn edit<T>(self, change: impl FnOnce(&str) -> Result<(String, T)>) -> Result<T> {
+        self.check_in_place()?;
         let file = open_file_at(self.directory.as_raw_fd(), &self.name, libc::O_RDONLY)
             .map_err(|error| self.open_error(error))?;
         let mut file = self.regular(file)?;
@@ -719,6 +736,43 @@ replaced",
         drop(removed);
         // SAFETY: `parent` is an open directory.
         unsafe { libc::fsync(parent) };
+        Ok(())
+    }
+
+    /// Refuse the write if the directory is no longer where it was when the
+    /// target was prepared (F37).
+    ///
+    /// The write goes through the directory descriptor, so it lands in the
+    /// directory that was authorized even if that directory has since been
+    /// renamed. That keeps the object fixed but not its path: the file would
+    /// appear under a path nobody approved, and one the path rules (sensitive
+    /// and blocked paths, the tool root) were never asked about. So the path
+    /// is walked again, and it must lead to the same directory by the same
+    /// names.
+    ///
+    /// This closes the wait for approval, which can be long. A rename in the
+    /// instant between this check and the write is still followed.
+    fn check_in_place(&self) -> Result<()> {
+        let moved = || {
+            anyhow::anyhow!(
+                "{} was moved or replaced after this write was authorized; nothing was written",
+                self.directory_path.display()
+            )
+        };
+        let current = prepare_path(
+            &self.root,
+            &self.directory_path,
+            ObjectKind::Directory,
+            &SensitivePaths::none(),
+        )
+        .map_err(|_| moved())?;
+        let held = stat_descriptor(self.directory.as_raw_fd())
+            .with_context(|| format!("cannot inspect {}", self.directory_path.display()))?;
+        let found = stat_descriptor(current.descriptor.as_raw_fd())
+            .with_context(|| format!("cannot inspect {}", self.directory_path.display()))?;
+        if current.path != self.directory_path || identity(&held) != identity(&found) {
+            return Err(moved());
+        }
         Ok(())
     }
 
@@ -1243,6 +1297,58 @@ pub(crate) mod tests {
         assert_eq!(
             fs::read_to_string(root.join("new.txt")).unwrap(),
             "someone else's"
+        );
+    }
+
+    #[test]
+    fn f37_a_write_does_not_follow_a_directory_moved_after_authorization() {
+        let (_temporary, root) = workspace();
+        let outside = TempDir::new().unwrap();
+        let elsewhere = outside.path().canonicalize().unwrap().join("elsewhere");
+
+        // Renamed out of the root while the write waited.
+        fs::create_dir(root.join("build")).unwrap();
+        let prepared =
+            prepare_write(&root, "build/out.txt", &SensitivePaths::none(), false).unwrap();
+        fs::rename(root.join("build"), &elsewhere).unwrap();
+        let error = prepared.write(b"data").unwrap_err().to_string();
+        assert!(error.contains("moved or replaced"), "{error}");
+        assert!(!elsewhere.join("out.txt").exists());
+
+        // Renamed inside the root, to a name the path rules treat otherwise.
+        fs::create_dir(root.join("plain")).unwrap();
+        let prepared =
+            prepare_write(&root, "plain/config", &SensitivePaths::none(), false).unwrap();
+        fs::rename(root.join("plain"), root.join(".ssh2")).unwrap();
+        assert!(prepared.write(b"data").is_err());
+        assert!(!root.join(".ssh2/config").exists());
+
+        // Replaced by another directory of the same name.
+        fs::create_dir(root.join("swap")).unwrap();
+        let prepared = prepare_write(&root, "swap/a.txt", &SensitivePaths::none(), false).unwrap();
+        fs::rename(root.join("swap"), root.join("swap-old")).unwrap();
+        fs::create_dir(root.join("swap")).unwrap();
+        assert!(prepared.write(b"data").is_err());
+        assert!(!root.join("swap-old/a.txt").exists() && !root.join("swap/a.txt").exists());
+
+        // An edit is refused the same way, and the file is left alone.
+        fs::create_dir(root.join("notes")).unwrap();
+        fs::write(root.join("notes/a.txt"), "before").unwrap();
+        let prepared = prepare_write(&root, "notes/a.txt", &SensitivePaths::none(), true).unwrap();
+        fs::rename(root.join("notes"), root.join("notes-moved")).unwrap();
+        assert!(prepared.edit(|_| Ok(("after".to_owned(), ()))).is_err());
+        assert_eq!(
+            fs::read_to_string(root.join("notes-moved/a.txt")).unwrap(),
+            "before"
+        );
+
+        // Nothing moved: the write goes through, missing directories and all.
+        let prepared =
+            prepare_write(&root, "fresh/deep/a.txt", &SensitivePaths::none(), false).unwrap();
+        assert!(prepared.write(b"data").unwrap());
+        assert_eq!(
+            fs::read_to_string(root.join("fresh/deep/a.txt")).unwrap(),
+            "data"
         );
     }
 
