@@ -177,3 +177,142 @@ fn probe_times_out_when_the_service_stops_replying() {
     assert!(result.is_err());
     assert!(elapsed < Duration::from_secs(4));
 }
+
+/// Start the service with `extra` flags and wait until it listens.
+fn start_service(temp: &TempDir, extra: &[&str]) -> (ChildGuard, std::path::PathBuf) {
+    let socket = temp.path().join("audit.sock");
+    let child = Command::new(env!("CARGO_BIN_EXE_xshell-auditd"))
+        .args(["--directory"])
+        .arg(temp.path().join("logs"))
+        .args(["--socket"])
+        .arg(&socket)
+        .args(extra)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let guard = ChildGuard(child);
+    for _ in 0..400 {
+        if UnixStream::connect(&socket).is_ok() {
+            return (guard, socket);
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("audit daemon did not become ready at {}", socket.display());
+}
+
+/// Connect and send an open request; return the stream and the reply.
+fn open_session(socket: &std::path::Path) -> (UnixStream, ServerResponse) {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    // A refused connection may be closed before the request is written.
+    let _ = writeln!(
+        stream,
+        "{{\"request\":\"open\",\"protocol_version\":{AUDIT_PROTOCOL_VERSION},\"client_version\":\"test\"}}"
+    );
+    let mut response = String::new();
+    BufReader::new(stream.try_clone().unwrap())
+        .read_line(&mut response)
+        .unwrap();
+    (stream, serde_json::from_str(&response).unwrap())
+}
+
+/// Whether the service closes `stream` within a few seconds.
+fn closed_by_service(stream: &mut UnixStream) -> bool {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    matches!(std::io::Read::read(stream, &mut [0; 1]), Ok(0))
+}
+
+#[test]
+fn f36_one_user_cannot_hold_more_than_its_share_of_connections() {
+    let temp = TempDir::new().unwrap();
+    let (_guard, socket) = start_service(&temp, &["--max-connections-per-user", "2"]);
+    // The readiness probes have gone; give their places time to be freed.
+    thread::sleep(Duration::from_millis(200));
+
+    let (first, opened) = open_session(&socket);
+    assert!(
+        matches!(opened, ServerResponse::Opened { .. }),
+        "{opened:?}"
+    );
+    // A connection counts from the moment it is accepted, open or not.
+    let idle = UnixStream::connect(&socket).unwrap();
+    let (_refused, reply) = open_session(&socket);
+    let ServerResponse::Error { message } = reply else {
+        panic!("a third connection was served: {reply:?}");
+    };
+    assert!(message.contains("limit of connections"), "{message}");
+
+    // A place is given back when its connection goes.
+    drop(idle);
+    drop(first);
+    let served = (0..100).any(|_| {
+        thread::sleep(Duration::from_millis(50));
+        matches!(open_session(&socket).1, ServerResponse::Opened { .. })
+    });
+    assert!(served, "the places were not given back");
+}
+
+#[test]
+fn f36_a_connection_that_does_not_open_a_session_is_dropped() {
+    let temp = TempDir::new().unwrap();
+    let (_guard, socket) = start_service(&temp, &["--open-timeout-ms", "300"]);
+
+    // Silent.
+    let mut silent = UnixStream::connect(&socket).unwrap();
+    assert!(closed_by_service(&mut silent));
+
+    // A request sent a byte at a time does not stretch the deadline.
+    let mut slow = UnixStream::connect(&socket).unwrap();
+    let started = std::time::Instant::now();
+    let mut dropped = false;
+    while started.elapsed() < Duration::from_secs(10) {
+        if slow.write_all(b"{").is_err() {
+            dropped = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(dropped, "a slow open request kept its connection");
+
+    // An open session is not subject to the deadline.
+    let (mut open, opened) = open_session(&socket);
+    assert!(
+        matches!(opened, ServerResponse::Opened { .. }),
+        "{opened:?}"
+    );
+    thread::sleep(Duration::from_millis(900));
+    writeln!(open, "{{\"request\":\"close\"}}").unwrap();
+    let mut response = String::new();
+    BufReader::new(open).read_line(&mut response).unwrap();
+    assert!(
+        matches!(
+            serde_json::from_str::<ServerResponse>(&response).unwrap(),
+            ServerResponse::Closed { .. }
+        ),
+        "{response}"
+    );
+}
+
+#[test]
+fn f36_only_listed_users_are_served_when_a_list_is_given() {
+    // SAFETY: getuid(2) has no preconditions.
+    let me = unsafe { libc::getuid() };
+    let temp = TempDir::new().unwrap();
+    let (_guard, socket) = start_service(&temp, &["--allow-uid", &(me + 1).to_string()]);
+    let (_stream, reply) = open_session(&socket);
+    let ServerResponse::Error { message } = reply else {
+        panic!("an unlisted user was served: {reply:?}");
+    };
+    assert!(message.contains("may not use"), "{message}");
+    drop(_guard);
+
+    let temp = TempDir::new().unwrap();
+    let (_guard, socket) = start_service(&temp, &["--allow-uid", &me.to_string()]);
+    let (_stream, reply) = open_session(&socket);
+    assert!(matches!(reply, ServerResponse::Opened { .. }), "{reply:?}");
+}
