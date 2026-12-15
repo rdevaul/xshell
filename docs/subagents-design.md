@@ -234,7 +234,7 @@ Step 2 implements this as `TurnLimits` (on `TurnPolicy`) and `TurnBudget`
 | `provider_requests` | 128 | Every provider request, including auto-continues and the overflow retry | Turn fails before the request |
 | `tool_calls` | 256 | Every evaluated call: approved, denied, or refused by toolset | This and the remaining calls in the response are answered with a refusal; turn fails |
 | `tool_calls_per_response` | 64 | Calls in one response | Calls past the limit are refused; the turn continues so the model can resend |
-| `wall_time` | 60 min | Elapsed time since the root turn started | Checked before every request and call, and enforced during provider requests; a running tool is bounded by its own timeout |
+| `wall_time` | 60 min | Elapsed time since the root turn started | Checked before every request and call, and enforced during provider requests and approval waits; a running tool is bounded by its own timeout |
 | `shell_timeout` | 60 s | One `run_shell` call | The command's process group is killed and the call reports the timeout |
 | `auto_continues` | 2 | Automatic continuations per agent, including one after a tool call cut off by the output token limit | The turn ends with the response it has; a cut-off tool call fails the turn |
 | `tool_output_bytes` | 8 MiB | Bytes of tool results returned to the model | The crossing result is kept; the turn fails at its next request or call |
