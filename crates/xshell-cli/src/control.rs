@@ -142,7 +142,7 @@ pub(crate) fn print_status(
         println!("session service: disabled");
         println!("execution owner: xshell CLI");
     }
-    println!("cwd: {}", cwd.display());
+    println!("cwd: {}", crate::util::shown_path(cwd));
     println!("agent: {} ({})", descriptor.display_name, descriptor.id);
     println!("profile: {}", active_model_label(active_model));
     println!("model: {}", descriptor.model);

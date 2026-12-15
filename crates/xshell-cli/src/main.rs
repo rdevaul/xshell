@@ -142,7 +142,23 @@ enum Command {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            // What the runtime would print for a returned error, with
+            // terminal control sequences removed: the text can quote a
+            // remote daemon, a provider or a file name (F22).
+            eprintln!(
+                "Error: {}",
+                xshell_view::sanitize_terminal_text(&format!("{error:?}"))
+            );
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<()> {
     let mut args = Args::parse();
     if args.approve_sensitive_writes {
         match args.approval {
@@ -353,7 +369,10 @@ async fn main() -> Result<()> {
                 refresh_shell_completions(&sessions, &mut editor);
             }
             Ok(None) => {}
-            Err(error) => eprintln!("xshell: cannot refresh the session: {error:#}"),
+            Err(error) => eprintln!(
+                "xshell: cannot refresh the session: {}",
+                crate::util::shown(&error)
+            ),
         }
         let activity = sessions
             .active()
@@ -388,7 +407,7 @@ async fn main() -> Result<()> {
                         xshell_pty::ControllerAction::Terminate => {
                             match sessions.stop_current_activity() {
                                 Ok(outcome) => println!("xshell: {outcome}"),
-                                Err(error) => eprintln!("xshell: {error:#}"),
+                                Err(error) => eprintln!("xshell: {}", crate::util::shown(&error)),
                             }
                         }
                         action => match switch_from_controller_action(&mut sessions, action) {
@@ -424,7 +443,7 @@ async fn main() -> Result<()> {
                                 )?;
                             }
                             Ok(None) => {}
-                            Err(error) => eprintln!("xshell: {error:#}"),
+                            Err(error) => eprintln!("xshell: {}", crate::util::shown(&error)),
                         },
                     }
                     continue;
@@ -479,7 +498,7 @@ async fn main() -> Result<()> {
                         let result = match run_session_pty(&mut sessions, &command, pty_escape) {
                             Ok(outcome) => outcome,
                             Err(error) => {
-                                eprintln!("xshell: {error:#}");
+                                eprintln!("xshell: {}", crate::util::shown(&error));
                                 TerminalFocusOutcome {
                                     description: format!("error: {error:#}"),
                                 }
@@ -549,7 +568,7 @@ async fn main() -> Result<()> {
                             render_options,
                         )
                     }) {
-                        eprintln!("xshell: {error:#}");
+                        eprintln!("xshell: {}", crate::util::shown(&error));
                     }
                     continue;
                 }
@@ -557,7 +576,7 @@ async fn main() -> Result<()> {
                 let outcome = match run_shell(&command, &mut cwd) {
                     Ok(outcome) => outcome,
                     Err(error) => {
-                        eprintln!("xshell: {error:#}");
+                        eprintln!("xshell: {}", crate::util::shown(&error));
                         format!("error: {error:#}")
                     }
                 };
@@ -592,19 +611,22 @@ async fn main() -> Result<()> {
                 let options = match parse_connect_options(&connect_args) {
                     Ok(options) => options,
                     Err(error) => {
-                        eprintln!("xshell: {error:#}");
+                        eprintln!("xshell: {}", crate::util::shown(&error));
                         continue;
                     }
                 };
                 if let Err(error) = sessions.sync(&active_model, &cwd, &history) {
-                    eprintln!("xshell: cannot synchronize current session: {error:#}");
+                    eprintln!(
+                        "xshell: cannot synchronize current session: {}",
+                        crate::util::shown(&error)
+                    );
                     continue;
                 }
                 let connect_model =
                     match model_config.model_for_host(&active_model, None, &startup_model) {
                         Ok(model) => model,
                         Err(error) => {
-                            eprintln!("xshell: {error:#}");
+                            eprintln!("xshell: {}", crate::util::shown(&error));
                             continue;
                         }
                     };
@@ -631,12 +653,12 @@ async fn main() -> Result<()> {
                         refresh_session_completions(&mut sessions, &mut editor);
                         println!("connected to {}", session_label(&sessions));
                     }
-                    Err(error) => eprintln!("xshell: {error:#}"),
+                    Err(error) => eprintln!("xshell: {}", crate::util::shown(&error)),
                 }
             }
             InputRoute::Control(ControlCommand::Sessions) => {
                 if let Err(error) = print_sessions(&mut sessions) {
-                    eprintln!("xshell: {error:#}");
+                    eprintln!("xshell: {}", crate::util::shown(&error));
                 }
                 refresh_session_completions(&mut sessions, &mut editor);
             }
@@ -647,7 +669,7 @@ async fn main() -> Result<()> {
                 }
                 match sessions.stop_current_activity() {
                     Ok(outcome) => println!("xshell: {outcome}"),
-                    Err(error) => eprintln!("xshell: {error:#}"),
+                    Err(error) => eprintln!("xshell: {}", crate::util::shown(&error)),
                 }
             }
             InputRoute::Control(ControlCommand::Resume(resume_args)) => {
@@ -667,7 +689,10 @@ async fn main() -> Result<()> {
                     &mut audit,
                     render_options,
                 ) {
-                    eprintln!("xshell: could not resume session activity: {error:#}");
+                    eprintln!(
+                        "xshell: could not resume session activity: {}",
+                        crate::util::shown(&error)
+                    );
                 }
             }
             InputRoute::Control(ControlCommand::Switch(session_args)) => {
@@ -704,10 +729,13 @@ async fn main() -> Result<()> {
                             &mut audit,
                             render_options,
                         ) {
-                            eprintln!("xshell: could not resume session activity: {error:#}");
+                            eprintln!(
+                                "xshell: could not resume session activity: {}",
+                                crate::util::shown(&error)
+                            );
                         }
                     }
-                    Err(error) => eprintln!("xshell: {error:#}"),
+                    Err(error) => eprintln!("xshell: {}", crate::util::shown(&error)),
                 }
             }
             InputRoute::Control(ControlCommand::New(session_args)) => {
@@ -728,14 +756,14 @@ async fn main() -> Result<()> {
                         audit_logical_session_attached(&mut audit, &sessions, "create")?;
                         refresh_session_completions(&mut sessions, &mut editor);
                     }
-                    Err(error) => eprintln!("xshell: {error:#}"),
+                    Err(error) => eprintln!("xshell: {}", crate::util::shown(&error)),
                 }
             }
             InputRoute::Control(ControlCommand::Detach) => {
                 sessions.sync(&active_model, &cwd, &history)?;
                 let detached = sessions.active().cloned();
                 if let Err(error) = sessions.detach() {
-                    eprintln!("xshell: {error:#}");
+                    eprintln!("xshell: {}", crate::util::shown(&error));
                     continue;
                 }
                 audit_logical_session_detached(&mut audit, detached.as_ref(), "detach")?;
@@ -751,12 +779,15 @@ async fn main() -> Result<()> {
                 let fallback = match sessions.close_current_and_fallback() {
                     Ok(result) => result,
                     Err(error) => {
-                        eprintln!("xshell: {error:#}");
+                        eprintln!("xshell: {}", crate::util::shown(&error));
                         continue;
                     }
                 };
                 if let Err(error) = backlog::redraw_if_pending(&mut sessions, render_options) {
-                    eprintln!("xshell: could not redraw session output: {error:#}");
+                    eprintln!(
+                        "xshell: could not redraw session output: {}",
+                        crate::util::shown(&error)
+                    );
                 }
                 audit_logical_session_detached(&mut audit, closed.as_ref(), "close")?;
                 println!(
@@ -796,7 +827,7 @@ async fn main() -> Result<()> {
                     &mut audit,
                     sessions.enabled(),
                 ) {
-                    eprintln!("xshell: {error:#}");
+                    eprintln!("xshell: {}", crate::util::shown(&error));
                 }
             }
             InputRoute::Control(ControlCommand::Limits(limits_args)) => {
@@ -805,7 +836,7 @@ async fn main() -> Result<()> {
                     [name] => match model_config.limit_profile(name) {
                         Ok(_) => explicit_limits = Some(name.clone()),
                         Err(error) => {
-                            eprintln!("xshell: {error:#}");
+                            eprintln!("xshell: {}", crate::util::shown(&error));
                             continue;
                         }
                     },
@@ -828,7 +859,7 @@ async fn main() -> Result<()> {
                             );
                         }
                     }
-                    Err(error) => eprintln!("xshell: {error:#}"),
+                    Err(error) => eprintln!("xshell: {}", crate::util::shown(&error)),
                 }
             }
             InputRoute::Control(ControlCommand::Attach(path)) => {
@@ -843,7 +874,7 @@ async fn main() -> Result<()> {
                     &mut attachments,
                 ) {
                     Ok(message) => println!("{message}"),
-                    Err(error) => eprintln!("xshell: {error:#}"),
+                    Err(error) => eprintln!("xshell: {}", crate::util::shown(&error)),
                 }
             }
             InputRoute::Control(ControlCommand::View(view_args)) => {
@@ -857,7 +888,7 @@ async fn main() -> Result<()> {
                     &mut audit,
                     &mut viewed_images,
                 ) {
-                    eprintln!("xshell: {error:#}");
+                    eprintln!("xshell: {}", crate::util::shown(&error));
                 }
             }
             InputRoute::Control(command) => handle_control(
@@ -877,7 +908,7 @@ async fn main() -> Result<()> {
                 ) {
                     Ok((_, limits)) => limits,
                     Err(error) => {
-                        eprintln!("xshell: {error:#}");
+                        eprintln!("xshell: {}", crate::util::shown(&error));
                         continue;
                     }
                 };
@@ -910,7 +941,7 @@ async fn main() -> Result<()> {
                         let _ = audit.append_execution(AuditEvent::AgentError {
                             message: format!("{error:#}"),
                         });
-                        eprintln!("xshell agent error: {error:#}");
+                        eprintln!("xshell agent error: {}", crate::util::shown(&error));
                     }
                     continue;
                 }
@@ -934,7 +965,7 @@ async fn main() -> Result<()> {
                     let _ = audit.append(AuditEvent::AgentError {
                         message: format!("{error:#}"),
                     });
-                    eprintln!("xshell agent error: {error:#}");
+                    eprintln!("xshell agent error: {}", crate::util::shown(&error));
                 }
             }
             InputRoute::StickyShell(_) => {
@@ -942,7 +973,7 @@ async fn main() -> Result<()> {
             }
         }
         if let Err(error) = sessions.sync(&active_model, &cwd, &history) {
-            eprintln!("xshell: {error:#}");
+            eprintln!("xshell: {}", crate::util::shown(&error));
         }
     };
 

@@ -58,7 +58,9 @@ xshell [SHARED OPTIONS] run [--output text|jsonl] [--ephemeral | --durable] [--d
   before or after `run`.
 - **Output:** `--output text` (the default) prints the final answer on stdout
   and progress on stderr. `--output jsonl` prints one JSON object per line on
-  stdout, as described below.
+  stdout, as described below. In text mode, when stdout or stderr is a
+  terminal, terminal control sequences are removed from what is written to
+  it. Output to a pipe or a file is written exactly as it is.
 - **Signals:** SIGINT or SIGTERM cancels the turn. The run still reports the
   outcome and exits with code 4.
 - **Detaching:** `--detach` starts the turn and exits at once with code 0.

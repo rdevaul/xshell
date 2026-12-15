@@ -264,7 +264,10 @@ requested \"{requested}\" was not applied"
                 }
                 SessionEventKind::ShellFinished { command, status } => {
                     if status != "exit status: 0" && status != "working directory changed" {
-                        eprintln!("xshell: command finished with {status}");
+                        eprintln!(
+                            "xshell: command finished with {}",
+                            escape_for_prompt(&status)
+                        );
                     }
                     shell_finished = Some((command, status));
                 }
@@ -765,7 +768,7 @@ pub(crate) fn format_subagent_started(agent: &str, task: &str, tools: &[String])
     let tools = if tools.is_empty() {
         "no tools".to_owned()
     } else {
-        tools.join(", ")
+        escape_for_prompt(&tools.join(", "))
     };
     // The task is model-written; escape it like a tool summary.
     format!(
@@ -786,11 +789,16 @@ pub(crate) fn format_subagent_finished(
 ) -> String {
     match message {
         Some(message) => format!(
-            "{}subagent {outcome}: {}",
+            "{}subagent {}: {}",
             agent_tag(Some(agent)),
+            escape_for_prompt(outcome),
             sanitize_terminal_text(message)
         ),
-        None => format!("{}subagent {outcome}", agent_tag(Some(agent))),
+        None => format!(
+            "{}subagent {}",
+            agent_tag(Some(agent)),
+            escape_for_prompt(outcome)
+        ),
     }
 }
 
@@ -813,7 +821,10 @@ pub(crate) fn format_waiting_for_jobs(jobs: &str) -> String {
 }
 
 pub(crate) fn format_auto_continue(reason: &str) -> String {
-    format!("xshell: model stopped mid-task ({reason}); asking it to continue")
+    format!(
+        "xshell: model stopped mid-task ({}); asking it to continue",
+        escape_for_prompt(reason)
+    )
 }
 
 pub(crate) fn print_compaction(report: &xshell_execution::CompactionReport) {
@@ -831,7 +842,7 @@ pub(crate) fn format_compaction(report: &xshell_execution::CompactionReport) -> 
         return format!(
             "xshell: conversation compacted by the provider ({}): the model now sees a summary \
 of the earlier conversation{tokens}",
-            report.compactor
+            escape_for_prompt(&report.compactor)
         );
     }
     // `turns_removed == 0` with a size change means oversized tool results
@@ -843,7 +854,7 @@ of the earlier conversation{tokens}",
     };
     format!(
         "xshell: history compacted ({}): {action}, {} -> {} messages, {} -> {} bytes",
-        report.compactor,
+        escape_for_prompt(&report.compactor),
         report.messages_before,
         report.messages_after,
         report.bytes_before,
@@ -954,15 +965,32 @@ pub(crate) fn format_provider_retry(
     reason: &str,
 ) -> String {
     let seconds = delay_ms.div_ceil(1000);
+    // The reason can quote the provider's error body.
     format!(
-        "\nxshell: the model request failed ({reason}); retrying in {seconds}s \
-(retry {attempt} of {limit})"
+        "\nxshell: the model request failed ({}); retrying in {seconds}s \
+(retry {attempt} of {limit})",
+        sanitize_terminal_text(reason)
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f22_turn_notices_built_from_remote_text_hold_no_control_sequence() {
+        let hostile = "x\x1b]52;c;Zm9v\x07\x1b[2Jy";
+        let notices = [
+            format_provider_retry(1, 3, 1000, hostile),
+            format_auto_continue(hostile),
+            format_subagent_finished("worker", hostile, None),
+            format_subagent_finished("worker", hostile, Some(hostile)),
+            format_subagent_started("worker", "task", &[hostile.to_owned()]),
+        ];
+        for notice in notices {
+            assert!(!notice.contains(['\x1b', '\x07']), "{notice:?}");
+        }
+    }
 
     #[test]
     fn a_provider_compaction_is_described_as_a_summary_not_as_dropped_turns() {

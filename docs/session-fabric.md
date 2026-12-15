@@ -650,6 +650,23 @@ daemon's user, or is group/world writable, and it rejects any connection whose
 peer UID (`SO_PEERCRED` / `getpeereid`) differs from its own. No API key values cross the session protocol. A model
 binding stores only the name of the credential environment variable.
 
+A client does not trust what a daemon reports about itself, since the daemon
+may be on another host. Before a response is used or shown, the client checks
+it:
+
+- Identifiers (client, host and session IDs) hold only ASCII letters, digits,
+  `-` and `_`.
+- A session name follows the daemon's own rule for names. A host alias follows
+  the daemon's rule for aliases.
+- A host alias, a user name and the strings of a model binding hold no control
+  character and no invisible or text-reordering character.
+- Every session a daemon reports carries that daemon's host ID.
+
+A response that breaks one of these is refused as a whole, and the error does
+not quote the value. Error text from a daemon has no fixed form, so the client
+removes control characters from it instead. Paths, which may hold any byte,
+are escaped where they are shown.
+
 ## Lifecycle modes
 
 | Mode | On detach | On daemon restart |

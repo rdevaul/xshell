@@ -8,6 +8,7 @@ use std::mem;
 use std::path::Path;
 use terminal_size::{Width, terminal_size};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use xshell_core::text::{is_display_hazard, is_terminal_hazard};
 
 const DEFAULT_WIDTH: usize = 80;
 const MIN_WIDTH: usize = 20;
@@ -588,16 +589,11 @@ impl Span {
     /// again here, the one place parsed text becomes output (F35).
     fn new(text: impl Into<String>, style: Style) -> Self {
         let mut text = text.into();
-        if text.contains(is_unsafe_control) {
-            text.retain(|character| !is_unsafe_control(character));
+        if text.contains(is_terminal_hazard) {
+            text.retain(|character| !is_terminal_hazard(character));
         }
         Self { text, style }
     }
-}
-
-/// A control character other than a tab or a newline.
-fn is_unsafe_control(character: char) -> bool {
-    character.is_control() && !matches!(character, '\t' | '\n')
 }
 
 fn inline_spans(markdown: &str) -> Vec<Span> {
@@ -831,7 +827,8 @@ struct TerminalSanitizer {
 /// Remove terminal control sequences from a complete string so it can be
 /// printed to a terminal without altering display state. Newlines and tabs are
 /// preserved; all other control characters, C1 controls, and ESC/CSI/OSC/DCS
-/// sequences are dropped.
+/// sequences are dropped, and so are the characters that reorder or hide the
+/// text around them ([`xshell_core::text::is_display_hazard`]).
 ///
 /// Use this for any agent-derived text that bypasses [`AgentRenderer`], such
 /// as tool arguments and tool results.
@@ -842,40 +839,7 @@ pub fn sanitize_terminal_text(input: &str) -> String {
     clean
 }
 
-/// Render agent-derived text for a security-sensitive single-line prompt.
-///
-/// Every control character is rendered as a visible escape rather than parsing
-/// terminal sequences. This distinction is security-sensitive: printable bytes
-/// inside an OSC/DCS sequence can still be shell syntax, so removing the whole
-/// sequence would make the prompt differ from the command that is executed.
-/// Newlines, tabs, bidirectional overrides, and zero-width formatting characters
-/// are escaped as well so the displayed text occupies exactly one line.
-pub fn escape_for_prompt(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for character in input.chars() {
-        match character {
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\\' => out.push_str("\\\\"),
-            value if value.is_control() || is_invisible_format(value) => {
-                out.push_str(&format!("\\u{{{:x}}}", u32::from(value)));
-            }
-            value => out.push(value),
-        }
-    }
-    out
-}
-
-fn is_invisible_format(character: char) -> bool {
-    matches!(
-        character,
-        '\u{200b}'..='\u{200f}' // zero-width space/joiners, LRM/RLM
-            | '\u{202a}'..='\u{202e}' // bidi embeddings and overrides
-            | '\u{2060}'..='\u{2064}' // word joiner, invisible operators
-            | '\u{2066}'..='\u{2069}' // bidi isolates
-            | '\u{feff}' // BOM / zero-width no-break space
-    )
-}
+pub use xshell_core::text::escape_for_prompt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewerDescriptor {
@@ -1213,7 +1177,9 @@ impl TerminalSanitizer {
                     '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => {
                         self.state = SanitizeState::ControlString;
                     }
-                    value if !value.is_control() => clean.push(value),
+                    value if !value.is_control() && !is_display_hazard(value) => {
+                        clean.push(value);
+                    }
                     _ => {}
                 },
                 SanitizeState::Escape => {
@@ -1460,6 +1426,34 @@ mod tests {
     }
 
     #[test]
+    fn f22_text_that_reorders_or_hides_is_removed_from_running_text() {
+        // An override that would show "exe.png" for a name ending "gnp.exe",
+        // an isolate, a line separator and a tag character.
+        let input = "open \u{202e}gnp.exe\u{2066} now\u{2028}\u{e0041}";
+        assert_eq!(sanitize_terminal_text(input), "open gnp.exe now");
+        // Joiners, directional marks and variation selectors are ordinary text.
+        let kept = "👩\u{200d}💻 ❤\u{fe0f} \u{200f}عربى";
+        assert_eq!(sanitize_terminal_text(kept), kept);
+
+        // The renderer applies the same rule, and a character reference
+        // cannot bring such a character back.
+        for markdown in [true, false] {
+            let mut renderer = AgentRenderer::new(options(markdown, false, 80));
+            let mut output = Vec::new();
+            renderer
+                .push("safe \u{202e}text &#x202e;&#x2066;here\n", &mut output)
+                .unwrap();
+            renderer.finish(&mut output).unwrap();
+            let text = String::from_utf8(output).unwrap();
+            assert!(
+                !text.contains(['\u{202e}', '\u{2066}']),
+                "markdown={markdown}: {text:?}"
+            );
+            assert!(text.contains("safe text"), "{text:?}");
+        }
+    }
+
+    #[test]
     fn escape_for_prompt_makes_every_byte_visible_on_one_line() {
         let input = "echo ok\x1b[2K\r\nrm -rf /\t\u{202e}gnp.exe\\";
         let escaped = escape_for_prompt(input);
@@ -1499,7 +1493,7 @@ mod tests {
             assert!(
                 escaped
                     .chars()
-                    .all(|c| !c.is_control() && !is_invisible_format(c)),
+                    .all(|c| !c.is_control() && !xshell_core::text::is_invisible_format(c)),
                 "unescaped control in {escaped:?}"
             );
             assert!(seen.insert(escaped.clone()), "collision for {input:?}");

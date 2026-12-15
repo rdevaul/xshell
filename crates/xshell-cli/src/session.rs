@@ -65,7 +65,10 @@ impl SessionRuntime {
         let mut client = match SessionClient::connect(&socket, env!("CARGO_PKG_VERSION")) {
             Ok(client) => client,
             Err(error) if !config.required => {
-                eprintln!("xshell: session service unavailable; continuing locally: {error:#}");
+                eprintln!(
+                    "xshell: session service unavailable; continuing locally: {}",
+                    crate::util::shown(&error)
+                );
                 return Ok((Self::disabled(), None));
             }
             Err(error) => return Err(error),
@@ -189,7 +192,10 @@ impl SessionRuntime {
             match result {
                 Ok(catalog) => sessions.extend(catalog),
                 Err(error) => {
-                    eprintln!("xshell: dropping unavailable host connection: {error:#}");
+                    eprintln!(
+                        "xshell: dropping unavailable host connection: {}",
+                        crate::util::shown(&error)
+                    );
                     self.parked_connections.remove(&host_id);
                     self.rebuild_display_host_aliases();
                 }
@@ -199,7 +205,10 @@ impl SessionRuntime {
             if sessions.is_empty() {
                 return Err(error);
             }
-            eprintln!("xshell: active host connection is unavailable: {error:#}");
+            eprintln!(
+                "xshell: active host connection is unavailable: {}",
+                crate::util::shown(&error)
+            );
         }
         for session in &mut sessions {
             if let Some(alias) = self.display_host_aliases.get(&session.host_id) {
@@ -896,7 +905,10 @@ fn describe_repair(destination: &str, action: &RemoteBootstrapAction, repair: Re
             println!("xshell: {destination} has xshelld installed but its daemon is not running");
         }
         RemoteBootstrapAction::Restart { reason } => {
-            println!("xshell: {destination} needs its daemon restarted: {reason}");
+            println!(
+                "xshell: {destination} needs its daemon restarted: {}",
+                sanitize_terminal_text(reason)
+            );
             println!(
                 "  a restart ends work that daemon owns, including sessions held by other \
                  controllers attached to {destination}"

@@ -741,7 +741,7 @@ fn snapshot_with_status(record: &SessionRecord) -> SessionSnapshot {
     snapshot
 }
 
-fn validate_name(name: &str) -> Result<()> {
+pub(crate) fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > 64 {
         bail!("session names must contain 1 to 64 characters");
     }

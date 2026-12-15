@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use thiserror::Error;
 
+pub mod text;
+
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a helpful engineering assistant. \
 Be explicit about uncertainty. Do not take irreversible, destructive, or security-sensitive \
 actions without explaining the intended action and obtaining confirmation.";

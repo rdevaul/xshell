@@ -285,7 +285,10 @@ pub(crate) fn refresh_shell_completions(
     let remote = match sessions.remote_completion_client() {
         Ok(remote) => remote,
         Err(error) => {
-            eprintln!("xshell: remote shell completion unavailable: {error:#}");
+            eprintln!(
+                "xshell: remote shell completion unavailable: {}",
+                crate::util::shown(&error)
+            );
             if let Some(helper) = editor.helper_mut() {
                 helper.set_remote_shell_completion(None);
                 helper.set_shell_completion_enabled(false);
