@@ -10,13 +10,21 @@
 //! command's shell reads (for zsh, `~/.zshenv`) sets them again.
 //!
 //! Direct `$` commands, which the user types, keep the daemon's environment
-//! except for the registered credential variables: the provider key is
-//! xshell's, not the command's, and is removed from both.
+//! except for the registered credential variables and xshell's own
+//! `XSHELL_*` settings (see [`xshell_platform::environment`]): the provider
+//! key is xshell's, not the command's, and is removed from both.
+//!
+//! This is not secrecy from the command. A command runs as the daemon's
+//! user and can read the environment the daemon was started with, through
+//! `/proc` on Linux and `ps` on macOS. The allowlist keeps a key from being
+//! handed to every program by default; keeping it from a command that looks
+//! for it needs the confinement described in `docs/shell-sandbox.md`.
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::sync::{Mutex, PoisonError};
 use tokio::process::Command;
+pub use xshell_platform::environment::protect_credential_variable;
+use xshell_platform::environment::{credential_variables, withheld_from_user_commands};
 
 /// Variables passed through to model-authored shell commands. They locate
 /// tools and the user's files, and set the locale, terminal type, temporary
@@ -40,28 +48,6 @@ pub const AGENT_ENVIRONMENT_ALLOWLIST: &[&str] = &[
 
 /// Variable-name prefixes passed through as well (locale categories).
 const AGENT_ENVIRONMENT_PREFIXES: &[&str] = &["LC_"];
-
-static CREDENTIAL_VARIABLES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-
-/// Record `name` as holding a credential, such as a configured provider's
-/// `api_key_env`. Registered variables are removed from every shell xshell
-/// starts, agent or direct. Registration lasts for the life of the process.
-pub fn protect_credential_variable(name: &str) {
-    if name.is_empty() {
-        return;
-    }
-    CREDENTIAL_VARIABLES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(name.to_owned());
-}
-
-fn credential_variables() -> BTreeSet<String> {
-    CREDENTIAL_VARIABLES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-}
 
 fn is_allowlisted(name: &OsStr) -> bool {
     let Some(name) = name.to_str() else {
@@ -93,10 +79,11 @@ pub(crate) fn apply_agent_environment(command: &mut Command) {
     ));
 }
 
-/// Remove the registered credential variables from `command`'s otherwise
-/// inherited environment.
+/// Remove from `command`'s otherwise inherited environment what a command
+/// the user typed does not receive: the registered credential variables and
+/// xshell's own `XSHELL_*` settings.
 pub(crate) fn remove_credentials(command: &mut Command) {
-    for name in credential_variables() {
+    for name in withheld_from_user_commands() {
         command.env_remove(name);
     }
 }
