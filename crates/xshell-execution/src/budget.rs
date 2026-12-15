@@ -22,14 +22,18 @@ pub struct TurnLimits {
     /// Provider requests, including automatic continuations and the
     /// context-overflow retry.
     pub provider_requests: usize,
-    /// Tool calls evaluated, whether approved, denied, or refused. Denied
-    /// calls count because each can cost a human decision.
+    /// Tool calls evaluated, whether approved, denied, or refused by the
+    /// toolset or a blocked path. Denied calls count because each can cost a
+    /// human decision. Calls refused by `tool_calls_per_response` are not
+    /// evaluated and do not count.
     pub tool_calls: usize,
     /// Tool calls evaluated from a single response. Calls beyond this are
     /// refused without evaluation.
     pub tool_calls_per_response: usize,
     /// Elapsed time, checked before every provider request and tool call and
-    /// enforced during provider requests. It is not checked while a tool
+    /// enforced during provider requests and while a call waits for
+    /// approval: the wait ends at the deadline, and an approval that arrives
+    /// after it runs nothing. It is not checked while a tool
     /// runs; a running `run_shell` call is bounded by `shell_timeout` plus a
     /// fixed kill-and-drain allowance of a few seconds (background jobs
     /// included, see F17), so a turn overruns by at most about one shell
@@ -42,7 +46,9 @@ pub struct TurnLimits {
     #[serde(with = "seconds")]
     pub shell_timeout: Duration,
     /// Automatic continuations per agent, after a response that ended
-    /// without finishing (for example, cut off by the output token limit).
+    /// without finishing: an empty one, one that announced a next action
+    /// without taking it, or one the output token limit cut off inside a
+    /// tool call. A response cut off in plain text is not continued.
     pub auto_continues: usize,
     /// Bytes of tool results the turn may hand back to the model, summed
     /// over every agent in the turn. The result that crosses it is kept;

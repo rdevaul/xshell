@@ -1222,19 +1222,13 @@ Continue the task. If it is complete, say so."
                 continue;
             }
             if let Err(exhausted) = budget.charge_tool_call() {
-                for (call, scoped) in response.tool_calls[index..]
-                    .iter()
-                    .zip(&scoped_calls[index..])
-                {
-                    refuse_tool_call(
-                        observer,
-                        history,
-                        call,
-                        scoped,
-                        DecisionBasis::TurnLimit,
-                        format!("tool error: not run; {exhausted}"),
-                    );
-                }
+                refuse_for_limit(
+                    observer,
+                    history,
+                    &response.tool_calls[index..],
+                    &scoped_calls[index..],
+                    exhausted,
+                );
                 preserve_or_rollback_failed_turn(
                     history,
                     &rollback_history,
@@ -1322,7 +1316,37 @@ Continue the task. If it is complete, say so."
                         reason: Some(reason),
                         target: preparation.write_description(),
                     });
-                    let answer = observer.approve(scoped, reason).await;
+                    // A prompt can wait for hours, so the wait ends at the
+                    // turn's deadline (F25). An observer that answers late
+                    // anyway, such as a terminal read that cannot be
+                    // interrupted, is caught by the check after it: an
+                    // approval that arrives past the deadline runs nothing.
+                    let answer = tokio::select! {
+                        answer = observer.approve(scoped, reason) => Some(answer),
+                        () = budget.expired() => None,
+                    };
+                    let answer = match (answer, budget.check_time()) {
+                        (Some(answer), Ok(())) => answer,
+                        (_, in_time) => {
+                            let exhausted = in_time
+                                .err()
+                                .unwrap_or(BudgetExhausted::WallTime(budget.limits().wall_time));
+                            refuse_for_limit(
+                                observer,
+                                history,
+                                &response.tool_calls[index..],
+                                &scoped_calls[index..],
+                                exhausted,
+                            );
+                            preserve_or_rollback_failed_turn(
+                                history,
+                                &rollback_history,
+                                observed_tool_activity,
+                                &exhausted.to_string(),
+                            );
+                            return Err(exhausted.into());
+                        }
+                    };
                     (answer.decision, Some(answer.source))
                 }
             };
@@ -1775,6 +1799,27 @@ fn refuse_tool_call(
         images: Vec::new(),
     });
     history.push(ChatMessage::tool_result(call, result));
+}
+
+/// Refuse `calls` because a turn limit ran out: each gets a decision and a
+/// result naming the limit, so the transcript stays complete.
+fn refuse_for_limit(
+    observer: &mut dyn TurnObserver,
+    history: &mut Vec<ChatMessage>,
+    calls: &[ToolCall],
+    scoped_calls: &[ToolCall],
+    exhausted: BudgetExhausted,
+) {
+    for (call, scoped) in calls.iter().zip(scoped_calls) {
+        refuse_tool_call(
+            observer,
+            history,
+            call,
+            scoped,
+            DecisionBasis::TurnLimit,
+            format!("tool error: not run; {exhausted}"),
+        );
+    }
 }
 
 fn stub_unfinished_tool_calls(history: &mut Vec<ChatMessage>, calls: &[ToolCall], message: &str) {
@@ -5166,6 +5211,125 @@ the agent returned an invalid response: invalid arguments for tool {F16_INJECTIO
         assert!(started.elapsed() < Duration::from_secs(30));
         assert_eq!(adapter.attempts, 1);
         assert_eq!(history.len(), 1);
+    }
+
+    /// Answers an approval after `wait`, either by yielding (a daemon waiting
+    /// for a client) or by blocking the thread (a terminal read).
+    struct SlowApprover {
+        inner: RecordingObserver,
+        wait: Duration,
+        blocking: bool,
+    }
+
+    #[async_trait]
+    impl TurnObserver for SlowApprover {
+        fn emit(&mut self, event: ExecutionEvent) {
+            self.inner.emit(event);
+        }
+
+        fn cancellation(&self) -> CancellationFlag {
+            self.inner.cancellation()
+        }
+
+        async fn approve(&mut self, _call: &ToolCall, _reason: GateReason) -> ApprovalAnswer {
+            if self.blocking {
+                std::thread::sleep(self.wait);
+            } else {
+                tokio::time::sleep(self.wait).await;
+            }
+            ApprovalAnswer::new(
+                ApprovalDecision::Approve,
+                ApprovalSource::new(Approver::Interactive),
+            )
+        }
+    }
+
+    /// Run one turn whose only tool call needs approval, with a 100 ms wall
+    /// time, and return the error, the history, the events, and whether the
+    /// command ran.
+    async fn turn_with_slow_approval(
+        wait: Duration,
+        blocking: bool,
+    ) -> (anyhow::Error, Vec<ChatMessage>, Vec<ExecutionEvent>, bool) {
+        let temporary = TempDir::new().unwrap();
+        let marker = temporary.path().join("ran");
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([
+                calls(vec![
+                    shell_call("a", &format!("touch {}", marker.display())),
+                    shell_call("b", "true"),
+                ]),
+                answer("done"),
+            ]),
+            requests: Vec::new(),
+        };
+        let mut observer = SlowApprover {
+            inner: scripted_observer(),
+            wait,
+            blocking,
+        };
+        let mut history = vec![ChatMessage::system("sys")];
+        let policy = TurnPolicy::new(ApprovalPolicy::Ask).with_limits(TurnLimits {
+            wall_time: Duration::from_millis(100),
+            ..TurnLimits::default()
+        });
+        let error = run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &policy,
+            &mut observer,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(adapter.requests.len(), 1, "no request after the deadline");
+        (error, history, observer.inner.events, marker.exists())
+    }
+
+    #[tokio::test]
+    async fn f25_the_wall_time_ends_a_wait_for_approval() {
+        let started = std::time::Instant::now();
+        let (error, history, events, ran) =
+            turn_with_slow_approval(Duration::from_secs(3600), false).await;
+        assert!(matches!(exhaustion(&error), BudgetExhausted::WallTime(_)));
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(!ran, "nothing was approved");
+        // Both calls are refused by the limit, and the transcript is whole.
+        assert_tool_results_complete(&history);
+        let refused = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    ExecutionEvent::ToolDecision {
+                        decision: ApprovalDecision::Deny,
+                        basis: Some(DecisionBasis::TurnLimit),
+                        approval: None,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(refused, 2);
+    }
+
+    #[tokio::test]
+    async fn f25_an_approval_that_arrives_after_the_wall_time_runs_nothing() {
+        // The approver cannot be interrupted, so the wait overruns; the
+        // approval it then gives is too late.
+        let (error, history, events, ran) =
+            turn_with_slow_approval(Duration::from_millis(400), true).await;
+        assert!(matches!(exhaustion(&error), BudgetExhausted::WallTime(_)));
+        assert!(!ran, "the approved command must not run past the deadline");
+        assert_tool_results_complete(&history);
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::ToolDecision {
+                decision: ApprovalDecision::Approve,
+                ..
+            }
+        )));
     }
 
     #[tokio::test]
