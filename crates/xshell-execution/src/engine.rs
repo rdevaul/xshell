@@ -363,6 +363,9 @@ pub struct AdapterConfig {
     /// Whether the model takes images. Without it, images are sent as text
     /// placeholders.
     pub vision: bool,
+    /// How many of the most recent images to send as images; earlier ones
+    /// become placeholders. `None` sends them all.
+    pub max_images: Option<usize>,
     /// Settings for the Anthropic provider; ignored by the others.
     pub anthropic: xshell_core::AnthropicSettings,
 }
@@ -439,7 +442,11 @@ pub fn build_adapter(config: &AdapterConfig) -> Result<Box<dyn AgentAdapter>> {
             if command.is_some() {
                 bail!("the ollama provider sends no credential, so it takes no credential command");
             }
-            Box::new(OllamaAdapter::new(&config.base_url, &config.model).with_vision(config.vision))
+            Box::new(
+                OllamaAdapter::new(&config.base_url, &config.model)
+                    .with_vision(config.vision)
+                    .with_max_images(config.max_images),
+            )
         }
         "openai" => {
             if sends_credential {
@@ -450,7 +457,8 @@ pub fn build_adapter(config: &AdapterConfig) -> Result<Box<dyn AgentAdapter>> {
                 &config.model,
                 resolve_api_key(config)?,
             )
-            .with_vision(config.vision);
+            .with_vision(config.vision)
+            .with_max_images(config.max_images);
             Box::new(match command {
                 Some(command) => adapter.with_credential_source(command),
                 None => adapter,
@@ -465,6 +473,7 @@ pub fn build_adapter(config: &AdapterConfig) -> Result<Box<dyn AgentAdapter>> {
             let adapter =
                 AnthropicAdapter::new(&config.base_url, &config.model, resolve_api_key(config)?)
                     .with_vision(config.vision)
+                    .with_max_images(config.max_images)
                     .with_options(options);
             Box::new(match command {
                 Some(command) => adapter.with_credential_source(command),

@@ -121,6 +121,14 @@ max_history_bytes = 32768
 # gemma3). Without it, images in the conversation are sent as short text
 # placeholders naming them.
 # vision = true
+# For an endpoint that limits images per request: send only the most recent
+# this many as images. Each earlier one is sent as a placeholder naming it, and
+# the agent can view it again. Every image stays in the history, so a request
+# would otherwise carry all of them. Unset: no limit. Leave it unset on an
+# Anthropic profile: as images age out it edits messages already sent, which
+# misses the prompt cache from that point and can invalidate replayed thinking
+# (docs/anthropic-provider.md).
+# max_images = 4
 
 [models.openrouter-free]
 provider = "openai"

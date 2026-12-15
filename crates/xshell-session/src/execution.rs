@@ -755,6 +755,7 @@ with `cd`",
                         // the profile, provider and endpoint.
                         api_key_command: self.inner.policy.credential_routes.command(model),
                         vision: model.vision,
+                        max_images: model.max_images,
                         anthropic: model.anthropic.clone(),
                     })?;
                     // Built before anything else runs in the turn, and

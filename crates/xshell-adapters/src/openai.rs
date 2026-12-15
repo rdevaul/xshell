@@ -18,6 +18,7 @@ pub struct OpenAiCompatibleAdapter {
     model: String,
     credentials: Credentials,
     vision: bool,
+    max_images: Option<usize>,
     /// What arrived of the last response, when it failed after it began.
     failed: Option<FailedResponse>,
 }
@@ -34,6 +35,7 @@ impl OpenAiCompatibleAdapter {
             model: model.into(),
             credentials: Credentials::fixed(api_key),
             vision: false,
+            max_images: None,
             failed: None,
         }
     }
@@ -49,6 +51,13 @@ impl OpenAiCompatibleAdapter {
     /// replaced by text placeholders.
     pub fn with_vision(mut self, vision: bool) -> Self {
         self.vision = vision;
+        self
+    }
+
+    /// Send at most this many of the most recent images as images; earlier
+    /// ones become placeholders naming them. `None` sends them all.
+    pub fn with_max_images(mut self, max_images: Option<usize>) -> Self {
+        self.max_images = max_images;
         self
     }
 
@@ -260,7 +269,7 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
     ) -> Result<AssistantResponse, AdapterError> {
         self.failed = None;
         let messages = request.messages_with_context();
-        let laid = lay_out(&messages, &request.images, self.vision);
+        let laid = lay_out(&messages, &request.images, self.vision, self.max_images);
         let messages = laid.iter().map(OpenAiMessage::from).collect();
         let tools = request
             .tools
@@ -485,7 +494,7 @@ mod tests {
     /// One message as the adapter would send it.
     fn encoded(message: &ChatMessage, images: &xshell_core::ImageBytes, vision: bool) -> Value {
         let messages = [message.clone()];
-        let laid = lay_out(&messages, images, vision);
+        let laid = lay_out(&messages, images, vision, None);
         serde_json::to_value(OpenAiMessage::from(&laid[0])).unwrap()
     }
 
