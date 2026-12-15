@@ -270,7 +270,7 @@ fn run(args: Args, tools: Arc<ToolRegistry>, context: Option<ContextSource>) -> 
     if xshell_platform::become_child_subreaper() {
         xshell_platform::children::start_orphan_reaper();
     }
-    prepare_socket(&socket)?;
+    let _socket_lock = prepare_socket(&socket)?;
     // A fresh token for this run, written before the socket accepts anyone
     // (F27). Clients read it from beside the socket.
     let control_token = Arc::new(crate::write_new_token(&crate::control_token_path(&socket))?);
@@ -1666,7 +1666,14 @@ fn send_error(writer: &mut UnixStream, code: &str, message: &str) -> Result<()> 
     )
 }
 
-fn prepare_socket(path: &Path) -> Result<()> {
+/// Make `path` free for this daemon to bind, and return a lock on it that
+/// the daemon holds until it exits.
+///
+/// The lock is what makes this safe between two daemons that start at once
+/// with different state directories and the same socket (F33): without it
+/// both can find the socket dead, remove it and bind, and one is left
+/// listening on a removed socket with its token overwritten.
+fn prepare_socket(path: &Path) -> Result<fs::File> {
     let parent = path
         .parent()
         .context("session socket must have a parent directory")?;
@@ -1674,6 +1681,17 @@ fn prepare_socket(path: &Path) -> Result<()> {
     // user could pre-create the directory (for example under /tmp) and
     // replace or redirect the socket.
     xshell_platform::ensure_secure_directory(parent, "session socket")?;
+    let mut lock_name = path
+        .file_name()
+        .context("session socket must have a file name")?
+        .to_owned();
+    lock_name.push(".lock");
+    let Some(lock) = lock_exclusively(&parent.join(lock_name))? else {
+        bail!(
+            "another xshelld is already serving {}; stop it first",
+            path.display()
+        );
+    };
     if path.exists() {
         let metadata = fs::symlink_metadata(path)?;
         if !metadata.file_type().is_socket() {
@@ -1690,7 +1708,7 @@ fn prepare_socket(path: &Path) -> Result<()> {
         fs::remove_file(path)
             .with_context(|| format!("cannot remove stale session socket {}", path.display()))?;
     }
-    Ok(())
+    Ok(lock)
 }
 
 /// `blocked` plus one more file, matched at its resolved absolute path.
@@ -1724,7 +1742,17 @@ fn with_blocked_file(
 /// when the returned file is dropped or the process exits, so a daemon that
 /// was killed leaves no stale lock behind.
 fn lock_state_directory(state_directory: &Path) -> Result<fs::File> {
-    let path = state_directory.join("xshelld.lock");
+    lock_exclusively(&state_directory.join("xshelld.lock"))?.with_context(|| {
+        format!(
+            "another xshelld is already using the state directory {}",
+            state_directory.display()
+        )
+    })
+}
+
+/// Create `path` if needed and take an exclusive lock on it without
+/// waiting. `None` means another process holds the lock.
+fn lock_exclusively(path: &Path) -> Result<Option<fs::File>> {
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1732,21 +1760,18 @@ fn lock_state_directory(state_directory: &Path) -> Result<fs::File> {
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&path)
+        .open(path)
         .with_context(|| format!("cannot open {}", path.display()))?;
     // SAFETY: flock(2) takes a descriptor this function owns and integer
     // flags; it has no memory-safety preconditions.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            bail!(
-                "another xshelld is already using the state directory {}",
-                state_directory.display()
-            );
+            return Ok(None);
         }
         return Err(error).with_context(|| format!("cannot lock {}", path.display()));
     }
-    Ok(file)
+    Ok(Some(file))
 }
 
 fn load_or_create_host_id(state_directory: &Path) -> Result<String> {
@@ -1806,6 +1831,24 @@ fn system_user() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f33_a_socket_is_claimed_by_one_daemon_at_a_time() {
+        let temporary = tempfile::TempDir::new().unwrap();
+        let directory = temporary.path().join("run");
+        let socket = directory.join("xshelld.sock");
+        let held = prepare_socket(&socket).unwrap();
+        // A second daemon is refused before it probes or removes anything,
+        // even though nothing is listening yet.
+        let error = prepare_socket(&socket).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("already serving"),
+            "{error:#}"
+        );
+        // The lock goes with its holder; a later daemon can start.
+        drop(held);
+        prepare_socket(&socket).unwrap();
+    }
 
     /// Both service managers return before they have finished acting, so a verb
     /// has to wait for the state it asked for rather than for any settled

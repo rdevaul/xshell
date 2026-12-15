@@ -311,10 +311,21 @@ signing key.
 
 **One daemon per state directory.** `xshelld` locks its state directory at
 startup and refuses to replace a socket another daemon is still serving, so a
-second daemon cannot take over the first or overwrite its state. A durable
-session whose working directory has gone (a deleted project, an ejected
-volume) moves to the home directory with a note in its history, rather than
-keeping the daemon from starting.
+second daemon cannot take over the first or overwrite its state. It also
+holds a lock beside its socket (`<socket>.lock`) for as long as it runs, so
+two daemons with different state directories cannot both claim one socket.
+
+**A working directory that has gone.** A durable session whose working
+directory is unavailable (a deleted project, a volume that is not mounted
+yet) does not keep the daemon from starting, and is not moved anywhere else:
+moving it to the home directory would widen what its agent can read.
+
+- **What is refused:** agent turns, until the directory is back or the
+  session is given another one.
+- **What still works:** shell commands, so `cd` to a directory that exists
+  recovers the session. When a missing volume returns, nothing needs doing.
+- **During a turn:** if the directory is removed while a turn runs, the
+  turn's history is still saved.
 
 ## Who may control the daemon
 
