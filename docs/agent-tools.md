@@ -32,6 +32,12 @@ confined the way reads are (`crates/xshell-execution/src/prepared.rs`):
   the old file keep the old content. A symlink at the file is refused when the call is
   prepared; anything other than a regular file is refused. Extended attributes and ACLs of a
   replaced file are not carried over.
+- **A directory moved since.** Before the write runs, the path is walked again and must lead
+  to the same directory by the same names. If the directory was renamed, replaced, or reached
+  through a symlink that now points elsewhere (during the approval wait, for example), the call
+  is refused and nothing is written, because the file would land under a path that was never
+  approved or checked. A rename in the instant between this check and the write is still
+  followed.
 - **Policy.** The approval policy and the sensitive-path policy see the canonical path the file
   will have. Path rules name the write tools as they name `read_file`
   (`denied = ["write_file: .git/**"]`), and a `read_file:` denial also denies `edit_file`,
