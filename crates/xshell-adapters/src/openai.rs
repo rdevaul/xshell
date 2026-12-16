@@ -19,6 +19,9 @@ pub struct OpenAiCompatibleAdapter {
     credentials: Credentials,
     vision: bool,
     max_images: Option<usize>,
+    /// The most tokens one response may produce, sent as `max_tokens`.
+    /// `None` sends nothing, so the server's own default applies.
+    max_output_tokens: Option<u32>,
     /// What arrived of the last response, when it failed after it began.
     failed: Option<FailedResponse>,
 }
@@ -36,6 +39,7 @@ impl OpenAiCompatibleAdapter {
             credentials: Credentials::fixed(api_key),
             vision: false,
             max_images: None,
+            max_output_tokens: None,
             failed: None,
         }
     }
@@ -61,6 +65,14 @@ impl OpenAiCompatibleAdapter {
         self
     }
 
+    /// Ask for at most this many output tokens per response (`max_tokens`).
+    /// Without it the server's default applies, which can be small enough
+    /// to cut off a reasoning model before it writes anything.
+    pub fn with_max_output_tokens(mut self, max_output_tokens: Option<u32>) -> Self {
+        self.max_output_tokens = max_output_tokens;
+        self
+    }
+
     fn endpoint(&self) -> String {
         let root = self.base_url.strip_suffix("/v1").unwrap_or(&self.base_url);
         format!("{root}/v1/chat/completions")
@@ -73,6 +85,16 @@ struct OpenAiRequest<'a> {
     messages: Vec<OpenAiMessage<'a>>,
     tools: Vec<OpenAiToolDefinition<'a>>,
     stream: bool,
+    /// Asks for a final chunk with the response's token counts. Without it
+    /// most servers (vLLM, SGLang, llama.cpp, OpenAI) report none.
+    stream_options: OpenAiStreamOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct OpenAiStreamOptions {
+    include_usage: bool,
 }
 
 #[derive(Serialize)]
@@ -284,6 +306,10 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
             messages,
             tools,
             stream: true,
+            stream_options: OpenAiStreamOptions {
+                include_usage: true,
+            },
+            max_tokens: self.max_output_tokens,
         };
         if self.credentials.is_some() {
             crate::check_credential_endpoint(&self.base_url)?;
@@ -563,6 +589,28 @@ mod tests {
         assert_eq!(response.tool_calls[0].name, "read_file");
         assert_eq!(response.tool_calls[0].arguments["path"], "README.md");
         assert!(request.contains("\"stream\":true"));
+        assert!(request.contains("\"stream_options\":{\"include_usage\":true}"));
+        // No limit configured: the server's default applies.
+        assert!(!request.contains("max_tokens"));
+    }
+
+    #[tokio::test]
+    async fn sends_the_configured_output_limit() {
+        let (base_url, server) = serve_once(
+            "text/event-stream",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                .into(),
+        );
+        let mut adapter = OpenAiCompatibleAdapter::new(base_url, "test-model", None)
+            .with_max_output_tokens(Some(32768));
+        adapter
+            .chat_stream(
+                ChatRequest::new(vec![ChatMessage::user("hello")], Vec::new()),
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert!(server.join().unwrap().contains("\"max_tokens\":32768"));
     }
 
     const READ_CALL: &str = concat!(

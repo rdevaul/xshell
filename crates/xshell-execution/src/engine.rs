@@ -366,7 +366,8 @@ pub struct AdapterConfig {
     /// How many of the most recent images to send as images; earlier ones
     /// become placeholders. `None` sends them all.
     pub max_images: Option<usize>,
-    /// Settings for the Anthropic provider; ignored by the others.
+    /// Settings for the Anthropic provider; ignored by the others, except
+    /// `max_output_tokens`, which the OpenAI-compatible provider also sends.
     pub anthropic: xshell_core::AnthropicSettings,
 }
 
@@ -458,7 +459,8 @@ pub fn build_adapter(config: &AdapterConfig) -> Result<Box<dyn AgentAdapter>> {
                 resolve_api_key(config)?,
             )
             .with_vision(config.vision)
-            .with_max_images(config.max_images);
+            .with_max_images(config.max_images)
+            .with_max_output_tokens(config.anthropic.max_output_tokens);
             Box::new(match command {
                 Some(command) => adapter.with_credential_source(command),
                 None => adapter,
@@ -691,9 +693,9 @@ pub fn compact_history(
 ///
 /// Reasoning models occasionally emit end-of-turn right after announcing their
 /// next action ("Let me check the tests.") or after reasoning with no visible
-/// output. Either would otherwise end the turn silently. A truncated response
-/// (`finish_reason` "length") is not retried: the same request would hit the
-/// same limit.
+/// output. Either would otherwise end the turn silently. A response the output
+/// limit cut off (`finish_reason` "length") is handled before this, with a
+/// notice of its own.
 fn auto_continue_reason(response: &AssistantResponse) -> Option<(&'static str, &'static str)> {
     if !response.tool_calls.is_empty() || response.finish_reason.as_deref() == Some("length") {
         return None;
@@ -886,6 +888,7 @@ pub async fn run_agent_turn_with_budget(
                 () = budget.expired() => ProviderOutcome::Expired,
             }
         };
+        let cut_off_before = cut_off_last;
         if matches!(&outcome, ProviderOutcome::Response(response) if response.is_ok()) {
             last_response_at = Some(std::time::Instant::now());
             provider_retries = 0;
@@ -1137,6 +1140,35 @@ Start a new session with //new or lower max_history_bytes to continue.",
             .collect();
         for call in &scoped_calls {
             observer.emit(ExecutionEvent::ToolRequested { call: call.clone() });
+        }
+        // The output limit stopped the response before it made a tool call or
+        // finished its answer: a reasoning model can spend the whole limit
+        // thinking. Ending the turn here would report it as completed. As
+        // with a cut-off tool call, the response is dropped and the turn
+        // goes on with a message saying what happened; a second in a row,
+        // or none left of the turn's auto-continues, ends it as failed.
+        if response.tool_calls.is_empty() && response.finish_reason.as_deref() == Some("length") {
+            if !cut_off_before && auto_continues < budget.limits().auto_continues {
+                cut_off_last = true;
+                auto_continues += 1;
+                let prompt = output_limit_prompt(response.usage);
+                observer.emit(ExecutionEvent::AutoContinued {
+                    reason: "output_limit".into(),
+                    prompt: prompt.clone(),
+                });
+                history.push(ChatMessage::user(prompt));
+                continue;
+            }
+            preserve_or_rollback_failed_turn(
+                history,
+                &rollback_history,
+                observed_tool_activity,
+                OUTPUT_LIMIT_RECORD,
+            );
+            bail!(
+                "the agent's response was cut off by the output token limit before it finished; \
+raise max_output_tokens"
+            );
         }
         let continue_reason = auto_continue_reason(&response);
         history.push(
@@ -1581,6 +1613,25 @@ fn tool_call_cut_off_prompt(calls: usize, tool: Option<&str>, usage: Option<Toke
 of {call}.{others} Nothing from that response was kept, so continue from the last tool result. \
 Make the call again with smaller arguments. If you were writing a large file, write it in \
 several parts, one part per response."
+    )
+}
+
+/// What the history records when a turn ends on a response cut off by the
+/// output limit.
+const OUTPUT_LIMIT_RECORD: &str =
+    "the response was cut off by the output token limit before it finished, twice in a row";
+
+/// What the model is told after a response that the output limit cut off
+/// before it made a tool call or finished its answer.
+fn output_limit_prompt(usage: Option<TokenUsage>) -> String {
+    let after = usage.map_or_else(String::new, |usage| {
+        format!(" after {} output tokens", usage.output)
+    });
+    format!(
+        "[xshell] Your last response was cut off by the output token limit{after}, before it made \
+a tool call or finished its answer. Nothing from that response was kept, so continue from the \
+last message. Reason more briefly, and take the next step as soon as you know it: one tool call \
+now is better than planning every step first."
     )
 }
 
@@ -6786,36 +6837,181 @@ the agent returned an invalid response: invalid arguments for tool {F16_INJECTIO
     }
 
     #[tokio::test]
-    async fn final_answers_and_truncated_responses_end_the_turn() {
-        for response in [
-            AssistantResponse {
-                content: "Here is the summary.\n\nLet me know if you want more detail.".into(),
-                ..Default::default()
-            },
-            AssistantResponse {
+    async fn a_final_answer_ends_the_turn() {
+        let temporary = TempDir::new().unwrap();
+        let mut adapter = steps([Ok(answer(
+            "Here is the summary.\n\nLet me know if you want more detail.",
+        ))]);
+        let mut observer = scripted_observer();
+        run_agent_turn(
+            &mut adapter,
+            &mut Vec::new(),
+            "go".into(),
+            temporary.path(),
+            &TurnPolicy::new(ApprovalPolicy::Auto),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(adapter.requests.len(), 1);
+    }
+
+    /// A response the output limit stopped before it made a tool call:
+    /// reasoning and no answer, as a reasoning model that thought through
+    /// the whole limit returns.
+    fn thought_to_the_limit() -> Result<AssistantResponse, (AdapterError, Option<TokenUsage>)> {
+        Ok(AssistantResponse {
+            content: String::new(),
+            reasoning: Some("There's a lot going on here. Let me sort out".into()),
+            finish_reason: Some("length".into()),
+            usage: Some(output_tokens(16_384)),
+            ..Default::default()
+        })
+    }
+
+    fn output_limit_notices(events: &[ExecutionEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::AutoContinued { reason, prompt } if reason == "output_limit" => {
+                    Some(prompt.as_str())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_response_cut_off_before_a_tool_call_continues_the_turn() {
+        let temporary = TempDir::new().unwrap();
+        let mut adapter = steps([thought_to_the_limit(), Ok(answer("done"))]);
+        let mut observer = scripted_observer();
+        let mut history = vec![ChatMessage::system("sys")];
+        let budget = TurnBudget::new(TurnLimits::default());
+        run_agent_turn_with_budget(
+            &mut adapter,
+            &mut history,
+            "fix the design".into(),
+            temporary.path(),
+            &TurnPolicy::new(ApprovalPolicy::Auto),
+            &budget,
+            &mut observer,
+        )
+        .await
+        .unwrap();
+
+        // The cut-off response is not in the history; the notice is, and
+        // the next request ends with it.
+        let roles: Vec<_> = history.iter().map(|message| &message.role).collect();
+        assert_eq!(
+            roles,
+            [
+                &MessageRole::System,
+                &MessageRole::User,
+                &MessageRole::User,
+                &MessageRole::Assistant
+            ]
+        );
+        let notice = &history[2].content;
+        assert!(notice.contains("after 16384 output tokens"), "{notice}");
+        assert!(notice.contains("Reason more briefly"), "{notice}");
+        assert_eq!(adapter.requests.len(), 2);
+        assert_eq!(
+            &adapter.requests[1].messages.last().unwrap().content,
+            notice
+        );
+        assert_eq!(output_limit_notices(&observer.events), [notice.as_str()]);
+        assert_eq!(history[3].content, "done");
+        // Both responses are counted.
+        assert_eq!(budget.usage().tokens.output, Some(16_384));
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_answer_continues_too() {
+        let temporary = TempDir::new().unwrap();
+        let mut adapter = steps([
+            Ok(AssistantResponse {
                 content: "Let me check the logs".into(),
                 finish_reason: Some("length".into()),
                 ..Default::default()
-            },
-        ] {
-            let temporary = TempDir::new().unwrap();
-            let mut adapter = ScriptedAdapter {
-                responses: VecDeque::from([response]),
-                requests: Vec::new(),
-            };
-            let mut observer = scripted_observer();
-            run_agent_turn(
-                &mut adapter,
-                &mut Vec::new(),
-                "go".into(),
-                temporary.path(),
-                &TurnPolicy::new(ApprovalPolicy::Auto),
-                &mut observer,
-            )
-            .await
-            .unwrap();
-            assert_eq!(adapter.requests.len(), 1);
-        }
+            }),
+            Ok(answer("done")),
+        ]);
+        let mut observer = scripted_observer();
+        let mut history = Vec::new();
+        run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "go".into(),
+            temporary.path(),
+            &TurnPolicy::new(ApprovalPolicy::Auto),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(adapter.requests.len(), 2);
+        // Without a reported usage the notice gives no count.
+        let notice = output_limit_notices(&observer.events)[0];
+        assert!(
+            notice.starts_with(
+                "[xshell] Your last response was cut off by the output token limit, before"
+            ),
+            "{notice}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_response_cut_off_in_a_row_fails_the_turn() {
+        let temporary = TempDir::new().unwrap();
+        let mut adapter = steps([
+            thought_to_the_limit(),
+            thought_to_the_limit(),
+            Ok(answer("x")),
+        ]);
+        let mut observer = scripted_observer();
+        let mut history = vec![ChatMessage::system("sys")];
+        let error = run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "go".into(),
+            temporary.path(),
+            &TurnPolicy::new(ApprovalPolicy::Auto),
+            &mut observer,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("raise max_output_tokens"),
+            "{error}"
+        );
+        assert_eq!(adapter.requests.len(), 2);
+        assert_eq!(output_limit_notices(&observer.events).len(), 1);
+        // No tool ran, so the turn is rolled back.
+        assert_eq!(history.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_response_with_no_continuations_left_fails_the_turn() {
+        let temporary = TempDir::new().unwrap();
+        let mut adapter = steps([thought_to_the_limit(), Ok(answer("x"))]);
+        let mut observer = scripted_observer();
+        let limits = TurnLimits {
+            auto_continues: 0,
+            ..TurnLimits::default()
+        };
+        let error = run_agent_turn_with_budget(
+            &mut adapter,
+            &mut Vec::new(),
+            "go".into(),
+            temporary.path(),
+            &TurnPolicy::new(ApprovalPolicy::Auto),
+            &TurnBudget::new(limits),
+            &mut observer,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("output token limit"), "{error}");
+        assert_eq!(adapter.requests.len(), 1);
     }
 
     #[test]
