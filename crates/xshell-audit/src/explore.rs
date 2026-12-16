@@ -1565,6 +1565,7 @@ mod tests {
             agent: "a".into(),
             task: "t".into(),
             tools: Vec::new(),
+            model: None,
         };
         assert_eq!(tracker.observe(&agent).depth, 1);
         assert_eq!(tracker.observe(&error).depth, 2);

@@ -312,6 +312,7 @@ pub struct AnthropicAdapter {
     model: String,
     credentials: Credentials,
     vision: bool,
+    max_images: Option<usize>,
     options: AnthropicOptions,
     /// Whether a request of this adapter followed a pause of
     /// [`LONG_PAUSE`] or more. The daemon builds an adapter for each turn,
@@ -333,6 +334,7 @@ impl AnthropicAdapter {
             model: model.into(),
             credentials: Credentials::fixed(api_key),
             vision: false,
+            max_images: None,
             options: AnthropicOptions::default(),
             long_pause: false,
             failed: None,
@@ -343,6 +345,13 @@ impl AnthropicAdapter {
     /// replaced by text placeholders.
     pub fn with_vision(mut self, vision: bool) -> Self {
         self.vision = vision;
+        self
+    }
+
+    /// Send at most this many of the most recent images as images; earlier
+    /// ones become placeholders naming them. `None` sends them all.
+    pub fn with_max_images(mut self, max_images: Option<usize>) -> Self {
+        self.max_images = max_images;
         self
     }
 
@@ -374,7 +383,12 @@ impl AnthropicAdapter {
 
     /// The request body for `request`.
     fn body(&self, request: &ChatRequest) -> Value {
-        let laid = lay_out(&request.messages, &request.images, self.vision);
+        let laid = lay_out(
+            &request.messages,
+            &request.images,
+            self.vision,
+            self.max_images,
+        );
         let (system, messages) = wire_messages(&laid);
         let mut tools: Vec<_> = request.tools.iter().collect();
         tools.sort_by(|a, b| a.name.cmp(&b.name));

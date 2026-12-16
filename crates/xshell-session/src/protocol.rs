@@ -1,7 +1,8 @@
 use crate::{
     ApprovalReply, AttachmentRole, EventBatch, ImageResource, MIN_SESSION_PROTOCOL_VERSION,
-    ModelBinding, PtySize, PtyTicket, SESSION_PROTOCOL_VERSION, SessionCreation, SessionDescriptor,
-    SessionSnapshot, ShellCompletionResult, TurnInput, ViewResource,
+    ModelBinding, PtySize, PtyTicket, SESSION_PROTOCOL_VERSION, SUBAGENT_MODELS_PROTOCOL_VERSION,
+    SessionCreation, SessionDescriptor, SessionSnapshot, ShellCompletionResult, TurnInput,
+    ViewResource,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -171,6 +172,14 @@ impl ClientRequest {
     /// version when the request sets it.
     pub fn since_protocol(&self) -> u32 {
         match self {
+            // An older daemon would drop the subagents' models and run them
+            // on the session's.
+            Self::Create { session } if session.model.subagents.is_some() => {
+                SUBAGENT_MODELS_PROTOCOL_VERSION
+            }
+            Self::Update { model, .. } if model.subagents.is_some() => {
+                SUBAGENT_MODELS_PROTOCOL_VERSION
+            }
             Self::Open { .. }
             | Self::List
             | Self::Create { .. }
@@ -273,6 +282,58 @@ pub enum ServerResponse {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_binding_with_subagent_models_is_not_sent_to_an_older_daemon() {
+        let model = |subagents: Option<Box<crate::SubagentBindings>>| ModelBinding {
+            profile_name: None,
+            provider: "openai".into(),
+            model: "m".into(),
+            base_url: "http://localhost".into(),
+            api_key_env: None,
+            api_key_command: false,
+            max_history_bytes: None,
+            context_tokens: None,
+            reserve_output_tokens: None,
+            vision: false,
+            max_images: None,
+            anthropic: Default::default(),
+            subagents,
+        };
+        let update = |subagents| ClientRequest::Update {
+            session_id: "s".into(),
+            model: model(subagents),
+            cwd: "/".into(),
+            history: Vec::new(),
+        };
+        let create = |subagents| ClientRequest::Create {
+            session: SessionCreation {
+                name: "n".into(),
+                model: model(subagents),
+                cwd: "/".into(),
+                persistence: crate::PersistenceMode::Ephemeral,
+                visibility: crate::Visibility::HostOnly,
+                history: Vec::new(),
+                tools: Default::default(),
+                shell: Default::default(),
+            },
+        };
+        let subagents = || Some(Box::new(crate::SubagentBindings::default()));
+        assert_eq!(update(None).since_protocol(), MIN_SESSION_PROTOCOL_VERSION);
+        assert_eq!(create(None).since_protocol(), MIN_SESSION_PROTOCOL_VERSION);
+        assert_eq!(
+            update(subagents()).since_protocol(),
+            SUBAGENT_MODELS_PROTOCOL_VERSION
+        );
+        assert_eq!(
+            create(subagents()).since_protocol(),
+            SUBAGENT_MODELS_PROTOCOL_VERSION
+        );
+        // The minimum has since passed this version (F27 raised it to 40),
+        // so every peer now reads the field and the gate no longer refuses
+        // anything.
+        const { assert!(SUBAGENT_MODELS_PROTOCOL_VERSION <= MIN_SESSION_PROTOCOL_VERSION) };
+    }
+
     use super::*;
 
     #[test]

@@ -42,12 +42,19 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 // Version 38 adds `ExecutionEvent::ProviderRetry` and `provider_retries` on
 // `TurnLimits`. The minimum stays: an older client is not sent the event,
 // and an older daemon that ignores the limit only does not retry.
-// Version 39 adds `approval_key` on the accepted response and on the approve
+// Version 39 adds `subagents` on `ModelBinding`, `model` on
+// `ExecutionEvent::SubagentStarted`, and `last_prompt` on `TokenMeasure`.
+// The minimum stays: a client does not send a binding with subagents to an
+// older daemon, which would run them on the session's model.
+// Version 40 adds `approval_key` on the accepted response and on the approve
 // request (F27): approving a call takes the key the daemon gave to the
-// client that submitted the turn. The minimum rises to 39: the daemon must
+// client that submitted the turn. The minimum rises to 40: the daemon must
 // not serve a client that would approve without a key, and a client's
 // approvals would be refused by a daemon it could otherwise speak to.
-pub const SESSION_PROTOCOL_VERSION: u32 = 39;
+pub const SESSION_PROTOCOL_VERSION: u32 = 40;
+
+/// The session protocol that added [`ModelBinding::subagents`].
+pub const SUBAGENT_MODELS_PROTOCOL_VERSION: u32 = 39;
 
 /// The oldest session protocol this build speaks. A peer may be as old as
 /// this, so everything newer is sent only to a peer that agreed to a version
@@ -63,9 +70,9 @@ pub const SESSION_PROTOCOL_VERSION: u32 = 39;
 /// to read it), a field an older daemon would ignore when ignoring it is
 /// unsafe, or a change in what an existing message means.
 ///
-/// Version 39 changed what approving a call takes (the turn's approval
+/// Version 40 changed what approving a call takes (the turn's approval
 /// key), so nothing older is served.
-pub const MIN_SESSION_PROTOCOL_VERSION: u32 = 39;
+pub const MIN_SESSION_PROTOCOL_VERSION: u32 = 40;
 
 /// Whether this build speaks `version`.
 pub fn speaks_protocol(version: u32) -> bool {
@@ -559,6 +566,11 @@ pub struct ModelBinding {
     /// placeholders. Absent in sessions saved before images.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vision: bool,
+    /// How many of the most recent images a request carries as images; the
+    /// earlier ones are sent as placeholders. Travels with the binding, as
+    /// the limit belongs to the endpoint. Absent: no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_images: Option<usize>,
     /// Settings for the Anthropic provider, from the client's profile.
     /// Absent for other providers and in sessions saved before them.
     #[serde(
@@ -566,6 +578,57 @@ pub struct ModelBinding {
         skip_serializing_if = "xshell_core::AnthropicSettings::is_default"
     )]
     pub anthropic: xshell_core::AnthropicSettings,
+    /// The models the session's `delegate_task` subagents run on. Absent,
+    /// they run on this model. The daemon checks each binding's credential
+    /// route as it does this one's, so a subagent's model is chosen by the
+    /// client and the host's configuration, never by the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<Box<SubagentBindings>>,
+}
+
+/// Which models a session's subagents run on (see
+/// [`ModelBinding::subagents`]). A binding here names no subagents of its
+/// own: subagents do not delegate.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SubagentBindings {
+    /// For every subagent, unless `inherit` covers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<ModelBinding>,
+    /// For a subagent given its parent's tools (`"tools": "inherit"`),
+    /// which can act rather than only read. Falls back to `default`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherit: Option<ModelBinding>,
+}
+
+impl SubagentBindings {
+    /// The binding for a subagent given `tools`, if it has its own.
+    pub fn for_tools(&self, tools: xshell_execution::DelegatedTools) -> Option<&ModelBinding> {
+        match tools {
+            xshell_execution::DelegatedTools::Inherit => {
+                self.inherit.as_ref().or(self.default.as_ref())
+            }
+            xshell_execution::DelegatedTools::ReadOnly => self.default.as_ref(),
+        }
+    }
+
+    /// Each binding present, with the role it has.
+    pub fn bindings(&self) -> impl Iterator<Item = (&'static str, &ModelBinding)> {
+        [("default", &self.default), ("inherit", &self.inherit)]
+            .into_iter()
+            .filter_map(|(role, binding)| Some((role, binding.as_ref()?)))
+    }
+}
+
+impl ModelBinding {
+    /// How events and audit records name the model: its profile and model
+    /// id, or the model id alone.
+    pub fn label(&self) -> String {
+        match &self.profile_name {
+            Some(profile) if *profile != self.model => format!("{profile} ({})", self.model),
+            _ => self.model.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -878,6 +941,74 @@ pub struct PtyTicket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn binding(model: &str, profile: Option<&str>) -> ModelBinding {
+        ModelBinding {
+            profile_name: profile.map(str::to_owned),
+            provider: "openai".into(),
+            model: model.into(),
+            base_url: "http://localhost".into(),
+            api_key_env: None,
+            api_key_command: false,
+            max_history_bytes: None,
+            context_tokens: None,
+            reserve_output_tokens: None,
+            vision: false,
+            max_images: None,
+            anthropic: Default::default(),
+            subagents: None,
+        }
+    }
+
+    #[test]
+    fn an_acting_subagent_falls_back_to_the_default_subagent_model() {
+        use xshell_execution::DelegatedTools::{Inherit, ReadOnly};
+        let reader = binding("reader", None);
+        let actor = binding("actor", Some("tools"));
+        let both = SubagentBindings {
+            default: Some(reader.clone()),
+            inherit: Some(actor.clone()),
+        };
+        assert_eq!(both.for_tools(ReadOnly), Some(&reader));
+        assert_eq!(both.for_tools(Inherit), Some(&actor));
+        let default_only = SubagentBindings {
+            default: Some(reader.clone()),
+            inherit: None,
+        };
+        assert_eq!(default_only.for_tools(Inherit), Some(&reader));
+        // An acting model alone leaves read-only subagents on the parent's.
+        let acting_only = SubagentBindings {
+            default: None,
+            inherit: Some(actor.clone()),
+        };
+        assert_eq!(acting_only.for_tools(ReadOnly), None);
+        assert_eq!(
+            acting_only
+                .bindings()
+                .map(|(role, _)| role)
+                .collect::<Vec<_>>(),
+            ["inherit"]
+        );
+        assert_eq!(actor.label(), "tools (actor)");
+        assert_eq!(reader.label(), "reader");
+        assert_eq!(binding("same", Some("same")).label(), "same");
+    }
+
+    #[test]
+    fn a_binding_without_subagents_serializes_as_before() {
+        let plain = binding("m", None);
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json.get("subagents").is_none(), "{json}");
+        let mut with = plain.clone();
+        with.subagents = Some(Box::new(SubagentBindings {
+            default: Some(binding("small", None)),
+            inherit: None,
+        }));
+        let json = serde_json::to_value(&with).unwrap();
+        assert_eq!(json["subagents"]["default"]["model"], "small");
+        assert!(json["subagents"].get("inherit").is_none(), "{json}");
+        assert_eq!(serde_json::from_value::<ModelBinding>(json).unwrap(), with);
+    }
 
     #[test]
     fn negotiation_picks_the_newest_version_both_sides_speak() {

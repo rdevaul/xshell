@@ -232,7 +232,7 @@ incompatible change increments `schema`.
 | `provider_retry` | `attempt`, `limit`, `delay_ms`, `reason` | A request to the model failed for a reason that may pass (a timeout, a dropped connection, a response cut off, a rate limit, a server fault) and will be sent again after `delay_ms`. `attempt` counts from 1 since the last response, up to the turn limit `provider_retries`. Text the failed request produced is not part of the answer. `reason` can quote the provider |
 | `credential_refreshed` | `profile`, `reason` | The session host ran the profile's `api_key_command` and got a new credential. `reason` is `initial`, `expired` (the profile's `api_key_ttl` passed) or `rejected` (the endpoint answered 401). The credential is never included |
 | `history_compacted` | `report` | The conversation the model sees was shortened. `report.kind` is `client` when xshell shrank its history to fit its budget, and `provider` when the provider summarized the earlier conversation on its side; the report then carries `tokens_before` and `tokens_after`, the prompt size around the summary, and xshell's stored history is unchanged |
-| `subagent_started` | `subagent`, `task`, `tools` | A `delegate_task` call started a subagent |
+| `subagent_started` | `subagent`, `task`, `tools`, `model`? | A `delegate_task` call started a subagent; `model` names its model when it is not its parent's |
 | `subagent_finished` | `subagent`, `outcome`, `message`? | That subagent ended |
 | `turn_aborted` | | The turn was aborted at an approval |
 | `cancel_requested` | | The client asked the daemon to cancel the turn |
@@ -286,6 +286,11 @@ the turn and its subagents:
   provider answered counts for nothing.
 - `limit` appears when the turn has a token limit. It applies to
   `input + output + cache_read + cache_write`.
+- `last_prompt` is the prompt of the root agent's last request that reported
+  usage, `input + cache_read + cache_write`: how much of the model's context
+  window the conversation takes up. Unlike the sums, it counts the
+  conversation once however many requests the turn made, and leaves out
+  subagents, whose conversations are their own.
 
 With no report at all, `tokens` is `{"assurance": "unavailable"}`. The
 Anthropic provider always reports usage. OpenAI-compatible servers report it

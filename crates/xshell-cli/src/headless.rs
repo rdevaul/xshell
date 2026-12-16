@@ -1144,14 +1144,19 @@ give its approval_key; denied",
             agent: child,
             task,
             tools,
+            model,
         } => {
             output.progress(&format!("subagent {child} started"));
-            output.event(tagged(json!({
+            let mut event = json!({
                 "event": "subagent_started",
                 "subagent": child,
                 "task": task,
                 "tools": tools,
-            })));
+            });
+            if let Some(model) = model {
+                event["model"] = json!(model);
+            }
+            output.event(tagged(event));
         }
         ExecutionEvent::SubagentFinished {
             agent: child,

@@ -14,6 +14,7 @@ pub struct OllamaAdapter {
     base_url: String,
     model: String,
     vision: bool,
+    max_images: Option<usize>,
     /// Set when the last response failed after it began. Ollama reports no
     /// token counts, so this only says that a response went uncounted.
     failed: Option<FailedResponse>,
@@ -26,6 +27,7 @@ impl OllamaAdapter {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             model: model.into(),
             vision: false,
+            max_images: None,
             failed: None,
         }
     }
@@ -34,6 +36,13 @@ impl OllamaAdapter {
     /// this, images are replaced by text placeholders.
     pub fn with_vision(mut self, vision: bool) -> Self {
         self.vision = vision;
+        self
+    }
+
+    /// Send at most this many of the most recent images as images; earlier
+    /// ones become placeholders naming them. `None` sends them all.
+    pub fn with_max_images(mut self, max_images: Option<usize>) -> Self {
+        self.max_images = max_images;
         self
     }
 }
@@ -179,7 +188,7 @@ impl AgentAdapter for OllamaAdapter {
     ) -> Result<AssistantResponse, AdapterError> {
         self.failed = None;
         let messages = request.messages_with_context();
-        let laid = lay_out(&messages, &request.images, self.vision);
+        let laid = lay_out(&messages, &request.images, self.vision, self.max_images);
         let messages = laid.iter().map(OllamaMessage::from).collect();
         let tools = request
             .tools
@@ -306,7 +315,7 @@ mod tests {
             ChatMessage::assistant_with_tools("", vec![call.clone()]),
             ChatMessage::tool_result(&call, "rendered").with_images([image]),
         ];
-        let laid = lay_out(&messages, &bytes, true);
+        let laid = lay_out(&messages, &bytes, true, None);
         let sent: Vec<Value> = laid
             .iter()
             .map(|laid| serde_json::to_value(OllamaMessage::from(laid)).unwrap())
@@ -446,7 +455,7 @@ mod tests {
             arguments: json!({"path": "README.md"}),
         };
         let messages = [ChatMessage::tool_result(&call, "contents")];
-        let laid = lay_out(&messages, &Default::default(), false);
+        let laid = lay_out(&messages, &Default::default(), false, None);
         let encoded = serde_json::to_value(OllamaMessage::from(&laid[0])).unwrap();
         assert_eq!(encoded["role"], "tool");
         assert_eq!(encoded["tool_name"], "read_file");
