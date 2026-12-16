@@ -36,11 +36,12 @@ pub use model::{
     AccessMode, AgentTurnPhase, ApprovalReply, AttachmentRole, CapacityExhausted,
     DAEMON_PROBE_SCHEMA_VERSION, DEFAULT_MAX_CONCURRENT_TURNS, DEFAULT_MAX_SESSIONS,
     DaemonProbeReport, DaemonProbeStatus, EventBatch, ImageResource, MIN_SESSION_PROTOCOL_VERSION,
-    ModelBinding, PersistenceMode, PtySize, PtyTicket, SESSION_PROTOCOL_VERSION, SensitivityAction,
-    SensitivityClass, SessionActivity, SessionConfig, SessionCreation, SessionDescriptor,
-    SessionEvent, SessionEventKind, SessionSnapshot, SessionStatus, SessionTools,
-    ShellCompletionCandidate, ShellCompletionResult, TurnAuditRef, TurnFailureReason, TurnInput,
-    ViewResource, Visibility, negotiate_protocol, speaks_protocol,
+    ModelBinding, PersistenceMode, PtySize, PtyTicket, SESSION_PROTOCOL_VERSION,
+    SUBAGENT_MODELS_PROTOCOL_VERSION, SensitivityAction, SensitivityClass, SessionActivity,
+    SessionConfig, SessionCreation, SessionDescriptor, SessionEvent, SessionEventKind,
+    SessionSnapshot, SessionStatus, SessionTools, ShellCompletionCandidate, ShellCompletionResult,
+    SubagentBindings, TurnAuditRef, TurnFailureReason, TurnInput, ViewResource, Visibility,
+    negotiate_protocol, speaks_protocol,
 };
 pub use protocol::{ClientRequest, MAX_UPLOAD_IMAGE_BYTES, ServerResponse};
 pub use pty::{PtyAudit, PtyClaim, PtyCoordinator, PtyReadResult};

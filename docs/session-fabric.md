@@ -29,7 +29,7 @@ shortest distinguishing host-ID prefix (for example `Mac.lan#12ab34cd`) in
 session listings, completion, selectors, and the interactive picker.
 **Protocol versions are negotiated.** Each build speaks a range of versions,
 `MIN_SESSION_PROTOCOL_VERSION` to `SESSION_PROTOCOL_VERSION`
-(`crates/xshell-session/src/model.rs`), currently 36 to 38.
+(`crates/xshell-session/src/model.rs`), currently 36 to 39.
 
 - **The handshake:** `open` carries the client's newest version
   (`protocol_version`) and its oldest (`min_protocol_version`). The daemon
@@ -71,6 +71,11 @@ exactly.
 
 Changes by version, newest first:
 
+- v39 adds `subagents` on the model binding (see
+  [Subagent models](#subagent-models)), `model` on the `subagent_started`
+  event, and `last_prompt` on a turn's token usage. The minimum stays at 36:
+  the client refuses to send a binding with subagent models to an older
+  daemon, which would drop them and run subagents on the session's model.
 - v38 adds the `provider_retry` event and `provider_retries` on the turn
   limits. The minimum stays at 36: an older client is not sent the event.
 - v37 adds `min_protocol_version` on `open`, and
@@ -994,6 +999,28 @@ session that uses the profile. Consequences:
   only when they match one of its profiles.
 - A session saved with a keyed binding fails its next agent turn if the
   daemon no longer has a matching profile; `//model PROFILE` rebinds it.
+
+### Subagent models
+
+A binding may name the models its session's `delegate_task` subagents run
+on, in `subagents`: `default` for every subagent, and `inherit` for one
+given its parent's tools (`"tools": "inherit"`), which can act and not only
+read. An acting subagent without an `inherit` model uses `default`; a
+subagent with neither uses the session's own model, as before. The bindings
+in `subagents` name no subagents of their own, since subagents do not
+delegate.
+
+The model is chosen by the client that creates or updates the session,
+never by the agent: `delegate_task` has no model argument. Each subagent
+binding is held to the same credential rules as the session's, checked when
+the session is created or updated and again when a turn starts, and the
+error says which subagent model was refused. The daemon builds the
+subagent's adapter itself and compacts the subagent's history for that
+model. The `subagent_started` event and its audit record name the model,
+when it is not the parent's.
+
+The xshell CLI does not set subagent models yet; an embedding client, such as
+a chat gateway, sets them on the binding it sends.
 
 The client never carries a binding from one host to another. A binding it
 adopts from a session (on attach, switch, or turn completion) is marked with

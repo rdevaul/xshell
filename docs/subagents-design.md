@@ -61,8 +61,9 @@ Non-goals for this plan:
 3. **The engine cannot build a child adapter.** It receives a constructed
    adapter; a child that uses another model profile needs a resolver from
    profile name to binding, resolved where credentials live (the daemon in
-   fabric mode). *Open:* step 3 reuses the parent's adapter, so a subagent
-   always runs on the parent's model.
+   fabric mode). *Addressed* by subagent models: the session's binding names
+   the models its subagents run on, and the daemon builds their adapters
+   (see [Subagent models](#subagent-models)).
 4. **Events carry no agent identity.** `ExecutionEvent`, `SessionEventKind`,
    and `AuditEvent` need an agent path. The audit format must keep adding
    fields with `skip_serializing_if` so earlier records re-hash unchanged.
@@ -165,7 +166,7 @@ with:
 | Aspect | Child receives |
 |---|---|
 | History | A fresh one: the default system prompt plus subagent instructions, then `task` as its user message |
-| Model | The parent's adapter, reused; the parent is not using it while a tool runs |
+| Model | The session's subagent model for its tools, if it names one (see [Subagent models](#subagent-models)); otherwise the parent's adapter, reused, since the parent is not using it while a tool runs |
 | Tools | `read_only` (the default): the parent's read-only tools (`read_file`, `list_directory`, `view_image`, and read-only provided tools). `inherit`: the parent's tools, provided tools included. Either never exceeds the parent's set and loses `delegate_task`, so depth is 1 |
 | Turn context and images | Neither: the child does not get the text a context provider added to the parent's system prompt, nor the images attached to the parent's message |
 | Approval, sensitive paths, compaction | The parent's, unchanged |
@@ -204,9 +205,35 @@ audit protocol 6); every record between them belongs to the child, and its
 tool-call ids carry the scope. The session protocol was version 14 at
 step 3.
 
-**Deferred.** Choosing a different model for the child (a `model_profile`
-argument) needs a profile resolver on the daemon side, where credentials
-live; parallel children need concurrent dispatch within one response.
+**Deferred.** Parallel children need concurrent dispatch within one
+response.
+
+### Subagent models
+
+A session's model binding may name the models its subagents run on
+(`ModelBinding::subagents`, session protocol 39): `default` for every
+subagent, and `inherit` for one given its parent's tools. An acting subagent
+without an `inherit` model uses `default`, and a subagent with neither
+reuses its parent's adapter. So an operator can, for example, send
+read-only research to a small local model and keep acting work on a model
+trusted with tools.
+
+The model is fixed by the session, not chosen by the agent: `delegate_task`
+has no model argument. In the engine, `TurnPolicy::subagent_models` is a
+`SubagentModels` source, asked for a model when a delegation starts, by the
+kind of tools the subagent was given. The daemon's source builds the
+adapter from the binding with the host's own credential routes, which
+checked every subagent binding when the session was created or updated and
+again when the turn started, and compacts the subagent's history for its
+model. A subagent on a model that does not take images is not offered
+`view_image`. A source that cannot build the model refuses the delegation
+with a tool error, and no subagent starts.
+
+`SubagentStarted` names the model (`model`, absent when it is the parent's)
+in events and in the audit trail (audit format 15, audit protocol 16). The
+subagent's tokens count toward the root turn's usage as before; a turn's
+`last_prompt`, the size of the conversation in the context window, comes
+from the root agent's requests only.
 
 ### Child sessions (step 4)
 

@@ -93,6 +93,7 @@ fn creation(name: &str, base_url: &str, cwd: &Path, tools: SessionTools) -> Sess
             reserve_output_tokens: None,
             vision: false,
             anthropic: Default::default(),
+            subagents: None,
         },
         cwd: cwd.into(),
         persistence: PersistenceMode::Daemon,

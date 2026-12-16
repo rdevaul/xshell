@@ -220,6 +220,7 @@ impl ActiveModel {
             reserve_output_tokens: self.reserve_output_tokens,
             vision: self.vision,
             anthropic: self.anthropic.clone(),
+            subagents: None,
         }
     }
 
