@@ -97,7 +97,9 @@ pub struct ModelProfile {
     /// Anthropic only: "omitted" or "summarized".
     #[serde(default)]
     pub thinking_display: Option<String>,
-    /// Anthropic only: the most tokens one reply may produce.
+    /// Anthropic and OpenAI-compatible: the most tokens one reply may
+    /// produce. Unset on an OpenAI-compatible profile: none is sent, and the
+    /// server's default applies.
     #[serde(default)]
     pub max_output_tokens: Option<u32>,
     /// Anthropic only: extra `anthropic-beta` values.
@@ -166,11 +168,21 @@ impl ModelProfile {
         let settings = self.anthropic_settings();
         if self.provider == Provider::Anthropic {
             AnthropicOptions::from_settings(&settings).map_err(anyhow::Error::msg)?;
-        } else if !settings.is_default() {
-            bail!(
-                "auth, api_version, effort, thinking, thinking_display, max_output_tokens, betas, \
-send_betas, cache_ttl, context_management, compact_at_tokens, compact_instructions and history apply only to provider = \"anthropic\""
-            );
+        } else {
+            let mut others = settings;
+            if self.provider == Provider::Openai {
+                if others.max_output_tokens == Some(0) {
+                    bail!("max_output_tokens must be positive");
+                }
+                others.max_output_tokens = None;
+            }
+            if !others.is_default() {
+                bail!(
+                    "auth, api_version, effort, thinking, thinking_display, betas, send_betas, \
+cache_ttl, context_management, compact_at_tokens, compact_instructions and history apply only to \
+provider = \"anthropic\", and max_output_tokens to \"anthropic\" and \"openai\""
+                );
+            }
         }
         Ok(())
     }
@@ -938,6 +950,40 @@ api_key_env = "OPENROUTER_API_KEY"
             .unwrap_err()
             .to_string();
         assert!(error.contains("only to provider"), "{error}");
+    }
+
+    #[test]
+    fn an_openai_profile_takes_an_output_limit() {
+        let config = parse(
+            r#"
+            [models.local]
+            provider = "openai"
+            model = "qwen"
+            base_url = "http://127.0.0.1:8899/v1"
+            max_output_tokens = 32768
+            [models.zero]
+            provider = "openai"
+            model = "qwen"
+            max_output_tokens = 0
+            [models.ollama]
+            provider = "ollama"
+            model = "qwen"
+            max_output_tokens = 32768
+            "#,
+        );
+        config.models["local"].validate("p").unwrap();
+        let binding = config
+            .resolve_profile("local")
+            .unwrap()
+            .to_session_binding();
+        assert_eq!(binding.anthropic.max_output_tokens, Some(32768));
+        let zero = config.models["zero"].validate("p").unwrap_err().to_string();
+        assert!(zero.contains("must be positive"), "{zero}");
+        let ollama = config.models["ollama"]
+            .validate("p")
+            .unwrap_err()
+            .to_string();
+        assert!(ollama.contains("only to provider"), "{ollama}");
     }
 
     #[test]

@@ -141,6 +141,14 @@ provider = "openai"
 model = "YOUR_OPENAI_MODEL"
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
+# The most tokens one reply may produce, sent as `max_tokens` (this provider
+# and anthropic). Unset on an OpenAI-compatible profile, nothing is
+# sent and the server's default applies, which can be small enough for a
+# reasoning model to spend it all thinking. A reply the limit cuts off is
+# dropped and the model is told to continue more briefly; a second in a row
+# fails the turn. OpenAI's own reasoning models refuse `max_tokens` (they take
+# `max_completion_tokens`), so leave it unset for api.openai.com.
+# max_output_tokens = 32768
 
 # A gateway that issues short-lived tokens: instead of api_key_env, name a
 # program whose standard output is the credential. It runs without a shell,
