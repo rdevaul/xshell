@@ -116,6 +116,13 @@ With text output, `run --detach` prints the session name, for
   detached turn's prompt waits until `wait` or an interactive client answers
   it, so `run --detach` in `ask` mode warns about this. Use `--approval auto`
   or `off` for unattended jobs.
+- **Approving a detached turn:** approving a call takes the turn's approval
+  key, which only the process that started the turn is given. With
+  `--output jsonl`, `run --detach` prints it as `approval_key` on the
+  `detached` line. Give it to `wait` on the approval channel (below). Keep
+  it as you would a password for that turn: do not put it in a command
+  line, an environment variable or a file. Without the key, `wait` and
+  interactive clients can only deny the turn's prompts.
 - **Daemon budgets:** the daemon runs at most `max_concurrent_turns` turns
   and keeps at most `max_sessions` sessions; a run beyond either exits 6.
   A detached turn holds its place until it ends, and each run's session is
@@ -147,12 +154,16 @@ file descriptor, 3 or above, that the run reads decisions from. For each
 {"call_id": "call_1", "decision": "approve"}
 ```
 
-`decision` is `approve`, `deny`, or `abort` (deny and stop the turn). A reply
+`decision` is `approve`, `deny`, or `abort` (deny and stop the turn). When
+`wait` follows a turn that another process started, an approving line must
+also carry that turn's key, as `"approval_key": "..."`; one line with the
+key is enough for the rest of the turn. An approval without it is turned
+into a denial, with the source `approval_key_missing`. A reply
 for another call, an invalid line, or a closed channel denies the prompt;
 after the channel closes, later prompts are denied too. Every decision is
 reported in an `approval_decided` event whose `source` is `approval_channel`,
 `no_approval_channel`, `approval_channel_closed`, `approval_channel_invalid`,
-`approval_channel_mismatch`, or `interrupted`. The run also sends the
+`approval_channel_mismatch`, `approval_key_missing`, or `interrupted`. The run also sends the
 source to the daemon, which records it in the audit trail (`approval` on the
 call's `tool_decision` record: `approval_channel`, or `no_approver` with the
 source as its detail).
@@ -225,7 +236,7 @@ incompatible change increments `schema`.
 | `subagent_finished` | `subagent`, `outcome`, `message`? | That subagent ended |
 | `turn_aborted` | | The turn was aborted at an approval |
 | `cancel_requested` | | The client asked the daemon to cancel the turn |
-| `detached` | | `run --detach` left the turn running |
+| `detached` | `approval_key` | `run --detach` left the turn running; the key approves its calls |
 | `status` | `schema`, `session`, `session_id`, `activity`, `turn_id`? | The output of `status`; `activity` is `idle`, `agent_running`, `agent_waiting_approval`, `agent_stopping`, `interactive_process`, or, for `status --turn` on a finished turn, `finished` |
 | `warning` | `message` | Something worth knowing that did not end the run |
 | `turn_completed` | | The turn finished |

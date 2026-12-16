@@ -1105,6 +1105,11 @@ fn handle_client(
                     .any(|cause| cause.is::<crate::CapacityExhausted>())
                 {
                     "capacity"
+                } else if error
+                    .chain()
+                    .any(|cause| cause.is::<crate::ApprovalUnauthorized>())
+                {
+                    "approval_unauthorized"
                 } else {
                     "request_failed"
                 };
@@ -1320,8 +1325,11 @@ fn process_request(
                 .transpose()
                 .context("invalid client approval policy")?
                 .map(|(overlay, _warnings)| overlay);
-            let turn_id = execution.submit(&session_id, input, approval, limits, overlay)?;
-            Ok(ServerResponse::Accepted { turn_id })
+            let submitted = execution.submit(&session_id, input, approval, limits, overlay)?;
+            Ok(ServerResponse::Accepted {
+                turn_id: submitted.turn_id,
+                approval_key: submitted.approval_key,
+            })
         }
         ClientRequest::Events {
             session_id,
@@ -1333,9 +1341,13 @@ fn process_request(
                 batch: execution.events(&session_id, after_sequence, wait_ms),
             })
         }
-        ClientRequest::Approve { session_id, reply } => {
+        ClientRequest::Approve {
+            session_id,
+            reply,
+            approval_key,
+        } => {
             require_current(attached_session, &session_id)?;
-            execution.approve(&session_id, reply)?;
+            execution.approve(&session_id, reply, approval_key.as_deref())?;
             Ok(ServerResponse::ApprovalAccepted)
         }
         ClientRequest::Cancel {

@@ -358,7 +358,32 @@ checks two things on every connection:
   exit before the check. A process that exists but cannot be read (on Linux,
   only under a `hidepid` mount of `/proc`) counts as outside the tree.
 
-**Refused workflows.** Because of this check, `xshell` cannot be run from
+Approving a call takes a third thing, which holds however a process
+reached the daemon:
+
+- **The turn's approval key.** When a client submits a turn, the daemon
+  answers with a fresh random key for that turn and keeps only its SHA-256
+  hash. An `approve` request that approves a call must carry the key;
+  without it, or with a wrong one, the request is refused
+  (`approval_unauthorized`) and the call goes on waiting. The key is never
+  written to a file by the daemon or the interactive client: it lives in
+  the memory of the client that submitted the turn. A process that attaches
+  the session later, whatever it is, does not have it.
+
+  A reply that denies the call or ends the turn needs no key, since any
+  attached client may already cancel the turn. A reply with a wrong key is
+  refused whatever it decides.
+
+**What the key costs.** A client that did not submit a turn cannot approve
+that turn's calls. If you start a turn, leave it (close the terminal, lose
+the connection, `//detach`) and attach again from a new `xshell`, you still
+see its prompts, and you can deny them or end the turn, then submit the
+request again. You cannot approve them. Turns that need no approval are
+unaffected. For scripts, `xshell run --detach` prints the key and
+`xshell wait` takes it back on the approval channel
+([headless runs](headless.md)).
+
+**Refused workflows.** Because of the descendant check, `xshell` cannot be run from
 inside xshell itself:
 
 - in a daemon-owned interactive process (a PTY job: a full-screen program or
@@ -386,12 +411,16 @@ user's files. On macOS, where there is no subreaper, a descendant that
 double-forks to leave the daemon's process tree is re-parented to `launchd`
 and can then run `xshell`. On Linux, a descendant can ask a process outside
 the daemon's tree to run `xshell` for it: `systemd-run --user`, `at`, a tmux
-server started elsewhere, or `ssh localhost`. The planned robust control is
-a per-turn approval key that only the submitting client holds (R1 in
-[#143](https://github.com/rdevaul/xshell/issues/143)), so that however a
-process reaches the daemon it cannot answer another client's approvals.
-Separating the agent's commands from the user's own authority needs
-operating-system sandboxing ([H6](futureshell-status.md)).
+server started elsewhere, or `ssh localhost`. A process that gets through
+this way still cannot approve another client's calls, because it lacks the
+turn's approval key. It can do the rest of what an attached client can:
+submit its own turns (including `$` commands, which no approval covers) to
+a session nobody is attached to, and change that session's model or
+history. The key is also only as private as the submitting client's
+memory: on Linux with `kernel.yama.ptrace_scope = 0`, a process of the same
+user can read it there. Separating the agent's commands from the user's own
+authority needs operating-system sandboxing
+([H6](futureshell-status.md)).
 
 ## History compaction
 
@@ -907,7 +936,9 @@ reconnect backoff, and SSH connection multiplexing remain future work.
   session, optionally with image references, requested limits, and an
   approval policy that can only restrict the daemon's.
 - `events`: long-poll sequenced turn events from a replay cursor.
-- `approve`: answer a particular turn/tool approval rendezvous.
+- `approve`: answer a particular turn/tool approval rendezvous. Approving
+  takes the turn's approval key, which the `accepted` response to `submit`
+  carried ([who may control the daemon](#who-may-control-the-daemon)).
 - `cancel`: cancel the active turn by stable turn ID.
 - `snapshot`: obtain completed model, cwd, and conversation state.
 - `locate_turn`: find a turn by ID: the session running it, and its durable

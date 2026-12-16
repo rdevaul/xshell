@@ -145,9 +145,11 @@ replace FS2–FS4.
   is not a boundary: on macOS a command that double-forks escapes it, and on
   Linux so does one that asks a process outside the daemon's tree to run
   something (`systemd-run --user`, `at`, an existing tmux server,
-  `ssh localhost`). The control token is readable by every child. The robust
-  control is the per-turn approval key (R1 in #143). Either way the commands
-  act with the user's authority everywhere else. The CAD plan's
+  `ssh localhost`). The control token is readable by every child. What
+  holds either way is the per-turn approval key: only the client that
+  submitted a turn can approve its calls, so a command that reaches the
+  daemon cannot approve the next one. The commands still act with the
+  user's authority everywhere else. The CAD plan's
   open question on sandboxing `run_shell` and FutureShell's `isolated`
   provider are one design problem, to be solved once.
 - **H7 — Gate CAD outputs with deterministic checks.** A supervisor that

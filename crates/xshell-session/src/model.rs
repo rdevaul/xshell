@@ -42,7 +42,12 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 // Version 38 adds `ExecutionEvent::ProviderRetry` and `provider_retries` on
 // `TurnLimits`. The minimum stays: an older client is not sent the event,
 // and an older daemon that ignores the limit only does not retry.
-pub const SESSION_PROTOCOL_VERSION: u32 = 38;
+// Version 39 adds `approval_key` on the accepted response and on the approve
+// request (F27): approving a call takes the key the daemon gave to the
+// client that submitted the turn. The minimum rises to 39: the daemon must
+// not serve a client that would approve without a key, and a client's
+// approvals would be refused by a daemon it could otherwise speak to.
+pub const SESSION_PROTOCOL_VERSION: u32 = 39;
 
 /// The oldest session protocol this build speaks. A peer may be as old as
 /// this, so everything newer is sent only to a peer that agreed to a version
@@ -58,8 +63,9 @@ pub const SESSION_PROTOCOL_VERSION: u32 = 38;
 /// to read it), a field an older daemon would ignore when ignoring it is
 /// unsafe, or a change in what an existing message means.
 ///
-/// Version 36 clients are served: 37 changed only the open request.
-pub const MIN_SESSION_PROTOCOL_VERSION: u32 = 36;
+/// Version 39 changed what approving a call takes (the turn's approval
+/// key), so nothing older is served.
+pub const MIN_SESSION_PROTOCOL_VERSION: u32 = 39;
 
 /// Whether this build speaks `version`.
 pub fn speaks_protocol(version: u32) -> bool {
@@ -171,6 +177,23 @@ pub const DEFAULT_MAX_CONCURRENT_TURNS: usize = 8;
 pub struct CapacityExhausted {
     pub message: String,
 }
+
+/// An approval refused because it did not carry the turn's approval key.
+/// Reported to clients with the error code `approval_unauthorized`. The
+/// call is still waiting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalUnauthorized;
+
+impl std::fmt::Display for ApprovalUnauthorized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "only the client that started this turn can approve its calls; this one can deny \
+the call, or cancel the turn and submit it again",
+        )
+    }
+}
+
+impl std::error::Error for ApprovalUnauthorized {}
 
 impl std::fmt::Display for CapacityExhausted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -869,7 +892,7 @@ mod tests {
             (1, OLDEST - 1, None),
             (NEWEST + 1, NEWEST + 9, None),
             // A range written backwards is no range.
-            (NEWEST, OLDEST, None),
+            (NEWEST + 1, OLDEST, None),
             (NEWEST + 9, NEWEST, None),
         ] {
             assert_eq!(

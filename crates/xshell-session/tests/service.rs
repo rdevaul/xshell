@@ -4774,3 +4774,209 @@ fn a_host_that_requires_isolation_refuses_ambient_sessions_and_bad_bounds() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// A daemon with one session whose turn is waiting for approval of
+/// `printf approved`, submitted by the returned client.
+struct WaitingApproval {
+    _temporary: TempDir,
+    _daemon: Daemon,
+    socket: PathBuf,
+    client: SessionClient,
+    session_id: String,
+    turn_id: String,
+    call_id: String,
+    after: u64,
+    model_server: thread::JoinHandle<()>,
+}
+
+fn turn_waiting_for_approval() -> WaitingApproval {
+    let tool_response = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,",
+        "\"id\":\"call_1\",\"function\":{\"name\":\"run_shell\",",
+        "\"arguments\":\"{\\\"command\\\":\\\"printf approved\\\"}\"}}]}}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_owned();
+    let final_response = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"finished\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_owned();
+    let (base_url, model_server) = serve_sse(vec![tool_response, final_response]);
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    let socket = state.join("xshelld.sock");
+    let child = Command::new(env!("CARGO_BIN_EXE_xshelld"))
+        .arg("--no-user-config")
+        .args(["--state-directory", state.to_str().unwrap()])
+        .args(["--socket", socket.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let daemon = Daemon(child);
+    let mut client = connect_when_ready(&socket);
+    let session = client
+        .create(SessionCreation {
+            name: "approval-key".into(),
+            model: ModelBinding {
+                provider: "openai".into(),
+                model: "fake-model".into(),
+                base_url,
+                ..model("fake")
+            },
+            cwd: temporary.path().into(),
+            persistence: PersistenceMode::Daemon,
+            visibility: Visibility::Fabric,
+            history: vec![ChatMessage::system("test")],
+            tools: Default::default(),
+            shell: Default::default(),
+        })
+        .unwrap();
+    let session_id = session.descriptor.id;
+    let turn_id = client
+        .submit(
+            session_id.clone(),
+            TurnInput::Agent {
+                message: "use the tool".into(),
+                images: Vec::new(),
+            },
+            ApprovalPolicy::Ask,
+        )
+        .unwrap();
+    let mut after = 0;
+    let call_id = loop {
+        let batch = client.events(session_id.clone(), after, 500).unwrap();
+        let mut requested = None;
+        for event in batch.events {
+            after = event.sequence;
+            match event.event {
+                SessionEventKind::Execution {
+                    event: ExecutionEvent::ApprovalRequested { call, .. },
+                } => requested = Some(call.id),
+                SessionEventKind::TurnFailed { message, .. } => panic!("turn failed: {message}"),
+                _ => {}
+            }
+        }
+        if let Some(call_id) = requested {
+            break call_id;
+        }
+    };
+    WaitingApproval {
+        _temporary: temporary,
+        _daemon: daemon,
+        socket,
+        client,
+        session_id,
+        turn_id,
+        call_id,
+        after,
+        model_server,
+    }
+}
+
+/// Follow the turn to its end and return its tool results.
+fn finish_turn(client: &mut SessionClient, session_id: &str, mut after: u64) -> Vec<String> {
+    let mut results = Vec::new();
+    for _ in 0..100 {
+        let batch = client.events(session_id.to_owned(), after, 500).unwrap();
+        for event in batch.events {
+            after = event.sequence;
+            match event.event {
+                SessionEventKind::Execution {
+                    event: ExecutionEvent::ToolResult { result, .. },
+                } => results.push(result),
+                SessionEventKind::TurnCompleted => return results,
+                SessionEventKind::TurnFailed { message, .. } => panic!("turn failed: {message}"),
+                _ => {}
+            }
+        }
+    }
+    panic!("the turn did not finish");
+}
+
+fn is_waiting_for_approval(client: &mut SessionClient, session_id: &str) -> bool {
+    matches!(
+        client
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.id == session_id)
+            .unwrap()
+            .activity,
+        SessionActivity::AgentTurn {
+            phase: xshell_session::AgentTurnPhase::WaitingApproval,
+            ..
+        }
+    )
+}
+
+#[test]
+fn f27_only_a_client_holding_the_turns_key_can_approve_its_calls() {
+    let mut waiting = turn_waiting_for_approval();
+    let key = waiting
+        .client
+        .approval_key(&waiting.turn_id)
+        .expect("the submitting client holds the turn's key")
+        .to_owned();
+    // The submitter goes away. Another connection attaches the session, as
+    // a reattaching user would, and as a process started by the agent could.
+    waiting.client.detach().unwrap();
+    let mut other = connect_when_ready(&waiting.socket);
+    other.attach(waiting.session_id.clone()).unwrap();
+    let answer = |client: &mut SessionClient, decision| {
+        client.approve(
+            waiting.session_id.clone(),
+            waiting.turn_id.clone(),
+            waiting.call_id.clone(),
+            decision,
+            interactive(),
+        )
+    };
+
+    let refused = answer(&mut other, ApprovalDecision::Approve).unwrap_err();
+    assert!(
+        refused.is::<xshell_session::ApprovalUnauthorized>(),
+        "{refused:#}"
+    );
+    assert!(is_waiting_for_approval(&mut other, &waiting.session_id));
+
+    // A wrong key is refused whatever the decision.
+    other.set_approval_key(waiting.turn_id.clone(), "0".repeat(key.len()));
+    for decision in [ApprovalDecision::Approve, ApprovalDecision::Deny] {
+        let refused = answer(&mut other, decision).unwrap_err();
+        assert!(
+            refused.is::<xshell_session::ApprovalUnauthorized>(),
+            "{refused:#}"
+        );
+    }
+    assert!(is_waiting_for_approval(&mut other, &waiting.session_id));
+
+    // The refusals did not use up the prompt: with the key, it is answered.
+    other.set_approval_key(waiting.turn_id.clone(), key);
+    answer(&mut other, ApprovalDecision::Approve).unwrap();
+    let results = finish_turn(&mut other, &waiting.session_id, waiting.after);
+    assert!(results.iter().any(|result| result.contains("approved")));
+    waiting.model_server.join().unwrap();
+}
+
+#[test]
+fn f27_a_client_without_the_key_can_deny_a_call() {
+    let mut waiting = turn_waiting_for_approval();
+    waiting.client.detach().unwrap();
+    let mut other = connect_when_ready(&waiting.socket);
+    other.attach(waiting.session_id.clone()).unwrap();
+    assert!(other.approval_key(&waiting.turn_id).is_none());
+    other
+        .approve(
+            waiting.session_id.clone(),
+            waiting.turn_id.clone(),
+            waiting.call_id.clone(),
+            ApprovalDecision::Deny,
+            interactive(),
+        )
+        .unwrap();
+    let results = finish_turn(&mut other, &waiting.session_id, waiting.after);
+    assert!(!results.iter().any(|result| result.contains("approved")));
+    waiting.model_server.join().unwrap();
+}
