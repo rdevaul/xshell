@@ -145,22 +145,40 @@ requested \"{requested}\" was not applied"
                             target,
                         } => {
                             print_approval_preview(&call, target.as_deref());
-                            print!("{tag}");
-                            match confirm_daemon_tool(
-                                &call,
-                                reason.unwrap_or(GateReason::ShellExecution),
-                                &mut controller,
-                            )? {
-                                ApprovalPromptOutcome::Decision(decision) => {
-                                    sessions.approve(
-                                        record.turn_id.clone(),
-                                        call.id.clone(),
-                                        decision,
-                                    )?;
-                                }
-                                ApprovalPromptOutcome::Focus(action) => {
-                                    renderer.finish(&mut stdout)?;
-                                    return Ok(DaemonTurnOutcome::Focus(action));
+                            // Asked again if the daemon refuses the answer:
+                            // a turn another client started can be denied or
+                            // ended from here, not approved (F27).
+                            loop {
+                                print!("{tag}");
+                                match confirm_daemon_tool(
+                                    &call,
+                                    reason.unwrap_or(GateReason::ShellExecution),
+                                    &mut controller,
+                                )? {
+                                    ApprovalPromptOutcome::Decision(decision) => {
+                                        match sessions.approve(
+                                            record.turn_id.clone(),
+                                            call.id.clone(),
+                                            decision,
+                                        ) {
+                                            Ok(()) => break,
+                                            Err(error)
+                                                if error
+                                                    .is::<xshell_session::ApprovalUnauthorized>(
+                                                    ) =>
+                                            {
+                                                eprintln!(
+                                                    "xshell: this turn was started by another \
+client, so it cannot be approved from here. Answer n to deny the call or q to end the turn."
+                                                );
+                                            }
+                                            Err(error) => return Err(error),
+                                        }
+                                    }
+                                    ApprovalPromptOutcome::Focus(action) => {
+                                        renderer.finish(&mut stdout)?;
+                                        return Ok(DaemonTurnOutcome::Focus(action));
+                                    }
                                 }
                             }
                         }

@@ -5,6 +5,7 @@ use crate::{
     ShellCompletionResult, TurnInput, ViewResource,
 };
 use anyhow::{Context, Result, bail};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -164,6 +165,10 @@ impl RemoteDaemonProbe {
     }
 }
 
+/// The most turns a client keeps approval keys for. A session runs one turn
+/// at a time, so this is far more than are ever live.
+const MAX_APPROVAL_KEYS: usize = 64;
+
 pub struct SessionClient {
     client_id: String,
     host_id: String,
@@ -171,6 +176,9 @@ pub struct SessionClient {
     user: String,
     /// The session protocol version agreed with the daemon.
     protocol_version: u32,
+    /// Approval keys of turns this client submitted or was handed, newest
+    /// last. They live only here, in memory.
+    approval_keys: VecDeque<(String, String)>,
     reader: BufReader<Box<dyn Read + Send>>,
     writer: Box<dyn Write + Send>,
     _transport: TransportGuard,
@@ -362,6 +370,7 @@ impl SessionClient {
             host_alias: String::new(),
             user: String::new(),
             protocol_version: SESSION_PROTOCOL_VERSION,
+            approval_keys: VecDeque::new(),
             reader: BufReader::new(reader),
             writer,
             _transport: transport,
@@ -511,7 +520,13 @@ impl SessionClient {
             policy,
         })?;
         match self.receive()? {
-            ServerResponse::Accepted { turn_id } => Ok(turn_id),
+            ServerResponse::Accepted {
+                turn_id,
+                approval_key,
+            } => {
+                self.set_approval_key(turn_id.clone(), approval_key);
+                Ok(turn_id)
+            }
             response => response_error("submit", response),
         }
     }
@@ -585,6 +600,10 @@ impl SessionClient {
         }
     }
 
+    /// Answer a waiting call. The turn's approval key is sent when this
+    /// client holds it. Without it the daemon accepts a denial but not an
+    /// approval, and the error is then [`crate::ApprovalUnauthorized`]; the
+    /// call is still waiting.
     pub fn approve(
         &mut self,
         session_id: String,
@@ -593,6 +612,7 @@ impl SessionClient {
         decision: ApprovalDecision,
         source: xshell_execution::ApprovalSource,
     ) -> Result<()> {
+        let approval_key = self.approval_key(&turn_id).map(str::to_owned);
         self.send(&ClientRequest::Approve {
             session_id,
             reply: ApprovalReply {
@@ -601,11 +621,35 @@ impl SessionClient {
                 decision,
                 source: Some(source),
             },
+            approval_key,
         })?;
         match self.receive()? {
             ServerResponse::ApprovalAccepted => Ok(()),
+            ServerResponse::Error { code, .. } if code == "approval_unauthorized" => {
+                Err(crate::ApprovalUnauthorized.into())
+            }
             response => response_error("approval", response),
         }
+    }
+
+    /// The approval key of `turn_id`, if this client submitted the turn or
+    /// was handed its key.
+    pub fn approval_key(&self, turn_id: &str) -> Option<&str> {
+        self.approval_keys
+            .iter()
+            .rev()
+            .find(|(turn, _)| turn == turn_id)
+            .map(|(_, key)| key.as_str())
+    }
+
+    /// Hand this client the approval key of a turn another process
+    /// submitted, so that it can approve that turn's calls.
+    pub fn set_approval_key(&mut self, turn_id: String, approval_key: String) {
+        self.approval_keys.retain(|(turn, _)| *turn != turn_id);
+        if self.approval_keys.len() == MAX_APPROVAL_KEYS {
+            self.approval_keys.pop_front();
+        }
+        self.approval_keys.push_back((turn_id, approval_key));
     }
 
     /// Where `turn_id` is: the session running it, and its durable record

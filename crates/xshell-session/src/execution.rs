@@ -136,6 +136,9 @@ struct ExecutionState {
 
 struct ActiveTurn {
     id: String,
+    /// SHA-256 of the key that approving this turn's calls takes. The key
+    /// itself went to the submitting client and is not kept.
+    approval_key_hash: [u8; 32],
     cancellation: CancellationFlag,
     /// Held for as long as the turn is active: releasing the turn releases
     /// its place in the daemon-wide budget, on every path.
@@ -334,7 +337,7 @@ create a session that asks for one"
         requested_approval: ApprovalPolicy,
         requested_limits: Option<TurnLimits>,
         overlay: Option<Policy>,
-    ) -> Result<String> {
+    ) -> Result<SubmittedTurn> {
         if !*self.inner.admission.lock_recover() {
             bail!("session execution is shutting down");
         }
@@ -368,6 +371,8 @@ on its model profile to attach images"
         }
         let execution = self.session(session_id);
         let turn_id = Uuid::new_v4().to_string();
+        // Two version-4 UUIDs: 244 random bits.
+        let approval_key = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let cancellation = CancellationFlag::default();
         {
             let mut state = execution.state.lock_recover();
@@ -388,6 +393,7 @@ on its model profile to attach images"
             state.pending_approvals.clear();
             state.active = Some(ActiveTurn {
                 id: turn_id.clone(),
+                approval_key_hash: approval_key_hash(&approval_key),
                 cancellation: cancellation.clone(),
                 _slot: slot,
             });
@@ -518,7 +524,10 @@ with `cd`",
         };
         self.inner.workers.lock_recover().push(worker);
         drop(admission);
-        Ok(turn_id)
+        Ok(SubmittedTurn {
+            turn_id,
+            approval_key,
+        })
     }
 
     pub fn stop_accepting_and_cancel(&self) {
@@ -581,11 +590,31 @@ with `cd`",
         )
     }
 
-    pub fn approve(&self, session_id: &str, reply: ApprovalReply) -> Result<()> {
+    /// Answer a waiting call. Approving takes the turn's approval key; a
+    /// reply that denies or ends the turn may come without one, since any
+    /// attached client may cancel. A wrong key is refused whatever the
+    /// decision. A refused reply leaves the call waiting.
+    pub fn approve(
+        &self,
+        session_id: &str,
+        reply: ApprovalReply,
+        approval_key: Option<&str>,
+    ) -> Result<()> {
         let execution = self.session(session_id);
         let mut state = execution.state.lock_recover();
-        if state.active.as_ref().map(|turn| turn.id.as_str()) != Some(reply.turn_id.as_str()) {
+        let Some(active) = state
+            .active
+            .as_ref()
+            .filter(|turn| turn.id == reply.turn_id)
+        else {
             bail!("turn is no longer active");
+        };
+        let authorized = match approval_key {
+            Some(key) => hashes_match(&approval_key_hash(key), &active.approval_key_hash),
+            None => reply.decision != ApprovalDecision::Approve,
+        };
+        if !authorized {
+            return Err(crate::ApprovalUnauthorized.into());
         }
         // The client says who answered. Its claim is checked before the
         // prompt is consumed, so a rejected reply leaves the call waiting.
@@ -1404,6 +1433,29 @@ fn record_turn_finished(
             None
         }
     }
+}
+
+/// What the submitting client gets back for a turn the daemon accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmittedTurn {
+    pub turn_id: String,
+    /// The key that approving this turn's calls takes. The daemon keeps
+    /// only its hash.
+    pub approval_key: String,
+}
+
+fn approval_key_hash(key: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(key.as_bytes()).into()
+}
+
+/// Compare two hashes without stopping at the first difference.
+fn hashes_match(presented: &[u8; 32], expected: &[u8; 32]) -> bool {
+    presented
+        .iter()
+        .zip(expected)
+        .fold(0_u8, |difference, (a, b)| difference | (a ^ b))
+        == 0
 }
 
 /// Check a client's account of who answered an approval prompt before the

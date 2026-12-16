@@ -179,6 +179,11 @@ enabled = {enabled}\nsocket = {socket:?}\nstate_directory = {state:?}\n{fabric_k
 
     /// `xshell SUBCOMMAND ARGS` with this fabric's configuration.
     fn job(&self, subcommand: &str, args: &[&str]) -> Output {
+        let child = self.job_command(subcommand, args).spawn().unwrap();
+        wait_with_timeout(child, Duration::from_secs(30))
+    }
+
+    fn job_command(&self, subcommand: &str, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_xshell"));
         command
             .env_clear()
@@ -190,7 +195,7 @@ enabled = {enabled}\nsocket = {socket:?}\nstate_directory = {state:?}\n{fabric_k
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        wait_with_timeout(command.spawn().unwrap(), Duration::from_secs(30))
+        command
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -1062,13 +1067,17 @@ fn f24_the_daemons_own_state_and_config_are_never_read() {
 
 /// Spawn `xshell run` with a pipe on descriptor 3 for approval decisions.
 fn spawn_with_channel(fabric: &Fabric, args: &[&str]) -> (Child, std::fs::File) {
+    spawn_command_with_channel(fabric.command(args))
+}
+
+/// Spawn `command` with a pipe on descriptor 3 for approval decisions.
+fn spawn_command_with_channel(mut command: Command) -> (Child, std::fs::File) {
     use std::os::fd::FromRawFd;
     use std::os::unix::process::CommandExt;
     let mut fds = [0; 2];
     // SAFETY: `fds` is a writable array of two descriptors, as pipe(2) needs.
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
     let (read_end, write_end) = (fds[0], fds[1]);
-    let mut command = fabric.command(args);
     command.args(["--approval-channel", "3"]);
     // SAFETY: the hook runs in the forked child before exec and calls only
     // dup2(2) and close(2), which are async-signal-safe.
@@ -1116,6 +1125,64 @@ fn the_approval_channel_answers_prompts() {
     assert_eq!(decided["decision"], "approve");
     assert_eq!(decided["source"], "approval_channel");
     assert!(marker.exists());
+}
+
+/// Start a detached turn that will ask to run `touch MARKER`, then follow it
+/// with `wait`, answering "approve" on the approval channel, with the
+/// turn's approval key if `with_key`. Returns the decision `wait` reported.
+fn approve_a_detached_turn(marker: &Path, with_key: bool) -> Value {
+    use std::io::BufRead;
+    let fabric = Fabric::new(&serve(vec![touch(marker), sse_text("done")]), true, true);
+    let started = fabric.run(&["--detach", "--output", "jsonl", "--session", "later", "go"]);
+    assert_eq!(started.status.code(), Some(0), "{started:?}");
+    let detached = events(&started)
+        .into_iter()
+        .find(|event| event["event"] == "detached")
+        .unwrap();
+    let key = detached["approval_key"].as_str().unwrap().to_owned();
+    assert_eq!(key.len(), 64, "{detached}");
+
+    let command = fabric.job_command("wait", &["--session", "later", "--output", "jsonl"]);
+    let (mut child, mut channel) = spawn_command_with_channel(command);
+    let stdout = child.stdout.take().unwrap();
+    let mut lines = Vec::new();
+    for line in std::io::BufReader::new(stdout).lines() {
+        let event: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        if event["event"] == "approval_needed" {
+            let mut reply = serde_json::json!({"call_id": event["call_id"], "decision": "approve"});
+            if with_key {
+                reply["approval_key"] = key.clone().into();
+            }
+            writeln!(channel, "{reply}").unwrap();
+        }
+        lines.push(event);
+    }
+    let output = wait_with_timeout(child, Duration::from_secs(30));
+    assert_eq!(output.status.code(), Some(0), "{output:?} {lines:?}");
+    lines
+        .into_iter()
+        .find(|event| event["event"] == "approval_decided")
+        .unwrap()
+}
+
+#[test]
+fn f27_wait_approves_a_detached_turn_with_its_key() {
+    let directory = TempDir::new().unwrap();
+    let marker = directory.path().join("approved");
+    let decided = approve_a_detached_turn(&marker, true);
+    assert_eq!(decided["decision"], "approve", "{decided}");
+    assert_eq!(decided["source"], "approval_channel", "{decided}");
+    assert!(marker.exists());
+}
+
+#[test]
+fn f27_wait_cannot_approve_a_detached_turn_without_its_key() {
+    let directory = TempDir::new().unwrap();
+    let marker = directory.path().join("approved");
+    let decided = approve_a_detached_turn(&marker, false);
+    assert_eq!(decided["decision"], "deny", "{decided}");
+    assert_eq!(decided["source"], "approval_key_missing", "{decided}");
+    assert!(!marker.exists());
 }
 
 #[test]

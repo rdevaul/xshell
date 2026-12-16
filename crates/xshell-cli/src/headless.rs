@@ -391,7 +391,13 @@ and keeps its persistence ({:?})",
 client answers them; use --approval auto or off to avoid that",
             );
         }
-        output.event(json!({"event": "detached"}));
+        // This process is about to exit, and the key to approve the turn's
+        // calls lives only in it. Hand it to the caller, who can give it to
+        // `wait` on the approval channel.
+        output.event(json!({
+            "event": "detached",
+            "approval_key": client.approval_key(&turn_id),
+        }));
         summary.outcome = Some(Outcome::Detached);
         output.result(&summary);
         return Ok(Outcome::Detached);
@@ -1005,21 +1011,42 @@ fn handle_execution(
             let Some((responder, interrupted)) = answering else {
                 return;
             };
-            let (decision, source) = responder.decide(&call.id, interrupted, output);
-            let approver = if source == "approval_channel" {
-                xshell_execution::ApprovalSource::new(xshell_execution::Approver::ApprovalChannel)
-            } else {
-                // Nobody usable answered; the reason code says why.
-                xshell_execution::ApprovalSource::new(xshell_execution::Approver::NoApprover)
-                    .with_detail(source)
+            let (mut decision, mut source) = responder.decide(&call.id, interrupted, output);
+            // A turn another process started is approved with the key that
+            // process was given (`run --detach` prints it).
+            if let Some(key) = responder.approval_key.take() {
+                client.set_approval_key(turn_id.to_owned(), key);
+            }
+            let mut send = |decision, source: &'static str| {
+                let approver = if source == "approval_channel" {
+                    xshell_execution::ApprovalSource::new(
+                        xshell_execution::Approver::ApprovalChannel,
+                    )
+                } else {
+                    // Nobody usable answered; the reason code says why.
+                    xshell_execution::ApprovalSource::new(xshell_execution::Approver::NoApprover)
+                        .with_detail(source)
+                };
+                client.approve(
+                    session_id.to_owned(),
+                    turn_id.to_owned(),
+                    call.id.clone(),
+                    decision,
+                    approver,
+                )
             };
-            let sent = client.approve(
-                session_id.to_owned(),
-                turn_id.to_owned(),
-                call.id.clone(),
-                decision,
-                approver,
-            );
+            let mut sent = send(decision, source);
+            if sent
+                .as_ref()
+                .is_err_and(|error| error.is::<xshell_session::ApprovalUnauthorized>())
+            {
+                output.warning(
+                    "this turn was started by another process, and the approval channel did not \
+give its approval_key; denied",
+                );
+                (decision, source) = (ApprovalDecision::Deny, "approval_key_missing");
+                sent = send(decision, source);
+            }
             if sent.is_err() {
                 return;
             }
@@ -1153,6 +1180,8 @@ fn handle_execution(
 pub struct Responder {
     channel: Option<BufReader<std::fs::File>>,
     closed: bool,
+    /// The `approval_key` of the last decision line that carried one.
+    approval_key: Option<String>,
 }
 
 impl Responder {
@@ -1177,6 +1206,7 @@ impl Responder {
         Ok(Self {
             channel,
             closed: false,
+            approval_key: None,
         })
     }
 
@@ -1232,6 +1262,9 @@ impl Responder {
                 reply["call_id"]
             ));
             return (ApprovalDecision::Deny, "approval_channel_mismatch");
+        }
+        if let Some(key) = reply["approval_key"].as_str() {
+            self.approval_key = Some(key.to_owned());
         }
         match reply["decision"].as_str() {
             Some("approve") => (ApprovalDecision::Approve, "approval_channel"),

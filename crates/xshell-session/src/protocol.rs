@@ -65,9 +65,15 @@ pub enum ClientRequest {
         after_sequence: u64,
         wait_ms: u64,
     },
+    /// Answer a call that is waiting for approval. Approving takes the
+    /// turn's `approval_key`, which the daemon gave to the client that
+    /// submitted the turn. Denying, or ending the turn, does not: any
+    /// attached client may already cancel.
     Approve {
         session_id: String,
         reply: ApprovalReply,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_key: Option<String>,
     },
     Cancel {
         session_id: String,
@@ -227,8 +233,12 @@ pub enum ServerResponse {
     Snapshot {
         session: SessionSnapshot,
     },
+    /// The turn was started. `approval_key` is a fresh secret for this turn,
+    /// sent only here: the daemon keeps a hash of it, and it must come back
+    /// with any approval of the turn's calls.
     Accepted {
         turn_id: String,
+        approval_key: String,
     },
     Events {
         batch: EventBatch,
@@ -318,7 +328,10 @@ mod tests {
             create(subagents()).since_protocol(),
             SUBAGENT_MODELS_PROTOCOL_VERSION
         );
-        const { assert!(SUBAGENT_MODELS_PROTOCOL_VERSION > MIN_SESSION_PROTOCOL_VERSION) };
+        // The minimum has since passed this version (F27 raised it to 40),
+        // so every peer now reads the field and the gate no longer refuses
+        // anything.
+        const { assert!(SUBAGENT_MODELS_PROTOCOL_VERSION <= MIN_SESSION_PROTOCOL_VERSION) };
     }
 
     use super::*;
