@@ -688,6 +688,11 @@ fn spawn_child(
     if let Some(terminal_type) = terminal_type {
         process.env("TERM", terminal_type);
     }
+    // The user typed this command, so it keeps this process's environment,
+    // except for provider credentials and xshell's own settings.
+    for name in xshell_platform::environment::withheld_from_user_commands() {
+        process.env_remove(name);
+    }
     // Command performs its stdio duplication before this callback. Creating a
     // new session and claiming fd 0 makes the PTY slave the controlling
     // terminal, so its line discipline delivers terminal-generated signals
@@ -1353,6 +1358,57 @@ mod tests {
         assert!(output.contains("got:hello"));
         assert!(output.contains("24 80"));
         assert!(output.contains(temporary.path().to_str().unwrap()));
+    }
+
+    /// Run in a child copy of this test binary, so the environment can be
+    /// set without changing this process's own.
+    #[test]
+    fn f27_an_interactive_command_gets_no_credential_or_xshell_setting() {
+        const CHILD: &str = "XSHELL_F27_PTY_CHILD";
+        if let Some(ran) = env::var_os(CHILD) {
+            xshell_platform::environment::protect_credential_variable("F27_PROVIDER_KEY");
+            let temporary = TempDir::new().unwrap();
+            let size = Winsize {
+                ws_row: 24,
+                ws_col: 80,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            let (master, mut child) =
+                spawn_child("env", temporary.path(), None, size, None).unwrap();
+            let mut output = String::new();
+            File::from(master)
+                .read_to_string(&mut output)
+                .unwrap_or_else(|error| {
+                    assert_eq!(error.raw_os_error(), Some(libc::EIO));
+                    0
+                });
+            assert!(child.wait().unwrap().success());
+            assert!(!output.contains("provider-secret-f27"), "{output}");
+            assert!(!output.contains("xshell-setting-f27"), "{output}");
+            assert!(output.contains("user-variable-f27"), "{output}");
+            assert!(output.contains("XSHELL_COLOR=never"), "{output}");
+            std::fs::write(ran, "ran").unwrap();
+            return;
+        }
+        let temporary = TempDir::new().unwrap();
+        let ran = temporary.path().join("ran");
+        let status = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::f27_an_interactive_command_gets_no_credential_or_xshell_setting",
+                "--nocapture",
+            ])
+            .env(CHILD, &ran)
+            .env("F27_PROVIDER_KEY", "provider-secret-f27")
+            .env("XSHELL_F27_SETTING", "xshell-setting-f27")
+            .env("F27_USER_VARIABLE", "user-variable-f27")
+            .env("XSHELL_COLOR", "never")
+            .stdin(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "the F27 probe failed: {status}");
+        assert!(ran.exists(), "the F27 probe did not run");
     }
 
     #[test]

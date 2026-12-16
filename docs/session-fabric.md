@@ -588,9 +588,20 @@ command's shell can still set variables from its own startup files (zsh reads
 (`AGENT_ENVIRONMENT_ALLOWLIST` in `xshell-execution`); making it configurable
 is a follow-up.
 
-Captured `$` commands are typed by the user, so they keep the daemon's
-environment and run as a login shell, except that the provider credential
-variables are removed from them too: the key is xshell's, not the command's.
+Captured `$` commands and interactive (PTY) commands are typed by the user,
+so they keep the daemon's environment and run as a login shell, with two
+exceptions. The provider credential variables are removed from them too: the
+key is xshell's, not the command's. So are xshell's own `XSHELL_*` settings,
+other than `XSHELL_COLOR` and `XSHELL_MARKDOWN`: they configure this xshell,
+not a program run under it.
+
+None of this keeps a value secret from a command. A command runs as the
+daemon's user and can read the environment the daemon was started with
+(`/proc/PID/environ` on Linux, `ps` on macOS), and a result it prints goes
+to the provider, the transcript and the audit log like any other. The rules
+above keep a key from being handed to every program by default. A secret
+that commands must not learn has to stay out of the daemon's environment,
+or the commands have to be confined ([shell sandbox](shell-sandbox.md)).
 
 ## Daemon budgets
 
