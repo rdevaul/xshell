@@ -276,6 +276,7 @@ mod tests {
             context_tokens: None,
             reserve_output_tokens: None,
             vision: false,
+            max_images: None,
             anthropic: Default::default(),
             subagents: None,
         }

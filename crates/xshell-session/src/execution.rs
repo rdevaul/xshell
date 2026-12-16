@@ -1331,6 +1331,7 @@ fn adapter_config(model: &ModelBinding, routes: &CredentialRoutes) -> AdapterCon
         api_key_env: model.api_key_env.clone(),
         api_key_command: routes.command(model),
         vision: model.vision,
+        max_images: model.max_images,
         anthropic: model.anthropic.clone(),
     }
 }

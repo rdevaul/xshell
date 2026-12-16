@@ -543,6 +543,11 @@ pub struct ModelBinding {
     /// placeholders. Absent in sessions saved before images.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vision: bool,
+    /// How many of the most recent images a request carries as images; the
+    /// earlier ones are sent as placeholders. Travels with the binding, as
+    /// the limit belongs to the endpoint. Absent: no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_images: Option<usize>,
     /// Settings for the Anthropic provider, from the client's profile.
     /// Absent for other providers and in sessions saved before them.
     #[serde(
@@ -926,6 +931,7 @@ mod tests {
             context_tokens: None,
             reserve_output_tokens: None,
             vision: false,
+            max_images: None,
             anthropic: Default::default(),
             subagents: None,
         }

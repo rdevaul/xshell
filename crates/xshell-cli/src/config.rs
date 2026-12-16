@@ -76,6 +76,11 @@ pub struct ModelProfile {
     /// conversation are sent as short text placeholders.
     #[serde(default)]
     pub vision: bool,
+    /// Send at most this many of the most recent images as images, for an
+    /// endpoint that limits images per request; earlier ones become text
+    /// placeholders naming them. Unset: no limit.
+    #[serde(default)]
+    pub max_images: Option<usize>,
     /// Anthropic only: the credential header, "x-api-key" or "bearer".
     #[serde(default)]
     pub auth: Option<String>,
@@ -219,6 +224,7 @@ impl ActiveModel {
             context_tokens: self.context_tokens,
             reserve_output_tokens: self.reserve_output_tokens,
             vision: self.vision,
+            max_images: self.max_images,
             anthropic: self.anthropic.clone(),
             subagents: None,
         }
@@ -248,6 +254,7 @@ impl ActiveModel {
             context_tokens: binding.context_tokens,
             reserve_output_tokens: binding.reserve_output_tokens,
             vision: binding.vision,
+            max_images: binding.max_images,
             anthropic: binding.anthropic,
             origin_host_id: None,
         })
@@ -279,6 +286,8 @@ pub struct ActiveModel {
     pub context_tokens: Option<usize>,
     pub reserve_output_tokens: Option<usize>,
     pub vision: bool,
+    /// See `ModelProfile::max_images`.
+    pub max_images: Option<usize>,
     /// Settings for the Anthropic provider; empty for the others.
     pub anthropic: AnthropicSettings,
     /// The host whose session supplied this binding, or `None` when it came
@@ -396,6 +405,7 @@ impl XshellConfig {
             context_tokens: selected.and_then(|profile| profile.context_tokens),
             reserve_output_tokens: selected.and_then(|profile| profile.reserve_output_tokens),
             vision: selected.is_some_and(|profile| profile.vision),
+            max_images: selected.and_then(|profile| profile.max_images),
             anthropic: selected
                 .filter(|profile| profile.provider == provider)
                 .map(ModelProfile::anthropic_settings)
@@ -426,6 +436,7 @@ impl XshellConfig {
             context_tokens: profile.context_tokens,
             reserve_output_tokens: profile.reserve_output_tokens,
             vision: profile.vision,
+            max_images: profile.max_images,
             anthropic: profile.anthropic_settings(),
             origin_host_id: None,
         })
@@ -711,6 +722,53 @@ api_key_env = "OPENROUTER_API_KEY"
                 })
                 .max_history_bytes,
             Some(1_000_000)
+        );
+    }
+
+    #[test]
+    fn image_limit_travels_with_the_binding() {
+        let config: XshellConfig = toml::from_str(
+            r#"
+            [models.local]
+            provider = "openai"
+            model = "local-vision"
+            base_url = "http://127.0.0.1:8899/v1"
+            vision = true
+            max_images = 4
+            [models.cloud]
+            provider = "openai"
+            model = "cloud-vision"
+            base_url = "https://example.com/v1"
+            vision = true
+            "#,
+        )
+        .unwrap();
+        let local = config.resolve_profile("local").unwrap();
+        assert_eq!(local.max_images, Some(4));
+        assert_eq!(config.resolve_profile("cloud").unwrap().max_images, None);
+        let binding = local.to_session_binding();
+        assert_eq!(binding.max_images, Some(4));
+        // Saved sessions without the field keep working, and an unset limit
+        // is not written.
+        let json = serde_json::to_value(&binding).unwrap();
+        assert_eq!(json["max_images"], 4);
+        let mut old = json.clone();
+        old.as_object_mut().unwrap().remove("max_images");
+        let restored: ModelBinding = serde_json::from_value(old).unwrap();
+        assert_eq!(restored.max_images, None);
+        let cloud = serde_json::to_value(
+            config
+                .resolve_profile("cloud")
+                .unwrap()
+                .to_session_binding(),
+        )
+        .unwrap();
+        assert!(cloud.get("max_images").is_none());
+        assert_eq!(
+            ActiveModel::from_session_binding(binding)
+                .unwrap()
+                .max_images,
+            Some(4)
         );
     }
 
@@ -1188,6 +1246,7 @@ model = "m"
             context_tokens: None,
             reserve_output_tokens: None,
             vision: false,
+            max_images: None,
             anthropic: Default::default(),
             origin_host_id: Some(host.into()),
         }

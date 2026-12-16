@@ -30,6 +30,7 @@ it can only be used through that host"
             .then(|| active.credential_command.clone())
             .flatten(),
         vision: active.vision,
+        max_images: active.max_images,
         anthropic: active.anthropic.clone(),
     })
 }
