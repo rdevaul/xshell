@@ -94,6 +94,7 @@ fn creation(name: &str, base_url: &str, cwd: &Path, tools: SessionTools) -> Sess
             vision: false,
             max_images: None,
             anthropic: Default::default(),
+            subagents: None,
         },
         cwd: cwd.into(),
         persistence: PersistenceMode::Daemon,

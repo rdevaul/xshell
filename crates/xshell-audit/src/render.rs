@@ -458,11 +458,20 @@ pub fn summary(event: &AuditEvent) -> String {
                 one_line(reason, 20)
             )
         }
-        AuditEvent::SubagentStarted { agent, task, tools } => format!(
-            "{}: {} [{} tool(s)]",
+        AuditEvent::SubagentStarted {
+            agent,
+            task,
+            tools,
+            model,
+        } => format!(
+            "{}: {} [{} tool(s){}]",
             one_line(agent, 40),
             one_line(task, 120),
-            tools.len()
+            tools.len(),
+            model
+                .as_deref()
+                .map(|model| format!(", model {}", one_line(model, 40)))
+                .unwrap_or_default()
         ),
         AuditEvent::SubagentFinished {
             agent,
@@ -918,6 +927,32 @@ pub fn event_detail(event: &FlowEvent<'_>, related: &[FlowEvent<'_>], style: &St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_subagent_record_names_its_model_only_when_it_has_its_own() {
+        let started = |model: Option<&str>| AuditEvent::SubagentStarted {
+            agent: "delegate-1".into(),
+            task: "read the notes".into(),
+            tools: vec!["read_file".into()],
+            model: model.map(str::to_owned),
+        };
+        assert_eq!(
+            summary(&started(None)),
+            "delegate-1: read the notes [1 tool(s)]"
+        );
+        assert_eq!(
+            summary(&started(Some("small"))),
+            "delegate-1: read the notes [1 tool(s), model small]"
+        );
+        // Without a model the record is written as before, so records from
+        // earlier formats hash unchanged.
+        let json = serde_json::to_value(started(None)).unwrap();
+        assert!(json.get("model").is_none(), "{json}");
+        assert_eq!(
+            serde_json::to_value(started(Some("small"))).unwrap()["model"],
+            "small"
+        );
+    }
 
     #[test]
     fn recorded_text_cannot_drive_the_terminal() {

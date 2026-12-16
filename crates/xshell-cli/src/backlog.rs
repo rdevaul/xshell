@@ -234,9 +234,18 @@ fn render_events<'a>(
                                 .trim_start()
                         )?;
                     }
-                    ExecutionEvent::SubagentStarted { agent, task, tools } => {
+                    ExecutionEvent::SubagentStarted {
+                        agent,
+                        task,
+                        tools,
+                        model,
+                    } => {
                         renderer.finish(&mut output)?;
-                        writeln!(output, "{}", format_subagent_started(agent, task, tools))?;
+                        writeln!(
+                            output,
+                            "{}",
+                            format_subagent_started(agent, task, tools, model.as_deref())
+                        )?;
                     }
                     ExecutionEvent::SubagentFinished {
                         agent,
@@ -405,6 +414,7 @@ mod tests {
                     agent: "delegate-1".into(),
                     task: "List the files.".into(),
                     tools: vec!["run_shell".into()],
+                    model: None,
                 },
             ),
             from_subagent(

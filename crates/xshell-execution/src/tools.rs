@@ -1886,12 +1886,14 @@ print $f $$; close $f; sleep 1000000' & sleep 1000000",
             assert!(!output.contains("daemon-secret-f18"), "{output}");
             assert!(output.contains("PATH="), "{output}");
             // A user-typed command keeps the daemon's environment but never
-            // the provider credential.
+            // the provider credential, nor xshell's own settings (F27).
             let direct = crate::run_direct_shell("env", &manifest_dir())
                 .await
                 .unwrap();
             assert!(!direct.stdout.contains("provider-secret-f18"));
             assert!(direct.stdout.contains("daemon-secret-f18"));
+            assert!(!direct.stdout.contains("xshell-setting-f27"));
+            assert!(direct.stdout.contains("XSHELL_COLOR=never"));
             std::fs::write(std::env::var_os(CHILD).unwrap(), "ran").unwrap();
             return;
         }
@@ -1905,7 +1907,9 @@ print $f $$; close $f; sleep 1000000' & sleep 1000000",
             ])
             .env(CHILD, &ran)
             .env("LC_XSHELL_F18_PROVIDER_KEY", "provider-secret-f18")
-            .env("XSHELL_F18_DAEMON_VARIABLE", "daemon-secret-f18")
+            .env("DAEMON_F18_VARIABLE", "daemon-secret-f18")
+            .env("XSHELL_F27_SETTING", "xshell-setting-f27")
+            .env("XSHELL_COLOR", "never")
             .stdin(Stdio::null())
             .status()
             .await

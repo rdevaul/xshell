@@ -25,6 +25,25 @@ therefore do not inherit the capability for the current audit session. Another
 process with socket access may open a distinct session, but it cannot append to
 an existing session by guessing its UUID.
 
+**Who is served, and how many.** Every user the socket admits can open
+sessions, so `xshell-auditd` bounds what one of them can take from the rest:
+
+- **Connections at once:** 512 in all (`--max-connections`) and 320 for one
+  user (`--max-connections-per-user`). `xshelld` holds one connection for each
+  session it hosts, 256 by default, so lower the per-user limit only with
+  `max_sessions`. A connection over a limit gets an error and is closed.
+- **Open deadline:** a new connection must send its open request within 10
+  seconds (`--open-timeout-ms`) or it is dropped. An open session may stay
+  quiet for as long as it likes.
+- **Users:** with `--allow-uid UID` (repeatable), only those users are served.
+  Without it, the socket's permissions decide. Use it when one account runs
+  `xshelld` and the socket's group is wider than that.
+- **What remains:** a user within these limits can still open sessions up to
+  its share and write records until the disk fills. Each log names the user
+  who opened it; it does not show that the opener was `xshelld`.
+- **Descriptors:** each open session uses two. Give the service a descriptor
+  limit above twice `--max-connections`.
+
 Compromise of the audit daemon, its signing account, root, or the kernel is
 outside the local protection boundary. Detecting rollback by a privileged
 administrator requires an independent witness.
@@ -421,6 +440,7 @@ it:
 | 13 | 12 | `usage` on `agent_response` |
 | 14 | 13 | `kind`, `tokens_before` and `tokens_after` on `history_compacted`, for a provider's compaction; `compactions` in `usage` |
 | 15 | 14 | `credential_refreshed` events: a model profile's credential command produced a new credential (`profile`, and `reason`: `initial`, `expired` or `rejected`) |
+| 16 | 15 | `model` on `subagent_started`: the model the subagent ran on, when it was not its parent's |
 
 Image records hold the hash, media type, dimensions, byte length, and label,
 never the image bytes. Upgrade and restart `xshell-auditd` together with

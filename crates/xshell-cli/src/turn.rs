@@ -224,12 +224,18 @@ requested \"{requested}\" was not applied"
                                 reason,
                             })?;
                         }
-                        ExecutionEvent::SubagentStarted { agent, task, tools } => {
-                            print_subagent_started(&agent, &task, &tools);
+                        ExecutionEvent::SubagentStarted {
+                            agent,
+                            task,
+                            tools,
+                            model,
+                        } => {
+                            print_subagent_started(&agent, &task, &tools, model.as_deref());
                             audit.append_execution(AuditEvent::SubagentStarted {
                                 agent,
                                 task,
                                 tools,
+                                model,
                             })?;
                         }
                         ExecutionEvent::SubagentFinished {
@@ -655,10 +661,19 @@ impl TurnObserver for LocalObserver<'_> {
             ExecutionEvent::CredentialRefreshed { profile, reason } => self
                 .audit
                 .append(AuditEvent::CredentialRefreshed { profile, reason }),
-            ExecutionEvent::SubagentStarted { agent, task, tools } => {
-                print_subagent_started(&agent, &task, &tools);
-                self.audit
-                    .append(AuditEvent::SubagentStarted { agent, task, tools })
+            ExecutionEvent::SubagentStarted {
+                agent,
+                task,
+                tools,
+                model,
+            } => {
+                print_subagent_started(&agent, &task, &tools, model.as_deref());
+                self.audit.append(AuditEvent::SubagentStarted {
+                    agent,
+                    task,
+                    tools,
+                    model,
+                })
             }
             ExecutionEvent::SubagentFinished {
                 agent,
@@ -760,19 +775,32 @@ pub(crate) fn agent_tag(agent: Option<&str>) -> String {
     })
 }
 
-pub(crate) fn print_subagent_started(agent: &str, task: &str, tools: &[String]) {
-    println!("\n{}", format_subagent_started(agent, task, tools));
+pub(crate) fn print_subagent_started(
+    agent: &str,
+    task: &str,
+    tools: &[String],
+    model: Option<&str>,
+) {
+    println!("\n{}", format_subagent_started(agent, task, tools, model));
 }
 
-pub(crate) fn format_subagent_started(agent: &str, task: &str, tools: &[String]) -> String {
+pub(crate) fn format_subagent_started(
+    agent: &str,
+    task: &str,
+    tools: &[String],
+    model: Option<&str>,
+) -> String {
     let tools = if tools.is_empty() {
         "no tools".to_owned()
     } else {
         escape_for_prompt(&tools.join(", "))
     };
+    let model = model
+        .map(|model| format!(", on {}", escape_for_prompt(model)))
+        .unwrap_or_default();
     // The task is model-written; escape it like a tool summary.
     format!(
-        "{}subagent started ({tools}): {}",
+        "{}subagent started ({tools}{model}): {}",
         agent_tag(Some(agent)),
         escape_for_prompt(task.lines().next().unwrap_or_default())
     )
@@ -985,7 +1013,7 @@ mod tests {
             format_auto_continue(hostile),
             format_subagent_finished("worker", hostile, None),
             format_subagent_finished("worker", hostile, Some(hostile)),
-            format_subagent_started("worker", "task", &[hostile.to_owned()]),
+            format_subagent_started("worker", "task", &[hostile.to_owned()], None),
         ];
         for notice in notices {
             assert!(!notice.contains(['\x1b', '\x07']), "{notice:?}");
