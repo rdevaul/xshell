@@ -681,7 +681,9 @@ parent's tool result; its transcript is not added to the session's history.
 Over the protocol, every event the subagent emits arrives wrapped in a
 `subagent` execution event naming it (`delegate-1`, …), between
 `subagent_started` and `subagent_finished`. Its tool-call ids carry the same
-scope (`delegate-1/<id>`). An approval it needs is an ordinary pending
+scope (`delegate-1/<id>`). A `/` in an id a model chose is written `%2F`
+(and `%` is written `%25`), so no agent can name a call inside another
+agent's scope. An approval it needs is an ordinary pending
 approval for the session, answered with the existing `approve` request using
 that scoped id, so whichever controller is attached to the parent session
 decides it. Answering `q` to a subagent's prompt aborts the whole turn. See
