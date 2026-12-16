@@ -928,6 +928,40 @@ mod tests {
     }
 
     #[test]
+    fn f29_terminating_a_job_that_floods_output_finishes() {
+        let temporary = TempDir::new().unwrap();
+        let coordinator = Arc::new(PtyCoordinator::default());
+        let ticket = coordinator
+            .start(
+                "session-a",
+                "yes".into(),
+                temporary.path(),
+                PtySize {
+                    rows: 24,
+                    columns: 80,
+                },
+                Some("xterm-256color".into()),
+            )
+            .unwrap();
+        let managed = coordinator.get(&ticket.pty_id).unwrap();
+        thread::sleep(Duration::from_millis(500));
+
+        let (done, finished) = std::sync::mpsc::channel();
+        let terminating = Arc::clone(&coordinator);
+        thread::spawn(move || {
+            let _ = done.send(terminating.terminate(&ticket.pty_id));
+        });
+        finished
+            .recv_timeout(Duration::from_secs(3))
+            .expect("terminating a flooding job did not finish")
+            .unwrap();
+
+        let state = managed.state.lock_recover();
+        assert_eq!(state.exit_status.as_deref(), Some("terminated"));
+        assert!(state.worker_finished);
+    }
+
+    #[test]
     fn stream_capture_budget_drops_bytes_but_keeps_offsets_faithful() {
         let mut capture = StreamCapture::new(TerminalStreamPolicy {
             max_bytes: Some(10),

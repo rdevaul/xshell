@@ -9,7 +9,7 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const RELAY_BUFFER_BYTES: usize = 16 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -273,7 +273,7 @@ impl RemotePtyProcess {
         }
         let (master, mut child) = spawn_child(command, cwd, None, size.into(), terminal_type)?;
         if let Err(error) = set_nonblocking(master.as_raw_fd()) {
-            terminate(&mut child);
+            terminate(&mut child, &master);
             return Err(error);
         }
         Ok(Self {
@@ -346,7 +346,7 @@ impl RemotePtyProcess {
     }
 
     pub fn terminate(&mut self) {
-        terminate(&mut self.child);
+        terminate(&mut self.child, &self.master);
         self.master_closed = true;
         if self.exit_status.is_none() {
             self.exit_status = Some("terminated".into());
@@ -656,7 +656,7 @@ pub fn run(command: &str, cwd: &Path) -> Result<ExitStatus> {
     let mut guard = match TerminalGuard::enter(terminal_fd, original) {
         Ok(guard) => guard,
         Err(error) => {
-            terminate(&mut child);
+            terminate(&mut child, &master);
             return Err(error);
         }
     };
@@ -811,7 +811,7 @@ fn relay(
     size: Winsize,
 ) -> Result<ExitStatus> {
     if let Err(error) = relay_bytes(master, terminal_fd, &mut output, size) {
-        terminate(&mut child);
+        terminate(&mut child, master);
         return Err(error);
     }
     child.wait().context("cannot wait for PTY command")
@@ -1054,7 +1054,21 @@ fn read_terminal_available(descriptor: RawFd, output: &mut [u8]) -> Result<usize
     Err(error).context("cannot read controller terminal")
 }
 
-fn terminate(child: &mut Child) {
+/// How long `terminate` waits for a killed command to be reaped.
+const TERMINATE_DEADLINE: Duration = Duration::from_secs(5);
+/// How long each wait for unread output lasts while `terminate` waits.
+const TERMINATE_POLL_MILLISECONDS: libc::c_int = 10;
+
+/// Kill the command's process group and reap the command.
+///
+/// A killed session leader does not finish exiting until the output its
+/// terminal still holds has been read: on macOS it waits in the kernel for
+/// that, so a blocking wait here never returned when nobody was reading
+/// (F29). The unread output is therefore read and discarded while waiting,
+/// and the wait is bounded. If the deadline passes, the command is left
+/// unreaped; closing the master, which every caller does next, lets it finish
+/// exiting.
+fn terminate(child: &mut Child, master: &OwnedFd) {
     let killed_group = i32::try_from(child.id()).is_ok_and(|pid| {
         // `spawn_child` calls setsid(), so the shell leader is also the PTY
         // process-group leader. Kill the group so a pager or pipeline cannot
@@ -1066,7 +1080,45 @@ fn terminate(child: &mut Child) {
     if !killed_group {
         let _ = child.kill();
     }
-    let _ = child.wait();
+    let deadline = Instant::now() + TERMINATE_DEADLINE;
+    loop {
+        match child.try_wait() {
+            Ok(None) => {}
+            Ok(Some(_)) | Err(_) => return,
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        discard_output(master.as_raw_fd(), TERMINATE_POLL_MILLISECONDS);
+    }
+}
+
+/// Wait up to `wait_milliseconds` for output on a PTY master, then read and
+/// discard what is there. When the descriptor has nothing more to give (the
+/// other side is closed, or it failed), sleep for the wait instead, so a
+/// caller's loop does not spin.
+fn discard_output(master: RawFd, wait_milliseconds: libc::c_int) {
+    let mut poll = libc::pollfd {
+        fd: master,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `poll` is one initialized `pollfd`, matching the count of 1.
+    let result = unsafe { libc::poll(&mut poll, 1, wait_milliseconds) };
+    if result == 0 {
+        return;
+    }
+    if result > 0 && poll.revents & libc::POLLIN != 0 {
+        let mut discarded = [0_u8; 4096];
+        // SAFETY: `discarded` is writable for the `discarded.len()` bytes passed; read(2)
+        // writes at most that many. poll reported input, so a blocking descriptor does not
+        // block here.
+        let count = unsafe { libc::read(master, discarded.as_mut_ptr().cast(), discarded.len()) };
+        if count > 0 {
+            return;
+        }
+    }
+    std::thread::sleep(Duration::from_millis(wait_milliseconds as u64));
 }
 
 struct TerminalGuard {
@@ -1448,6 +1500,42 @@ mod tests {
         assert!(output.contains("got:remote"));
         assert!(output.contains("30 100"));
         assert_eq!(status, "exit status: 0");
+    }
+
+    /// Terminate `process` on another thread and say whether that finished
+    /// within `deadline`.
+    fn terminates_within(mut process: RemotePtyProcess, deadline: Duration) -> bool {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            process.terminate();
+            let _ = done.send(());
+        });
+        finished.recv_timeout(deadline).is_ok()
+    }
+
+    #[test]
+    fn f29_a_job_with_unread_output_is_terminated_within_a_deadline() {
+        let temporary = TempDir::new().unwrap();
+        // Nothing reads the job's output, so the pseudoterminal's output queue
+        // fills and the job blocks in write.
+        // The last command leaves a writer outside the killed process group.
+        for command in [
+            "yes",
+            "yes & yes & wait",
+            "trap '' HUP; yes | cat",
+            "(set -m; yes &); sleep 60",
+        ] {
+            let process =
+                RemotePtyProcess::spawn(command, temporary.path(), PtySize::default(), None)
+                    .unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            // Shorter than `TERMINATE_DEADLINE`, so giving up on the wait
+            // does not pass for reaping the command.
+            assert!(
+                terminates_within(process, Duration::from_secs(3)),
+                "terminating {command:?} did not finish"
+            );
+        }
     }
 
     fn pty_cloexec(fd: RawFd) -> bool {
