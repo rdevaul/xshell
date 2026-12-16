@@ -13,6 +13,7 @@ use std::path::Path;
 pub mod ancestry;
 pub mod children;
 pub mod descriptors;
+pub mod environment;
 pub mod service;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

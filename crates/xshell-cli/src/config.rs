@@ -238,6 +238,7 @@ impl ActiveModel {
             vision: self.vision,
             max_images: self.max_images,
             anthropic: self.anthropic.clone(),
+            subagents: None,
         }
     }
 

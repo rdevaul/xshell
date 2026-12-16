@@ -278,6 +278,7 @@ mod tests {
             vision: false,
             max_images: None,
             anthropic: Default::default(),
+            subagents: None,
         }
     }
 
