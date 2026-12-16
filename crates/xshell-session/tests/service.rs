@@ -4522,6 +4522,7 @@ fn f30_adopted_orphans_are_reaped() {
                 context_tokens: None,
                 reserve_output_tokens: None,
                 vision: false,
+                max_images: None,
                 anthropic: Default::default(),
             },
             cwd: temporary.path().into(),
