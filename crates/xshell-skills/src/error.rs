@@ -25,6 +25,24 @@ pub enum SkillError {
     /// The directory does not match the manifest.
     #[error("skill directory: {0}")]
     Directory(String),
+    /// The skill store could not be read or changed, or refused a request.
+    #[error("skill store: {0}")]
+    Store(String),
+    /// No version of this skill is installed, or none is current.
+    #[error("skill {0} is not installed")]
+    NotInstalled(String),
+    /// The skill is signed by a key other than the one its name is pinned
+    /// to (§4.3).
+    #[error(
+        "skill {name} is pinned to the key {pinned}, which signed it first; this one is signed by {signer} \
+         ({fingerprint}). Install it with --replace-signer to trust {signer} for {name} from now on"
+    )]
+    PinMismatch {
+        name: String,
+        pinned: String,
+        signer: String,
+        fingerprint: String,
+    },
     /// The trusted-signers or revoked-keys file is malformed.
     #[error("{file} line {line}: {reason}")]
     TrustFile {
