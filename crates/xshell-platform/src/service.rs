@@ -83,6 +83,34 @@ impl ServiceDefinition {
         }
         arguments
     }
+
+    /// Refuse a definition that cannot be written into a unit file as it
+    /// stands. A unit file is read line by line, and a property list is XML,
+    /// so a control character in a path (a newline above all) would end the
+    /// value early and let the rest be read as further settings (F26).
+    /// Characters that can be escaped are escaped when the unit is rendered.
+    pub fn validate(&self) -> Result<(), String> {
+        let paths = [
+            ("the xshelld path", Some(&self.program)),
+            ("the configuration path", self.config.as_ref()),
+            ("the log directory", Some(&self.log_directory)),
+        ];
+        for (what, path) in paths {
+            let Some(path) = path else { continue };
+            let Some(text) = path.to_str() else {
+                return Err(format!(
+                    "{what} is not valid UTF-8, so it cannot be written into a service unit"
+                ));
+            };
+            if text.chars().any(char::is_control) {
+                return Err(format!(
+                    "{what} contains a control character, so it cannot be written into a \
+                     service unit: {text:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One command to hand to the platform service manager.
@@ -549,14 +577,20 @@ fn render_plist(definition: &ServiceDefinition) -> String {
 
 fn render_systemd_unit(definition: &ServiceDefinition) -> String {
     // systemd splits ExecStart on whitespace unless values are quoted, so quote
-    // every argument rather than hoping paths have no spaces in them.
+    // every argument rather than hoping paths have no spaces in them. Inside
+    // the quotes it still expands `%` specifiers and `$` variables, so those
+    // are doubled, which is how each is written literally (F26).
     let exec_start = definition
         .program_arguments()
         .iter()
         .map(|argument| {
             format!(
                 "\"{}\"",
-                argument.replace('\\', "\\\\").replace('"', "\\\"")
+                argument
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('%', "%%")
+                    .replace('$', "$$")
             )
         })
         .collect::<Vec<_>>()
@@ -649,6 +683,46 @@ mod tests {
     /// systemd splits `ExecStart` on whitespace and launchd plists are XML, so
     /// a home directory with a space or an ampersand in it must not corrupt the
     /// unit or inject an extra argument.
+    #[test]
+    fn f26_systemd_expansions_are_written_literally() {
+        let awkward = ServiceDefinition {
+            program: PathBuf::from("/opt/100%/xshelld"),
+            config: Some(PathBuf::from("/home/$USER/%h/config.toml")),
+            log_directory: PathBuf::from("/home/ada/logs"),
+        };
+        let unit = ServiceManager::Systemd.render_unit(&awkward);
+        assert!(
+            unit.contains(
+                r#"ExecStart="/opt/100%%/xshelld" "--config" "/home/$$USER/%%h/config.toml""#
+            ),
+            "{unit}"
+        );
+        assert!(awkward.validate().is_ok());
+    }
+
+    #[test]
+    fn f26_a_path_with_a_control_character_is_refused() {
+        let good = definition();
+        assert!(good.validate().is_ok());
+        for bad in [
+            "/opt/x\nExecStartPre=/bin/true",
+            "/opt/x\ry",
+            "/opt/\u{1b}[2J",
+            "/opt/x\ty",
+        ] {
+            for field in 0..3 {
+                let mut definition = definition();
+                match field {
+                    0 => definition.program = PathBuf::from(bad),
+                    1 => definition.config = Some(PathBuf::from(bad)),
+                    _ => definition.log_directory = PathBuf::from(bad),
+                }
+                let error = definition.validate().unwrap_err();
+                assert!(error.contains("control character"), "{error}");
+            }
+        }
+    }
+
     #[test]
     fn hostile_paths_cannot_break_out_of_a_rendered_unit() {
         let awkward = ServiceDefinition {

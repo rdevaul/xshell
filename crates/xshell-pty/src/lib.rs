@@ -257,6 +257,8 @@ pub fn discard_terminal_input(descriptor: RawFd) -> Result<()> {
 pub struct RemotePtyProcess {
     master: OwnedFd,
     child: Child,
+    /// Set when the command has been reaped: by `exchange`, with its exit
+    /// status, or by `terminate`.
     exit_status: Option<String>,
     master_closed: bool,
 }
@@ -304,7 +306,14 @@ impl RemotePtyProcess {
             &mut self.master_closed,
         )?;
         output.truncate(count);
-        if self.exit_status.is_none()
+        // The command is reaped only once its terminal has closed. Until
+        // then it stays unreaped even after it exits, which keeps its
+        // process id, and so the id of the group it leads, from being given
+        // to another process. `terminate` kills that group by id; were the
+        // command reaped here first, the kill could reach an unrelated
+        // group that had since been given the id (F26).
+        if self.master_closed
+            && self.exit_status.is_none()
             && let Some(status) = self
                 .child
                 .try_wait()
@@ -346,11 +355,15 @@ impl RemotePtyProcess {
     }
 
     pub fn terminate(&mut self) {
-        terminate(&mut self.child, &self.master);
         self.master_closed = true;
-        if self.exit_status.is_none() {
-            self.exit_status = Some("terminated".into());
+        // A status means the command was reaped, by `exchange` or by an
+        // earlier call. Its process id may belong to another process by
+        // now, so nothing is signalled (F26).
+        if self.exit_status.is_some() {
+            return;
         }
+        terminate(&mut self.child, &self.master);
+        self.exit_status = Some("terminated".into());
     }
 }
 
@@ -1511,6 +1524,72 @@ mod tests {
             let _ = done.send(());
         });
         finished.recv_timeout(deadline).is_ok()
+    }
+
+    /// Whether process `pid` exists, as a running process or an unreaped one.
+    fn process_exists(pid: u32) -> bool {
+        // SAFETY: kill(2) with signal 0 only checks for the process.
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+
+    #[test]
+    fn f26_a_command_is_not_reaped_while_its_terminal_is_open() {
+        let temporary = TempDir::new().unwrap();
+        // The shell exits at once and leaves a child holding the terminal.
+        // On Linux that keeps the terminal open. macOS takes the terminal
+        // from the child when the shell exits, so there it closes.
+        let mut process = RemotePtyProcess::spawn(
+            "trap '' HUP; sleep 30 & exit 3",
+            temporary.path(),
+            PtySize::default(),
+            None,
+        )
+        .unwrap();
+        let shell = process.child.id();
+        let (_, status) = drain_until(&mut process, Vec::new(), Duration::from_secs(1), |_| false);
+        // Either the terminal closed and the shell was reaped, or neither:
+        // an exited shell keeps its process id for as long as the terminal
+        // is open.
+        assert_eq!(status.is_none(), process_exists(shell), "{status:?}");
+        assert_eq!(status, process.exit_status);
+        if cfg!(target_os = "linux") {
+            assert_eq!(status, None);
+        }
+
+        process.terminate();
+        assert!(process.exit_status.is_some());
+        assert!(!process_exists(shell), "the shell was not reaped");
+        // A second call signals nothing: the id is no longer the shell's.
+        process.terminate();
+    }
+
+    #[test]
+    fn f26_terminating_a_running_command_reaps_it_once() {
+        let temporary = TempDir::new().unwrap();
+        let mut process =
+            RemotePtyProcess::spawn("sleep 30", temporary.path(), PtySize::default(), None)
+                .unwrap();
+        let shell = process.child.id();
+        let (_, status) = drain_until(&mut process, Vec::new(), Duration::from_millis(200), |_| {
+            false
+        });
+        assert_eq!(status, None);
+        assert!(process_exists(shell));
+        process.terminate();
+        assert_eq!(process.exit_status.as_deref(), Some("terminated"));
+        assert!(!process_exists(shell), "the command was not reaped");
+        process.terminate();
+        assert_eq!(process.exit_status.as_deref(), Some("terminated"));
+    }
+
+    #[test]
+    fn f26_a_finished_command_reports_its_status_once_its_terminal_closes() {
+        let temporary = TempDir::new().unwrap();
+        let mut process =
+            RemotePtyProcess::spawn("exit 3", temporary.path(), PtySize::default(), None).unwrap();
+        let (_, status) = drain_until(&mut process, Vec::new(), Duration::from_secs(5), |_| false);
+        assert_eq!(status.as_deref(), Some("exit status: 3"));
+        assert!(!process_exists(process.child.id()));
     }
 
     #[test]
