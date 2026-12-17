@@ -33,6 +33,19 @@ use xshell_platform::LockExt;
 use xshell_platform::service::{ServiceDefinition, ServiceManager, ServiceState, ServiceVerb};
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+/// Connections served at once. Each has a thread, so this also bounds the
+/// threads clients can make the daemon start.
+const MAX_CONNECTIONS: usize = 256;
+/// How many of those connections may come from processes the daemon itself
+/// started. Such a process is refused once it opens (F27), so it needs few;
+/// the limit keeps an agent's commands from taking every place.
+const MAX_DESCENDANT_CONNECTIONS: usize = 32;
+/// The longest PTY stream ticket.
+const MAX_TICKET_BYTES: usize = 128;
+/// How long a new connection has to send its open request.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a client has to finish a request once it has sent the first byte.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(1);
 const VIEW_TIMEOUT: Duration = Duration::from_secs(3);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -319,6 +332,7 @@ fn run(args: Args, tools: Arc<ToolRegistry>, context: Option<ContextSource>) -> 
 
     let shutdown = install_shutdown_handler()?;
     listener.set_nonblocking(true)?;
+    let connections = Arc::new(Connections::default());
 
     loop {
         if shutdown.try_recv().is_ok() {
@@ -337,14 +351,36 @@ fn run(args: Args, tools: Arc<ToolRegistry>, context: Option<ContextSource>) -> 
                     eprintln!("xshelld: {error:#}");
                     continue;
                 }
+                // A process the daemon started (an agent `run_shell` child, a
+                // `$` command, a terminal job, or anything they spawned) may
+                // never control the daemon, whatever it presents (F27). The
+                // daemon's own in-process connections are allowed.
+                //
+                // Fail closed: a peer whose process cannot be identified is
+                // treated as one of the daemon's own descendants. No process
+                // has pid 0; the kernel reports it for a peer it cannot name.
+                let own_pid = std::process::id();
+                let peer_is_descendant = xshell_platform::peer_pid(&stream).map_or(true, |pid| {
+                    pid == 0 || (pid != own_pid && xshell_platform::is_descendant_of(pid, own_pid))
+                });
+                let Some(place) = connections.admit(peer_is_descendant) else {
+                    refuse_connection(stream);
+                    continue;
+                };
                 let registry = Arc::clone(&registry);
                 let execution = execution.clone();
                 let ptys = ptys.clone();
                 let control_token = Arc::clone(&control_token);
                 thread::spawn(move || {
-                    if let Err(error) =
-                        handle_client(stream, registry, execution, ptys, &control_token)
-                    {
+                    let _place = place;
+                    if let Err(error) = handle_client(
+                        stream,
+                        registry,
+                        execution,
+                        ptys,
+                        &control_token,
+                        peer_is_descendant,
+                    ) {
                         eprintln!("xshelld client error: {error:#}");
                     }
                 });
@@ -792,11 +828,15 @@ fn serve_pty_stdio(socket: &Path) -> Result<()> {
     let mut client_writer = stdout.lock();
 
     let mut ticket = String::new();
+    // Bounded: a ticket is at most 128 bytes, and what feeds this is whatever
+    // the other end of an ssh connection sends (F26).
     client_reader
+        .by_ref()
+        .take(MAX_TICKET_BYTES as u64 + 2)
         .read_line(&mut ticket)
         .context("cannot read PTY stream ticket")?;
     let ticket = ticket.trim_end_matches(['\r', '\n']);
-    if ticket.is_empty() || ticket.len() > 128 {
+    if ticket.is_empty() || ticket.len() > MAX_TICKET_BYTES {
         bail!("invalid PTY stream ticket");
     }
     // A PTY stream is claimed on an authenticated connection only (F27).
@@ -937,21 +977,11 @@ fn handle_client(
     execution: ExecutionCoordinator,
     ptys: PtyCoordinator,
     control_token: &str,
+    peer_is_descendant: bool,
 ) -> Result<()> {
-    // A process the daemon started (an agent `run_shell` child, a `$`
-    // command, a terminal job, or anything they spawned) may never control
-    // the daemon, whatever it presents (F27). The daemon's own in-process
-    // connections are allowed.
-    let own_pid = std::process::id();
-    // Fail closed: a peer whose process cannot be identified is treated as
-    // one of the daemon's own descendants (F27). No process has pid 0; the
-    // kernel reports it for a peer it cannot name.
-    let peer_is_descendant = xshell_platform::peer_pid(&stream).map_or(true, |pid| {
-        pid == 0 || (pid != own_pid && xshell_platform::is_descendant_of(pid, own_pid))
-    });
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
-    let Some(line) = read_request_line(&mut reader)? else {
+    let Some(line) = read_client_request(&mut reader, Some(OPEN_TIMEOUT))? else {
         return Ok(());
     };
     let request: ClientRequest = serde_json::from_str(&line).context("invalid open request")?;
@@ -1034,7 +1064,7 @@ fn handle_client(
 
     let mut attached_session: Option<String> = None;
     let result = loop {
-        let line = match read_request_line(&mut reader) {
+        let line = match read_client_request(&mut reader, None) {
             Ok(line) => line,
             Err(error) => break Err(error),
         };
@@ -1639,6 +1669,145 @@ fn detach_session(
     registry.lock_recover().detach(client_id, session_id)
 }
 
+/// The connections being served, counted so that they can be limited.
+#[derive(Default)]
+struct Connections {
+    /// All connections, and those from the daemon's own descendants.
+    served: Mutex<(usize, usize)>,
+}
+
+/// One connection's place. Dropping it gives the place back.
+struct ConnectionPlace {
+    connections: Arc<Connections>,
+    descendant: bool,
+}
+
+impl Connections {
+    /// A place for one more connection, or `None` when its limit is reached.
+    fn admit(self: &Arc<Self>, descendant: bool) -> Option<ConnectionPlace> {
+        let mut served = self.served.lock_recover();
+        if served.0 >= MAX_CONNECTIONS || (descendant && served.1 >= MAX_DESCENDANT_CONNECTIONS) {
+            return None;
+        }
+        served.0 += 1;
+        served.1 += usize::from(descendant);
+        Some(ConnectionPlace {
+            connections: Arc::clone(self),
+            descendant,
+        })
+    }
+}
+
+impl Drop for ConnectionPlace {
+    fn drop(&mut self) {
+        let mut served = self.connections.served.lock_recover();
+        served.0 -= 1;
+        served.1 -= usize::from(self.descendant);
+    }
+}
+
+/// Tell a client there is no place for it, without waiting on it.
+fn refuse_connection(mut stream: UnixStream) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let _ = send_error(
+        &mut stream,
+        "busy",
+        "this session host is serving as many connections as it allows; close a client \
+         and try again",
+    );
+}
+
+/// Read one request from a client connection.
+///
+/// `first_byte` bounds the wait for the request to begin; `None` waits for as
+/// long as the client stays connected, which is how an idle client looks.
+/// Once a request has begun it must be complete within `REQUEST_TIMEOUT`, so a
+/// client cannot hold a thread and a growing buffer with a request it never
+/// finishes (F26). The socket is left without a read timeout.
+fn read_client_request(
+    reader: &mut BufReader<UnixStream>,
+    first_byte: Option<Duration>,
+) -> Result<Option<String>> {
+    let read = read_client_request_bytes(reader, first_byte, REQUEST_TIMEOUT);
+    // As below, this fails only for a socket whose client has gone.
+    let _ = reader.get_ref().set_read_timeout(None);
+    let Some(bytes) = read? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        String::from_utf8(bytes).context("session request is not UTF-8")?,
+    ))
+}
+
+fn read_client_request_bytes(
+    reader: &mut BufReader<UnixStream>,
+    first_byte: Option<Duration>,
+    request_timeout: Duration,
+) -> Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    let mut wait = first_byte;
+    let mut deadline = first_byte.map(|wait| Instant::now() + wait);
+    loop {
+        // macOS refuses this for a socket whose other end has closed. The
+        // read below then reports the end of the connection, so the refusal
+        // is not an error of its own. The waits passed are never zero, which
+        // is the other case that is refused.
+        let _ = reader.get_ref().set_read_timeout(wait);
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if bytes.is_empty() {
+                    bail!("the client sent no request in time");
+                }
+                bail!(
+                    "the client did not finish a request within {} seconds",
+                    request_timeout.as_secs()
+                );
+            }
+            Err(error) => return Err(error).context("cannot read a session request"),
+        };
+        if available.is_empty() {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            bail!("session request exceeds {MAX_REQUEST_BYTES} bytes");
+        }
+        if bytes.is_empty() {
+            // The request has begun: from here it is on the request clock.
+            deadline = Some(Instant::now() + request_timeout);
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let taken = newline.map_or(available.len(), |newline| newline + 1);
+        if bytes.len() + taken > MAX_REQUEST_BYTES + 1 {
+            bail!("session request exceeds {MAX_REQUEST_BYTES} bytes");
+        }
+        bytes.extend_from_slice(&available[..taken]);
+        reader.consume(taken);
+        if newline.is_some() {
+            if bytes.len() > MAX_REQUEST_BYTES {
+                bail!("session request exceeds {MAX_REQUEST_BYTES} bytes");
+            }
+            return Ok(Some(bytes));
+        }
+        let remaining = deadline
+            .expect("set when the request began")
+            .saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!(
+                "the client did not finish a request within {} seconds",
+                request_timeout.as_secs()
+            );
+        }
+        wait = Some(remaining);
+    }
+}
+
 fn read_request_line(reader: &mut impl BufRead) -> Result<Option<String>> {
     let mut bytes = Vec::new();
     let count = reader
@@ -1843,6 +2012,92 @@ fn system_user() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Read one request from `reader` with a short request clock.
+    fn read_bytes(
+        reader: &mut BufReader<UnixStream>,
+        first_byte: Option<Duration>,
+    ) -> Result<Option<Vec<u8>>> {
+        read_client_request_bytes(reader, first_byte, Duration::from_millis(300))
+    }
+
+    #[test]
+    fn f26_a_request_must_be_finished_once_it_has_begun() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(server);
+
+        // Two requests sent together are read one at a time.
+        client.write_all(b"one\ntwo\n").unwrap();
+        assert_eq!(read_bytes(&mut reader, None).unwrap().unwrap(), b"one\n");
+        assert_eq!(read_bytes(&mut reader, None).unwrap().unwrap(), b"two\n");
+
+        // An idle client is not on the clock: a request that begins later
+        // than the request timeout is still read.
+        let late = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(600));
+            client.write_all(b"late\n").unwrap();
+            client
+        });
+        assert_eq!(read_bytes(&mut reader, None).unwrap().unwrap(), b"late\n");
+        let mut client = late.join().unwrap();
+
+        // A request sent a byte at a time gets the whole timeout, not a new
+        // one for every byte.
+        let dripping = thread::spawn(move || {
+            for _ in 0..40 {
+                if client.write_all(b"x").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let started = Instant::now();
+        let error = read_bytes(&mut reader, None).unwrap_err();
+        assert!(
+            error.to_string().contains("did not finish a request"),
+            "{error:#}"
+        );
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        drop(reader);
+        dripping.join().unwrap();
+    }
+
+    #[test]
+    fn f26_a_new_connection_must_send_its_request_in_time() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(server);
+        let started = Instant::now();
+        let error = read_bytes(&mut reader, Some(Duration::from_millis(200))).unwrap_err();
+        assert!(error.to_string().contains("sent no request"), "{error:#}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // A client that closes has sent nothing, which is not an error.
+        drop(client);
+        assert!(
+            read_bytes(&mut reader, Some(Duration::from_millis(200)))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn f26_connections_are_limited_and_places_are_returned() {
+        let connections = Arc::new(Connections::default());
+        let mut descendants = (0..MAX_DESCENDANT_CONNECTIONS)
+            .map(|_| connections.admit(true).unwrap())
+            .collect::<Vec<_>>();
+        // Descendants have a limit of their own, which leaves places for
+        // the user's clients.
+        assert!(connections.admit(true).is_none());
+        let others = (MAX_DESCENDANT_CONNECTIONS..MAX_CONNECTIONS)
+            .map(|_| connections.admit(false).unwrap())
+            .collect::<Vec<_>>();
+        assert!(connections.admit(false).is_none());
+        descendants.pop();
+        assert!(connections.admit(true).is_some());
+        drop(others);
+        drop(descendants);
+        assert_eq!(*connections.served.lock_recover(), (0, 0));
+    }
 
     #[test]
     fn f33_a_socket_is_claimed_by_one_daemon_at_a_time() {
