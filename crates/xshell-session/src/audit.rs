@@ -427,6 +427,9 @@ pub fn audit_policy(policy: &xshell_execution::Policy) -> Option<xshell_audit::A
 }
 
 /// The audit `TurnStarted` record: the authority an agent turn runs under.
+// Each argument is one fact the record states; a struct would only name them
+// twice.
+#[allow(clippy::too_many_arguments)]
 pub fn audit_turn_started(
     turn_id: &str,
     approval: xshell_execution::ApprovalPolicy,
@@ -435,6 +438,7 @@ pub fn audit_turn_started(
     requested_limits: Option<&xshell_execution::TurnLimits>,
     rules: &xshell_execution::ApprovalRules,
     tools: &xshell_execution::ToolSet,
+    skills: &[crate::SessionSkill],
 ) -> xshell_audit::AuditEvent {
     fn encode(value: impl serde::Serialize) -> serde_json::Value {
         serde_json::to_value(value).expect("approval modes and turn limits always serialize")
@@ -453,6 +457,17 @@ pub fn audit_turn_started(
         overlay_policy: rules.overlay.as_ref().and_then(audit_policy).map(Box::new),
         provided_tools: audit_provided_tools(tools.registry()).map(Box::new),
         offered_tools: (!tools.is_complete()).then(|| tools.names()),
+        skills: (!skills.is_empty()).then(|| {
+            skills
+                .iter()
+                .map(|skill| xshell_audit::AuditSkill {
+                    name: skill.name.clone(),
+                    version: skill.version.clone(),
+                    manifest_sha256: skill.manifest_sha256.clone(),
+                    signer: skill.signer.clone(),
+                })
+                .collect()
+        }),
     }
 }
 
@@ -787,6 +802,43 @@ mod tests {
     }
 
     #[test]
+    fn turn_records_name_the_session_s_skills_only_when_it_has_some() {
+        let rules = xshell_execution::ApprovalRules::default();
+        let limits = xshell_execution::TurnLimits::default();
+        let started = |skills: &[crate::SessionSkill]| {
+            serde_json::to_value(audit_turn_started(
+                "t1",
+                xshell_execution::ApprovalPolicy::Ask,
+                None,
+                &limits,
+                None,
+                &rules,
+                &xshell_execution::ToolSet::all(),
+                skills,
+            ))
+            .unwrap()
+        };
+        assert!(started(&[]).get("skills").is_none());
+        let skill = crate::SessionSkill {
+            name: "yapcad".into(),
+            version: "1.4.0".into(),
+            manifest_sha256: "ab".repeat(32),
+            signer: "alice@example.com".into(),
+            description: "Parametric parts.".into(),
+            scripts: vec!["scripts/export.py".into()],
+        };
+        assert_eq!(
+            started(&[skill])["skills"],
+            serde_json::json!([{
+                "name": "yapcad",
+                "version": "1.4.0",
+                "manifest_sha256": "ab".repeat(32),
+                "signer": "alice@example.com",
+            }])
+        );
+    }
+
+    #[test]
     fn turn_records_name_provided_tools_only_when_there_are_some() {
         let rules = xshell_execution::ApprovalRules::default();
         let limits = xshell_execution::TurnLimits::default();
@@ -799,6 +851,7 @@ mod tests {
                 None,
                 &rules,
                 tools,
+                &[],
             ))
             .unwrap()
         };

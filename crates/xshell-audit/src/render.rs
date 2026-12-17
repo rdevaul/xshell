@@ -313,6 +313,7 @@ pub fn summary(event: &AuditEvent) -> String {
             base_policy,
             overlay_policy,
             offered_tools,
+            skills,
             ..
         } => {
             let mut text = format!(
@@ -331,6 +332,19 @@ pub fn summary(event: &AuditEvent) -> String {
             }
             if let Some(tools) = offered_tools {
                 let _ = write!(text, " offered {} tool(s)", tools.len());
+            }
+            if let Some(skills) = skills {
+                let names: Vec<String> = skills
+                    .iter()
+                    .map(|skill| {
+                        format!(
+                            "{} {}",
+                            one_line(&skill.name, 64),
+                            short(&skill.manifest_sha256)
+                        )
+                    })
+                    .collect();
+                let _ = write!(text, " skills {}", names.join(", "));
             }
             text
         }

@@ -235,6 +235,17 @@ fn run(args: Args, tools: Arc<ToolRegistry>, context: Option<ContextSource>) -> 
     let mut registry = SessionRegistry::load(state_directory.clone(), host_id, host_alias, user)?;
     registry.set_max_sessions(config.max_sessions);
     let registry = Arc::new(Mutex::new(registry));
+    // `skill_read` is the daemon's own tool, offered only to sessions that
+    // have skills (docs/signed-skills.md §6.3).
+    let tools = match &skills {
+        Some(skills) => tools
+            .with_provider(Arc::new(crate::skills::SkillReadProvider::new(
+                Arc::clone(skills),
+                Arc::clone(&registry),
+            )))
+            .context("cannot add skill_read to this daemon's tools")?,
+        None => tools,
+    };
     let audit = DaemonAudit::from_config(&audit_config)?;
     let (rules, warnings) = config.approval_policy()?;
     for warning in warnings {
@@ -1288,7 +1299,10 @@ fn process_request(
             creation.cwd = xshell_execution::validate_working_directory(&creation.cwd)?;
             creation.shell = execution.resolve_shell(&creation.shell, &creation.cwd)?;
             execution.check_model_binding(&creation.model)?;
-            let session = registry.lock_recover().create(client_id, creation)?;
+            let skills = execution.resolve_skills(&creation)?;
+            let session = registry
+                .lock_recover()
+                .create_with_skills(client_id, creation, skills)?;
             if let Some(previous) = attached_session.take() {
                 detach_session(registry, execution, ptys, client_id, &previous)?;
             }

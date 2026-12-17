@@ -90,6 +90,7 @@ impl SessionRuntime {
                 history: history.to_vec(),
                 tools: Default::default(),
                 shell: Default::default(),
+                skills: Vec::new(),
             })?
         };
         let active = Some(snapshot.descriptor.clone());
@@ -280,6 +281,7 @@ impl SessionRuntime {
                 history: vec![ChatMessage::system(system_prompt)],
                 tools: Default::default(),
                 shell: Default::default(),
+                skills: Vec::new(),
             })?
         };
 
@@ -422,6 +424,7 @@ session's interactive process is running; stop it first"
             history,
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })?;
         if let Some(previous) = previous {
             self.navigation_history.push(previous);
@@ -451,6 +454,7 @@ session's interactive process is running; stop it first"
             visibility: Visibility::Fabric,
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })?;
         self.navigation_history.push(previous);
         self.active = Some(created.descriptor.clone());
@@ -1135,6 +1139,7 @@ mod tests {
                     last_active_at_unix_ms: 0,
                     tools: Default::default(),
                     shell: Default::default(),
+                    skills: Vec::new(),
                 },
                 history,
             }

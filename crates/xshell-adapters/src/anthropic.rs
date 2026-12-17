@@ -50,6 +50,10 @@ const MAX_RETRY_WAIT: Duration = Duration::from_secs(120);
 
 /// The beta header and context edit for compaction at a token threshold.
 const COMPACT_BETA: &str = "compact-2026-01-12";
+
+/// The beta header that lets a request say what to do with a replayed
+/// thinking block whose conversation has changed.
+const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 const COMPACT_EDIT: &str = "compact_20260112";
 /// The API's default trigger, and the smallest it accepts.
 pub const DEFAULT_COMPACT_AT_TOKENS: u64 = 150_000;
@@ -433,6 +437,19 @@ impl AnthropicAdapter {
                 None => body["system"] = json!([block]),
             }
         }
+        // A thinking block is bound to the conversation before it: the system
+        // prompt, the tools and the earlier messages. xshell's history does
+        // change under it: the turn context is rebuilt every turn (a client's
+        // memory, say), and compaction and the history budget drop old
+        // turns. Such a block is dropped rather than failing the request; the
+        // model only loses that earlier reasoning.
+        if self.options.send_betas && replays_thinking(&body) {
+            if body.get("thinking").is_none() {
+                // Replayed thinking means the model was thinking already.
+                body["thinking"] = json!({"type": "adaptive"});
+            }
+            body["thinking"]["block_binding"] = json!({"prefix_mismatch_behavior": "drop_block"});
+        }
         if let Some(compaction) = &self.options.compaction {
             let mut edit = json!({
                 "type": COMPACT_EDIT,
@@ -464,6 +481,11 @@ impl AnthropicAdapter {
         let needs_compact = self.options.compaction.is_some() || replays_compaction(body);
         if needs_compact && !betas.iter().any(|beta| beta == COMPACT_BETA) {
             betas.push(COMPACT_BETA.to_owned());
+        }
+        if body["thinking"].get("block_binding").is_some()
+            && !betas.iter().any(|beta| beta == THINKING_BINDING_BETA)
+        {
+            betas.push(THINKING_BINDING_BETA.to_owned());
         }
         betas
     }
@@ -712,6 +734,22 @@ fn latest_compaction_summarized(messages: &[ChatMessage]) -> Option<bool> {
 }
 
 /// Whether a request body sends a compaction block.
+/// Whether `body` sends back a thinking block of an earlier response.
+fn replays_thinking(body: &Value) -> bool {
+    body["messages"].as_array().is_some_and(|messages| {
+        messages.iter().any(|message| {
+            message["content"].as_array().is_some_and(|blocks| {
+                blocks.iter().any(|block| {
+                    matches!(
+                        block["type"].as_str(),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                })
+            })
+        })
+    })
+}
+
 fn replays_compaction(body: &Value) -> bool {
     body["messages"].as_array().is_some_and(|messages| {
         messages.iter().any(|message| {
@@ -2694,6 +2732,60 @@ mod tests {
                 {"type": "text", "text": "continuing"},
             ]),
         }))
+    }
+
+    fn thinking_assistant() -> ChatMessage {
+        ChatMessage::assistant("answer").with_provider_blocks(Some(ProviderBlocks {
+            provider: "anthropic".into(),
+            model: "m".into(),
+            blocks: json!([
+                {"type": "thinking", "thinking": "", "signature": "c2lnLTE="},
+                {"type": "text", "text": "answer"},
+            ]),
+        }))
+    }
+
+    #[test]
+    fn replayed_thinking_is_dropped_rather_than_refused_when_the_conversation_changed() {
+        let history = vec![
+            ChatMessage::user("first"),
+            thinking_assistant(),
+            ChatMessage::user("second"),
+        ];
+        let plain = AnthropicAdapter::new("https://api.anthropic.com", "m", None);
+        let body = plain.body(&ChatRequest::new(history.clone(), Vec::new()));
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
+        );
+        assert_eq!(plain.betas(&body), vec![THINKING_BINDING_BETA.to_owned()]);
+
+        // A configured display is kept.
+        let shown = AnthropicAdapter::new("https://api.anthropic.com", "m", None).with_options(
+            AnthropicOptions {
+                thinking_display: Some("summarized".into()),
+                ..AnthropicOptions::default()
+            },
+        );
+        let body = shown.body(&ChatRequest::new(history.clone(), Vec::new()));
+        assert_eq!(body["thinking"]["display"], "summarized");
+        assert_eq!(
+            body["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+            "drop_block"
+        );
+
+        // Nothing to bind on a first turn, and nothing without beta headers.
+        let first = plain.body(&ChatRequest::new(vec![ChatMessage::user("hi")], Vec::new()));
+        assert!(first.get("thinking").is_none());
+        assert!(plain.betas(&first).is_empty());
+        let quiet = AnthropicAdapter::new("https://api.anthropic.com", "m", None).with_options(
+            AnthropicOptions {
+                send_betas: false,
+                ..AnthropicOptions::default()
+            },
+        );
+        let body = quiet.body(&ChatRequest::new(history, Vec::new()));
+        assert!(body.get("thinking").is_none());
     }
 
     #[test]

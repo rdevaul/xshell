@@ -362,6 +362,15 @@ fn a_stored_file_that_changed_is_refused_when_it_is_loaded() {
     assert!(stored.read_file("SKILL.md").is_ok());
     assert!(f.store.current("yapcad", trust.get()).is_err());
 
+    // Opened for reading, the skill's other files are still served, and the
+    // changed one is refused as it is read.
+    let opened = f
+        .store
+        .open_version("yapcad", &installed.manifest_sha256, trust.get())
+        .unwrap();
+    assert_eq!(opened.read_file("SKILL.md").unwrap(), b"# yapCAD 1.0\n");
+    assert!(opened.read_file("references/api.md").is_err());
+
     let checked = f.store.verify(None, trust.get()).unwrap();
     assert_eq!(checked.len(), 1);
     assert_eq!(checked[0].manifest_sha256, installed.manifest_sha256);
@@ -414,6 +423,11 @@ fn a_revoked_signer_s_skills_are_listed_as_such_and_cannot_be_loaded() {
     assert!(status.contains("revoked"), "{status}");
     assert!(matches!(
         f.store.current("yapcad", revoked.get()),
+        Err(SkillError::RevokedKey { .. })
+    ));
+    let hash = &listed[0].manifest_sha256;
+    assert!(matches!(
+        f.store.open_version("yapcad", hash, revoked.get()),
         Err(SkillError::RevokedKey { .. })
     ));
     let checked = f.store.verify(Some("yapcad"), revoked.get()).unwrap();

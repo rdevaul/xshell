@@ -205,6 +205,10 @@ impl ClientRequest {
     /// version when the request sets it.
     pub fn since_protocol(&self) -> u32 {
         match self {
+            // An older daemon would create the session without its skills.
+            Self::Create { session } if !session.skills.is_empty() => {
+                crate::SKILLS_PROTOCOL_VERSION
+            }
             Self::SkillInspect { .. }
             | Self::SkillInstall { .. }
             | Self::SkillList
@@ -369,6 +373,7 @@ mod tests {
                 history: Vec::new(),
                 tools: Default::default(),
                 shell: Default::default(),
+                skills: Vec::new(),
             },
         };
         let subagents = || Some(Box::new(crate::SubagentBindings::default()));
