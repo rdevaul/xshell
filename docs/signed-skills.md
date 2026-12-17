@@ -1,8 +1,9 @@
 # Signed skills: design
 
-**Status:** stages K0 (skill-signer writes manifest version 2), K1 (the
-`xshell-skills` verifier crate) and K2 (the store and `xshell skills`) are
-implemented. Sessions cannot use a skill yet (K3).
+**Status:** stages K0 to K3 are implemented: skill-signer's manifest version
+2, the verifier, the store with `xshell skills`, and skills in sessions. Skills
+with scripts run only with `allow_scripts_uncontained` or in a session whose
+agent has no shell, until containment is enforced (K4).
 **Updated:** 17 December 2026
 
 ## 1. Summary
@@ -312,7 +313,9 @@ tools and containment:
 - **None by default.** Unlike tools, a session has no skills unless it asks.
 - **Checked at creation.** Each name must be installed, valid, and signed
   by an unrevoked key. A skill with scripts needs the session's shell to be
-  contained (§7). Otherwise the session is refused with the reason.
+  contained (§7), unless the operator allows scripts uncontained, or the
+  session's agent has no `run_shell`, in which case nothing can run them
+  (decided 17 December). Otherwise the session is refused with the reason.
 - **Pinned.** The session records each skill's manifest hash. It keeps
   using exactly that version for its life, even after the operator installs
   a newer one. A changed skill reaches an agent only through a new session.
@@ -320,8 +323,9 @@ tools and containment:
   [MCP bridge](mcp-bridge.md): nothing an agent was given changes under it.
 - **Fixed for the session's life.**
 
-`xshell --skill NAME` (repeatable) and `xshell run --skill NAME` select
-skills from the command line. A program that embeds the daemon sets the
+`xshell run --skill NAME` (repeatable) selects skills from the command line
+for a session the run creates. The interactive `xshell --skill` is not built
+yet. A program that embeds the daemon sets the
 field itself, which is how a gateway gives each user their own skills.
 
 ### 6.2 What the model sees
@@ -335,9 +339,12 @@ requests, never stored in the history, recorded by hash in the audit log.
 The index tells the model what exists. It carries no instructions. The
 description is the only skill text in the prompt, and it is signed.
 
-Today a daemon has one context provider slot, for the program that embeds
-it. The skills index is a second source, so the daemon will combine sources
-in a fixed order: the embedder's context, then the skills index.
+The daemon combines the two sources in a fixed order: the embedder's
+context, then the skills index. Each is recorded as its own `turn_context`
+audit event, the index under the provider name `skills`. At each turn the
+daemon checks every skill's signature again and leaves out any that no
+longer verifies (a revoked signer, a removed version), so revoking a key
+takes a skill away from sessions that already had it.
 
 ### 6.3 Reading a skill
 
@@ -349,7 +356,16 @@ skill_read(name, path?)   path defaults to SKILL.md
 
 It returns a listed file of one of the session's skills, checked against
 the manifest as it is read, with a first line naming the skill, its version
-and its signer. It is bounded like any tool output. It cannot read a skill
+and its signer. Reading `SKILL.md` also lists the skill's other files and,
+for a skill with scripts, the store directory they are in.
+
+`skill_read` is a provided tool of the daemon's own (provider `skills`),
+added to the compiled-in tools when skills are on, and offered exactly to
+the sessions that have skills, whatever their tool selection: giving a
+session skills is the grant to read them. It is read-only, so `read_only`
+subagents have it too. Subagents do not see the index (they do not get the
+turn's context), so the index tells the agent to name a skill in a task it
+delegates. It is bounded like any tool output. It cannot read a skill
 the session does not have, or a path the manifest does not list.
 
 A skill's instructions therefore arrive as the output of a tool the agent
@@ -403,7 +419,7 @@ skill with scripts is usable only with that setting on.
 ## 8. Audit
 
 - `turn_started` gains `skills`: for each of the session's skills, its name,
-  version, manifest hash and signer.
+  version, manifest hash and signer (audit format 16, audit protocol 17).
 - Each `skill_read` call is an ordinary tool request, decision and result.
 - Installing, replacing a pin, and removing a skill are written to the
   daemon's own log with the same facts. Whether they also belong in the
@@ -443,9 +459,11 @@ packages.
 | K4 | Script skills: the store directory as a read-only grant; `requires` checked against the session; `allow_scripts_uncontained`; tests on macOS under the sandbox | 2–3 |
 | K5 | Registry fetch with safe unpacking; `refresh` for revocation; registry support for version 2 | 3–4 |
 
-**Done:** K0 (skill-signer pull request 2), K1 (`crates/xshell-skills`)
-and K2 (`SkillStore` in `crates/xshell-skills`, the skill requests in
-`xshell-session`, and `xshell skills`).
+**Done:** K0 (skill-signer pull request 2), K1 (`crates/xshell-skills`),
+K2 (`SkillStore` in `crates/xshell-skills`, the skill requests in
+`xshell-session`, and `xshell skills`) and K3 (`SessionCreation::skills`,
+`SessionDescriptor::skills` pinned by manifest hash, the index, `skill_read`,
+the audit field, and `xshell run --skill`).
 
 K1 parses the OpenSSH signature format itself, on `ed25519-dalek`, `sha2`
 and `base64`, which the workspace already used; it adds no dependency. Its
@@ -490,20 +508,21 @@ Decided on 27 November 2026:
 | Own verifier, or `ssh-keygen`? | A Rust implementation, in the daemon's process (§10, K1) |
 | Manifest shape | As in §3.2 |
 
+Decided on 17 December 2026:
+
+| Question | Decision |
+|---|---|
+| How the model meets a skill | The index of names and signed descriptions; the agent reads `SKILL.md` with `skill_read` when a task calls for it (§6.2) |
+| Skills for subagents | `skill_read`, which is read-only; not the index, which is turn context (§6.3) |
+| A skill with scripts in a session whose agent has no shell | Allowed: nothing can run the scripts (§6.1) |
+
 Still open:
 
-1. **How the model meets a skill.** This design puts only names and signed
-   descriptions in the prompt and has the agent read `SKILL.md` when it
-   decides to. The alternative is to put each selected skill's `SKILL.md`
-   in the prompt. That is simpler for the model and costs context on every
-   request.
-2. **Dependencies between skills.** skill-signer's version 1 manifest has a
+1. **Dependencies between skills.** skill-signer's version 1 manifest has a
    `dependencies` field. Version 2 as written here has none, and a skill
    that needs another has to say so in its instructions. Should it return,
    with each dependency pinned by manifest hash?
-3. **Install events in the signed audit log.** The log is organised by
+2. **Install events in the signed audit log.** The log is organised by
    session. Skill management is not part of any session.
-4. **Who may sign what, beyond pins.** A pin is made at first install. A
+3. **Who may sign what, beyond pins.** A pin is made at first install. A
    stricter host might list, per signer, the names they may publish.
-5. **Skills for subagents.** A subagent inherits its parent's tools and
-   containment. Should it see the skills index and have `skill_read`?

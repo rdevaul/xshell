@@ -591,6 +591,12 @@ mod tests {
                     }],
                 })),
                 offered_tools: Some(vec!["read_file".into(), "memory_purge".into()]),
+                skills: Some(vec![crate::AuditSkill {
+                    name: "yapcad".into(),
+                    version: "1.4.0".into(),
+                    manifest_sha256: "12".repeat(32),
+                    signer: "alice@example.com".into(),
+                }]),
             })
             .unwrap();
         writer
@@ -626,6 +632,10 @@ mod tests {
             (
                 r#""offered_tools":["read_file","#,
                 r#""offered_tools":["run_shell","#,
+            ),
+            (
+                r#""signer":"alice@example.com""#,
+                r#""signer":"mallory@example.com""#,
             ),
         ] {
             assert!(contents.contains(original), "{original}");

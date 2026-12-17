@@ -675,6 +675,31 @@ pub struct SessionDescriptor {
     /// existed are ambient.
     #[serde(default, skip_serializing_if = "crate::ShellContainment::is_ambient")]
     pub shell: crate::ShellContainment,
+    /// The skills this session's agent may use, each pinned to the version
+    /// that was current when the session was created. Fixed for the
+    /// session's life; none when omitted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<SessionSkill>,
+}
+
+/// A skill a session was given, pinned to one version
+/// (docs/signed-skills.md §6.1). The session keeps exactly this version for
+/// its life, even after the operator installs a newer one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SessionSkill {
+    pub name: String,
+    pub version: String,
+    /// The SHA-256 of the version's `MANIFEST.json`.
+    pub manifest_sha256: String,
+    /// The trusted signer whose key signed it.
+    pub signer: String,
+    /// The signed description, which the model sees in the skills index.
+    pub description: String,
+    /// The files the skill may ask the agent to run; empty for an
+    /// instruction-only skill.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<String>,
 }
 
 /// Which tools a session's agent may use, out of those its daemon offers:
@@ -721,6 +746,10 @@ pub struct SessionCreation {
     /// Where the session's shell commands may work; ambient when omitted.
     #[serde(default, skip_serializing_if = "crate::ShellContainment::is_ambient")]
     pub shell: crate::ShellContainment,
+    /// The installed skills the session's agent may use, by name. The daemon
+    /// pins each to its current version. None when omitted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

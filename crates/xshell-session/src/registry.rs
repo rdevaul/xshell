@@ -225,10 +225,22 @@ longer exists",
         sessions
     }
 
+    /// Create a session with no skills.
     pub fn create(
         &mut self,
         client_id: &str,
+        creation: SessionCreation,
+    ) -> Result<SessionSnapshot> {
+        self.create_with_skills(client_id, creation, Vec::new())
+    }
+
+    /// Create a session with `skills`, already resolved and checked by the
+    /// daemon from the names in `creation`.
+    pub fn create_with_skills(
+        &mut self,
+        client_id: &str,
         mut creation: SessionCreation,
+        skills: Vec<crate::SessionSkill>,
     ) -> Result<SessionSnapshot> {
         validate_name(&creation.name)?;
         creation.cwd = validate_working_directory(&creation.cwd)?;
@@ -272,6 +284,7 @@ close one to create another",
             last_active_at_unix_ms: now,
             tools: creation.tools,
             shell: creation.shell,
+            skills,
         };
         // A new session's store is empty, so history from the client may not
         // reference any image yet.
@@ -560,6 +573,19 @@ close one to create another",
         }
     }
 
+    /// The skills a session was given, without copying its history.
+    pub fn skills(&self, session_id: &str) -> Result<Vec<crate::SessionSkill>> {
+        let id = self.resolve(session_id)?;
+        Ok(self
+            .sessions
+            .get(&id)
+            .expect("resolved session exists")
+            .snapshot
+            .descriptor
+            .skills
+            .clone())
+    }
+
     pub fn snapshot(&self, selector: &str) -> Result<SessionSnapshot> {
         let id = self.resolve(selector)?;
         Ok(snapshot_with_status(
@@ -800,6 +826,7 @@ mod tests {
             history,
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         }
     }
 

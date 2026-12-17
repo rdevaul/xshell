@@ -63,6 +63,11 @@ pub struct RunArgs {
     /// given more than once. The model profile must have `vision = true`.
     #[arg(long, value_name = "FILE")]
     pub attach: Vec<PathBuf>,
+    /// Give a new session this installed skill (repeatable). Its agent sees
+    /// the skill in its system prompt and reads it with `skill_read`. Used
+    /// only when the run creates the session.
+    #[arg(long = "skill", value_name = "NAME")]
+    pub skills: Vec<String>,
 
     /// Start the turn and exit at once. Follow it later with `xshell wait`.
     #[arg(long, conflicts_with = "ephemeral")]
@@ -309,6 +314,7 @@ fn execute(
             history: vec![ChatMessage::system(shared.system_prompt.clone())],
             tools: Default::default(),
             shell: Default::default(),
+            skills: args.skills.clone(),
         })
     }
     .map_err(|error| RunError {
