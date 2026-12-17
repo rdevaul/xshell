@@ -4778,6 +4778,7 @@ fn f30_adopted_orphans_are_reaped() {
             history: vec![ChatMessage::system("test")],
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let session_id = session.descriptor.id;
