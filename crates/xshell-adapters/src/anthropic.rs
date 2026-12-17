@@ -934,6 +934,22 @@ impl Collected {
         events: &mut (dyn FnMut(AgentEvent) + Send),
     ) -> Result<(), AdapterError> {
         self.began = true;
+        if self.stopped
+            && matches!(
+                event.kind.as_str(),
+                "message_start"
+                    | "message_delta"
+                    | "content_block_start"
+                    | "content_block_delta"
+                    | "content_block_stop"
+            )
+        {
+            // Nothing follows `message_stop`. Content that does could add
+            // tool calls to a response already taken as complete (F26).
+            return Err(AdapterError::InvalidResponse(
+                "the agent endpoint sent data after the end of its response".into(),
+            ));
+        }
         match event.kind.as_str() {
             "content_block_start" => {
                 let index = event_index(&event)?;
@@ -1851,6 +1867,20 @@ mod tests {
             body["messages"][1]["content"][0],
             json!({"type": "text", "text": "Reading."})
         );
+    }
+
+    #[tokio::test]
+    async fn f26_nothing_is_accepted_after_message_stop() {
+        let mut events = vec![start()];
+        events.extend(text_block(0, "done"));
+        events.push(json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}));
+        events.push(json!({"type": "message_stop"}));
+        // A ping after the end is not content.
+        let mut harmless = events.clone();
+        harmless.push(json!({"type": "ping"}));
+        assert_eq!(stream(sse(&harmless)).await.unwrap().content, "done");
+        events.extend(tool_block(1, "toolu_a", "read_file", &["{\"path\":\"a\"}"]));
+        assert_refused(stream(sse(&events)).await, "after the end of its response");
     }
 
     #[tokio::test]
