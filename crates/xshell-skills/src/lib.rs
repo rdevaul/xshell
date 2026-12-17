@@ -11,13 +11,15 @@
 //! the result does not depend on what is installed on the host. Only
 //! Ed25519 keys are supported.
 //!
-//! This crate only verifies. It does not install, load or run anything.
+//! [`SkillStore`] keeps installed skills and checks each one again whenever
+//! it is loaded. This crate does not run anything.
 
 mod directory;
 mod error;
 mod manifest;
 mod signers;
 mod sshsig;
+mod store;
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -32,6 +34,7 @@ pub use manifest::{
 };
 pub use signers::{RevokedKeys, TrustedSigners};
 pub use sshsig::PublicKey;
+pub use store::{Candidate, Checked, Listed, PinCheck, SkillStore, SkillSummary, StoredSkill};
 
 /// The OpenSSH signature namespace for skill manifests.
 pub const NAMESPACE: &str = "skill-manifest";

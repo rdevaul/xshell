@@ -719,6 +719,58 @@ impl SessionClient {
         }
     }
 
+    /// What installing the skill in `path` (absolute, on the session host)
+    /// would do. Local only, like every skill request.
+    pub fn skill_inspect(&mut self, path: PathBuf) -> Result<xshell_skills::Candidate> {
+        self.send(&ClientRequest::SkillInspect { path })?;
+        match self.receive()? {
+            ServerResponse::SkillCandidate { candidate } => Ok(candidate),
+            response => response_error("skill inspection", response),
+        }
+    }
+
+    pub fn skill_install(
+        &mut self,
+        path: PathBuf,
+        expected: Option<String>,
+        replace_signer: bool,
+    ) -> Result<xshell_skills::SkillSummary> {
+        self.send(&ClientRequest::SkillInstall {
+            path,
+            expected,
+            replace_signer,
+        })?;
+        match self.receive()? {
+            ServerResponse::SkillInstalled { skill } => Ok(skill),
+            response => response_error("skill installation", response),
+        }
+    }
+
+    pub fn skill_list(&mut self) -> Result<Vec<xshell_skills::Listed>> {
+        self.send(&ClientRequest::SkillList)?;
+        match self.receive()? {
+            ServerResponse::SkillList { skills } => Ok(skills),
+            response => response_error("skill list", response),
+        }
+    }
+
+    pub fn skill_verify(&mut self, name: Option<String>) -> Result<Vec<xshell_skills::Checked>> {
+        self.send(&ClientRequest::SkillVerify { name })?;
+        match self.receive()? {
+            ServerResponse::SkillVerified { skills } => Ok(skills),
+            response => response_error("skill verification", response),
+        }
+    }
+
+    /// Remove a skill, or one version of it. Returns the versions removed.
+    pub fn skill_remove(&mut self, name: String, version: Option<String>) -> Result<Vec<String>> {
+        self.send(&ClientRequest::SkillRemove { name, version })?;
+        match self.receive()? {
+            ServerResponse::SkillRemoved { removed, .. } => Ok(removed),
+            response => response_error("skill removal", response),
+        }
+    }
+
     pub fn cancel(&mut self, session_id: String, turn_id: String) -> Result<()> {
         self.send(&ClientRequest::Cancel {
             session_id,

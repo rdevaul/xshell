@@ -11,6 +11,7 @@ mod protocol;
 mod pty;
 mod pty_stream;
 mod registry;
+mod skills;
 mod turns;
 mod view;
 
@@ -37,10 +38,10 @@ pub use model::{
     CapacityExhausted, DAEMON_PROBE_SCHEMA_VERSION, DEFAULT_MAX_CONCURRENT_TURNS,
     DEFAULT_MAX_SESSIONS, DaemonProbeReport, DaemonProbeStatus, EventBatch, ImageResource,
     MIN_SESSION_PROTOCOL_VERSION, ModelBinding, PersistenceMode, PtySize, PtyTicket,
-    SESSION_PROTOCOL_VERSION, SUBAGENT_MODELS_PROTOCOL_VERSION, SensitivityAction,
-    SensitivityClass, SessionActivity, SessionConfig, SessionCreation, SessionDescriptor,
-    SessionEvent, SessionEventKind, SessionSnapshot, SessionStatus, SessionTools,
-    ShellCompletionCandidate, ShellCompletionResult, SubagentBindings, TurnAuditRef,
+    SESSION_PROTOCOL_VERSION, SKILLS_PROTOCOL_VERSION, SUBAGENT_MODELS_PROTOCOL_VERSION,
+    SensitivityAction, SensitivityClass, SessionActivity, SessionConfig, SessionCreation,
+    SessionDescriptor, SessionEvent, SessionEventKind, SessionSnapshot, SessionStatus,
+    SessionTools, ShellCompletionCandidate, ShellCompletionResult, SubagentBindings, TurnAuditRef,
     TurnFailureReason, TurnInput, ViewResource, Visibility, negotiate_protocol, speaks_protocol,
 };
 pub use protocol::{ClientRequest, MAX_UPLOAD_IMAGE_BYTES, ServerResponse};
@@ -50,6 +51,7 @@ pub use pty_stream::{
     write_client_frame, write_server_frame,
 };
 pub use registry::SessionRegistry;
+pub use skills::{DaemonSkills, LoadedTrust, SkillsConfig};
 pub use turns::{
     MAX_RECORDED_ANSWER_BYTES, MAX_TURN_RECORDS, TurnLocation, TurnOutcome, TurnRecord, TurnStore,
 };

@@ -1,9 +1,9 @@
 # Signed skills: design
 
-**Status:** stages K0 (skill-signer writes manifest version 2) and K1 (the
-`xshell-skills` verifier crate) are implemented. Nothing loads a skill yet:
-the store, sessions and the registry (K2–K5) are not built.
-**Updated:** 27 November 2026
+**Status:** stages K0 (skill-signer writes manifest version 2), K1 (the
+`xshell-skills` verifier crate) and K2 (the store and `xshell skills`) are
+implemented. Sessions cannot use a skill yet (K3).
+**Updated:** 17 December 2026
 
 ## 1. Summary
 
@@ -163,7 +163,7 @@ and re-signed.
 ### 4.1 Configuration
 
 ```toml
-[skills]
+[session_fabric.skills]
 enabled = false
 # OpenSSH allowed_signers format: who may sign skills, and with which key.
 allowed_signers = "/etc/xshell/skill_signers"
@@ -173,7 +173,16 @@ revoked_keys = "/etc/xshell/skill_revoked"
 # Whether a skill with scripts may be used in a session whose shell is not
 # contained. Off by default (§7).
 allow_scripts_uncontained = false
+# Optional: where installed skills are kept. Defaults to `skills` in the
+# session state directory.
+store = "/var/lib/xshell/skills"
 ```
+
+The table sits under `session_fabric` because the client reads the same
+file and refuses tables it does not know. Turning skills on without an
+`allowed_signers` file is a configuration error, and both files must be
+readable when the daemon starts. They are read again for every skill
+request, so adding a signer or revoking a key needs no restart.
 
 Both files belong to the operator. They are added to the daemon's protected
 paths, so agent tools can never read or change them and no contained shell
@@ -235,7 +244,7 @@ hand. Installed skills signed by a revoked key are reported at startup.
 ## 5. The store
 
 Installed skills live in a store the daemon owns, by default `skills/`
-beside the session state directory:
+in the session state directory (`session_fabric.skills.store` moves it):
 
 ```text
 skills/
@@ -272,14 +281,22 @@ skills/
 | `xshell skills list` | Installed skills: name, version, signer, manifest hash, whether it has scripts, whether its signer is revoked |
 | `xshell skills show NAME` | The manifest, the signer, and what the skill requires |
 | `xshell skills verify [NAME]` | Re-check installed skills against their signatures and hashes |
-| `xshell skills remove NAME [HASH]` | Remove a skill, or one version of it |
+| `xshell skills remove NAME [HASH]` | Remove a skill, or one version of it. `HASH` may be a prefix, as `list` shows it. Removing every version removes the name's pin too |
 
 These are requests to the daemon, which owns the store. Like turn lookup,
 they are **local only**: refused over the SSH proxy. They also inherit the
 daemon's connection rules (the control token, and the refusal of the
 daemon's own child processes), so a command an agent runs cannot install a
 skill. Installation is shown with the signer, the file count, whether there
-are scripts, and what the skill requires, and asks for confirmation.
+are scripts, and what the skill requires, and asks for confirmation
+(`--yes` skips it; without a terminal it is required). The install request
+carries the manifest hash the operator was shown, and the daemon installs
+nothing if the directory has changed since. `--socket` names another
+daemon's socket, such as one a gateway embeds.
+
+The daemon resolves no relative path: the CLI makes the directory
+absolute before sending it. The requests were added in session protocol
+41.
 
 ## 6. Skills in a session
 
@@ -426,7 +443,9 @@ packages.
 | K4 | Script skills: the store directory as a read-only grant; `requires` checked against the session; `allow_scripts_uncontained`; tests on macOS under the sandbox | 2–3 |
 | K5 | Registry fetch with safe unpacking; `refresh` for revocation; registry support for version 2 | 3–4 |
 
-**Done:** K0 (skill-signer pull request 2) and K1 (`crates/xshell-skills`).
+**Done:** K0 (skill-signer pull request 2), K1 (`crates/xshell-skills`)
+and K2 (`SkillStore` in `crates/xshell-skills`, the skill requests in
+`xshell-session`, and `xshell skills`).
 
 K1 parses the OpenSSH signature format itself, on `ed25519-dalek`, `sha2`
 and `base64`, which the workspace already used; it adds no dependency. Its
