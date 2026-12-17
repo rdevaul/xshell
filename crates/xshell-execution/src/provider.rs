@@ -240,6 +240,25 @@ pub struct ToolRegistryBuilder {
     providers: Vec<Arc<dyn ToolProvider>>,
 }
 
+impl ToolRegistry {
+    /// This registry's tools followed by `provider`'s, checked as a new
+    /// registry is: no name twice, within the limit. For a daemon that adds
+    /// tools of its own to the ones a program compiled in. The registered
+    /// providers are not asked for their tools again.
+    pub fn with_provider(&self, provider: Arc<dyn ToolProvider>) -> Result<Arc<Self>> {
+        let existing = self
+            .tools
+            .iter()
+            .map(|tool| RegisteredTool {
+                provider: Arc::clone(&tool.provider),
+                provider_name: tool.provider_name.clone(),
+                tool: tool.tool.clone(),
+            })
+            .collect();
+        register(existing, vec![provider])
+    }
+}
+
 impl ToolRegistryBuilder {
     pub fn provider(mut self, provider: Arc<dyn ToolProvider>) -> Self {
         self.providers.push(provider);
@@ -247,10 +266,22 @@ impl ToolRegistryBuilder {
     }
 
     pub fn build(self) -> Result<Arc<ToolRegistry>> {
-        let mut tools = Vec::new();
-        let mut names = HashSet::new();
-        let mut providers = HashSet::new();
-        for provider in self.providers {
+        register(Vec::new(), self.providers)
+    }
+}
+
+/// A registry of `tools`, already checked, and the tools of `added`.
+fn register(
+    mut tools: Vec<RegisteredTool>,
+    added: Vec<Arc<dyn ToolProvider>>,
+) -> Result<Arc<ToolRegistry>> {
+    {
+        let mut names: HashSet<String> = tools.iter().map(|tool| tool.name().to_owned()).collect();
+        let mut providers: HashSet<String> = tools
+            .iter()
+            .map(|tool| tool.provider_name.clone())
+            .collect();
+        for provider in added {
             let provider_name = provider.name().to_owned();
             validate_name("provider", &provider_name)?;
             if !providers.insert(provider_name.clone()) {

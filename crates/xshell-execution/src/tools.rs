@@ -216,6 +216,22 @@ impl ToolSet {
         self
     }
 
+    /// This set without the provided tool `name`, if it holds it.
+    pub fn without_provided(mut self, name: &str) -> Self {
+        if let Some(index) = self.registry.position(name) {
+            self.provided &= !(1 << index);
+        }
+        self
+    }
+
+    /// This set with the provided tool `name`, if its registry has one.
+    pub fn with_provided_tool(mut self, name: &str) -> Self {
+        if let Some(index) = self.registry.position(name) {
+            self.provided |= 1 << index;
+        }
+        self
+    }
+
     /// The tools in both sets: how a child's request is bounded by its
     /// parent's authority. Provided tools are kept only when both sets draw
     /// on the same registry.

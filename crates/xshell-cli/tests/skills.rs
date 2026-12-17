@@ -1,11 +1,15 @@
 //! `xshell skills` against a real `xshelld`, with a skill signed by
 //! skill-signer (the fixture in crates/xshell-skills/tests/fixtures).
 
+use serde_json::{Value, json};
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -48,19 +52,29 @@ struct Host {
 impl Host {
     /// An xshelld with `skills` as its `[session_fabric.skills]` table.
     fn start(skills: &str) -> Self {
+        Self::with_model(skills, "http://127.0.0.1:9")
+    }
+
+    /// As `start`, with a default model served at `provider_url`.
+    fn with_model(skills: &str, provider_url: &str) -> Self {
         let directory = TempDir::new().unwrap();
         let root = directory.path();
         let state = root.join("state");
         let socket = state.join("xshelld.sock");
         let signers = root.join("skill_signers");
         fs::copy(fixtures().join("allowed_signers"), &signers).unwrap();
+        fs::write(root.join("skill_revoked"), "").unwrap();
         let config = root.join("config.toml");
         fs::write(
             &config,
             format!(
-                "[session_fabric]\nenabled = true\nsocket = {socket:?}\nstate_directory = {state:?}\n\n\
+                "default_model = \"fake\"\n\n[models.fake]\nprovider = \"openai\"\n\
+model = \"fake-model\"\nbase_url = \"{provider_url}\"\n\n\
+[session_fabric]\nenabled = true\nsocket = {socket:?}\nstate_directory = {state:?}\n\n\
 [session_fabric.skills]\n{}\n",
-                skills.replace("SIGNERS", signers.to_str().unwrap()),
+                skills
+                    .replace("SIGNERS", signers.to_str().unwrap())
+                    .replace("REVOKED", root.join("skill_revoked").to_str().unwrap()),
                 socket = socket.to_str().unwrap(),
                 state = state.to_str().unwrap(),
             ),
@@ -85,6 +99,34 @@ impl Host {
             config,
             daemon,
         }
+    }
+
+    /// `xshell run ARGS`, with this host's configuration.
+    fn run(&self, args: &[&str]) -> Output {
+        let output = Command::new(env!("CARGO_BIN_EXE_xshell"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.directory.path())
+            .args(["--config", self.config.to_str().unwrap()])
+            .args(["--cwd", self.directory.path().to_str().unwrap()])
+            .arg("run")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        eprintln!(
+            "xshell run {args:?}: {}\n--- stdout\n{}--- stderr\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    fn install_fixture(&self) {
+        let source = self.skill_source();
+        let installed = self.skills(&["install", "--yes", source.to_str().unwrap()]);
+        assert!(installed.status.success(), "{}", stderr(&installed));
     }
 
     fn enabled() -> Self {
@@ -250,4 +292,225 @@ fn skills_are_off_unless_the_operator_turns_them_on() {
         stderr(&refused)
     );
     assert!(!host.store().exists());
+}
+
+// ------------------------------------------------------- skills in sessions
+
+fn sse_text(content: &str) -> String {
+    let chunk = json!({"choices": [{"delta": {"content": content}}]});
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+fn sse_tool_call(name: &str, arguments: Value) -> String {
+    let chunk = json!({"choices": [{"delta": {"tool_calls": [{
+        "index": 0,
+        "id": "call_1",
+        "function": {"name": name, "arguments": arguments.to_string()},
+    }]}}]});
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+/// A provider that serves one scripted response per request and keeps
+/// each request body.
+fn serve(responses: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&requests);
+    thread::spawn(move || {
+        for body in responses {
+            let Ok((mut socket, _)) = listener.accept() else {
+                return;
+            };
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 8192];
+            let header_end = loop {
+                let count = socket.read(&mut buffer).unwrap();
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(index) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    break index + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]).to_lowercase();
+            let length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while request.len() - header_end < length {
+                let count = socket.read(&mut buffer).unwrap();
+                request.extend_from_slice(&buffer[..count]);
+            }
+            recorded
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(&request[header_end..]).unwrap());
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\
+Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes());
+        }
+    });
+    (format!("http://{address}"), requests)
+}
+
+fn system_prompt(request: &Value) -> String {
+    request["messages"][0]["content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn offered(request: &Value) -> Vec<String> {
+    request["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool["function"]["name"].as_str())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn last_tool_result(request: &Value) -> String {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "tool")
+        .and_then(|message| message["content"].as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+const ALLOW_SCRIPTS: &str = "enabled = true\nallowed_signers = \"SIGNERS\"\nrevoked_keys = \"REVOKED\"\n\
+allow_scripts_uncontained = true";
+
+#[test]
+fn a_session_s_agent_sees_its_skills_and_reads_them() {
+    let (url, requests) = serve(vec![
+        sse_tool_call("skill_read", json!({"name": "fixture-skill"})),
+        sse_tool_call(
+            "skill_read",
+            json!({"name": "fixture-skill", "path": "scripts/hello.sh"}),
+        ),
+        sse_tool_call(
+            "skill_read",
+            json!({"name": "fixture-skill", "path": "MANIFEST.json"}),
+        ),
+        sse_tool_call("skill_read", json!({"name": "another-skill"})),
+        sse_text("done"),
+    ]);
+    let host = Host::with_model(ALLOW_SCRIPTS, &url);
+    host.install_fixture();
+    let output = host.run(&["--ephemeral", "--skill", "fixture-skill", "use your skill"]);
+    assert!(output.status.success());
+    assert_eq!(stdout(&output).trim(), "done");
+
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 5);
+    let system = system_prompt(&requests[0]);
+    assert!(system.contains("## Skills"), "{system}");
+    assert!(
+        system
+            .contains("- fixture-skill: A fixture signed by skill-signer — with a non-ASCII dash."),
+        "{system}"
+    );
+    assert!(offered(&requests[0]).contains(&"skill_read".to_owned()));
+
+    let read = last_tool_result(&requests[1]);
+    assert!(
+        read.starts_with(
+            "Skill fixture-skill 1.2.0 (b721a0d5af18), signed by fixture-signer@example.com. \
+             SKILL.md:\n"
+        ),
+        "{read}"
+    );
+    assert!(
+        read.contains("Its other files: .settings, scripts/hello.sh."),
+        "{read}"
+    );
+    let scripts = host.store().join("fixture-skill").join(HASH);
+    assert!(
+        read.contains(&format!("Its scripts are in {}", scripts.display())),
+        "{read}"
+    );
+    assert!(read.ends_with("Run `scripts/hello.sh`.\n"), "{read}");
+
+    assert!(last_tool_result(&requests[2]).ends_with("#!/bin/sh\necho hello\n"));
+    // Only listed files, and only the session's own skills.
+    let refused = last_tool_result(&requests[3]);
+    assert!(
+        refused.contains("not a file of skill fixture-skill"),
+        "{refused}"
+    );
+    let refused = last_tool_result(&requests[4]);
+    assert!(
+        refused.contains("no skill called \"another-skill\""),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_session_without_skills_is_not_offered_skill_read() {
+    let (url, requests) = serve(vec![sse_text("hello")]);
+    let host = Host::with_model(ALLOW_SCRIPTS, &url);
+    host.install_fixture();
+    let output = host.run(&["--ephemeral", "hi"]);
+    assert!(output.status.success());
+    let request = &requests.lock().unwrap()[0];
+    assert!(!offered(request).contains(&"skill_read".to_owned()));
+    assert!(!system_prompt(request).contains("## Skills"));
+}
+
+#[test]
+fn a_skill_with_scripts_needs_the_operator_s_leave_for_an_uncontained_shell() {
+    let (url, requests) = serve(vec![sse_text("never")]);
+    let host = Host::with_model("enabled = true\nallowed_signers = \"SIGNERS\"", &url);
+    host.install_fixture();
+    let output = host.run(&["--ephemeral", "--skill", "fixture-skill", "hi"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("skill fixture-skill has scripts"),
+        "{}",
+        stderr(&output)
+    );
+    let output = host.run(&["--ephemeral", "--skill", "missing", "hi"]);
+    assert!(
+        stderr(&output).contains("skill missing is not installed"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_session_keeps_its_skill_but_not_once_its_signer_is_revoked() {
+    let (url, requests) = serve(vec![
+        sse_text("first"),
+        sse_tool_call("skill_read", json!({"name": "fixture-skill"})),
+        sse_text("second"),
+    ]);
+    let host = Host::with_model(ALLOW_SCRIPTS, &url);
+    host.install_fixture();
+    let first = host.run(&["--session", "kept", "--skill", "fixture-skill", "one"]);
+    assert!(first.status.success());
+    assert!(system_prompt(&requests.lock().unwrap()[0]).contains("- fixture-skill:"));
+
+    fs::copy(
+        fixtures().join("signer.pub"),
+        host.directory.path().join("skill_revoked"),
+    )
+    .unwrap();
+    let second = host.run(&["--session", "kept", "two"]);
+    assert!(second.status.success());
+    let requests = requests.lock().unwrap().clone();
+    assert!(!system_prompt(&requests[1]).contains("## Skills"));
+    let refused = last_tool_result(&requests[2]);
+    assert!(refused.contains("revoked"), "{refused}");
 }

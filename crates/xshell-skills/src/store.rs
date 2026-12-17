@@ -379,6 +379,30 @@ impl SkillStore {
         Ok(StoredSkill { verified, dir })
     }
 
+    /// One installed version, its signature and identity checked but not
+    /// its files: each is checked as [`StoredSkill::read_file`] reads it.
+    /// For reading a few files of a skill that may be large.
+    pub fn open_version(
+        &self,
+        name: &str,
+        hash: &str,
+        trust: Trust<'_>,
+    ) -> Result<StoredSkill, SkillError> {
+        check_name(name)?;
+        check_hash(hash)?;
+        let dir = self.version_dir(name, hash);
+        if !dir.exists() {
+            return Err(store(format!(
+                "version {} of skill {name} is no longer installed",
+                &hash[..12]
+            )));
+        }
+        let (manifest, signature) = read_manifest_files(&dir)?;
+        let verified = verify_manifest(&manifest, &signature, trust)?;
+        check_identity(&verified, name, hash)?;
+        Ok(StoredSkill { verified, dir })
+    }
+
     /// Remove one version of `name`, or with no `hash` every version and
     /// the name's pin. Returns the versions removed. Removing the current
     /// version leaves the name with none until another is installed.
