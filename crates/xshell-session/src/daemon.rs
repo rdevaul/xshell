@@ -561,6 +561,7 @@ fn run_service_command(
 
     match command {
         ServiceCommand::Install => {
+            definition.validate().map_err(anyhow::Error::msg)?;
             let plan = manager.install_plan(&home, uid, &definition);
             if let Some(parent) = plan.unit_path.parent() {
                 fs::create_dir_all(parent).with_context(|| {

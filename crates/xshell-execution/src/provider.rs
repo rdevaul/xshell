@@ -103,6 +103,16 @@ pub struct ToolContext {
     pub cancellation: CancellationFlag,
 }
 
+/// Appended to the result of a provided tool that xshell stopped waiting for.
+///
+/// Dropping the call ends only the provider's future. Work it moved to
+/// another thread, and processes it started, are the provider's to stop, so
+/// xshell cannot say whether the tool took effect (F26). The model and the
+/// audit record are told as much, in the words the recovery of an interrupted
+/// operation uses.
+const OUTCOME_UNKNOWN: &str = "outcome_unknown: xshell stopped waiting for this tool and cannot \
+tell whether it took effect or is still running; inspect its effects before calling it again";
+
 /// Trusted code that adds tools to the engine.
 ///
 /// [`tools`](Self::tools) is read once, when the registry is built, and must
@@ -114,6 +124,12 @@ pub struct ToolContext {
 /// cancellation-safe and must not block the thread; move blocking work to
 /// `tokio::task::spawn_blocking`. Output beyond the engine's tool-output
 /// bound is truncated. An `Err` is reported to the model as a tool error.
+///
+/// Dropping the call does not stop work the provider moved off the task or
+/// processes it started. A provider with such work must stop it itself: when
+/// [`ToolContext::cancellation`] is set, and when the call's future is
+/// dropped, which is all that happens at the time limit. xshell reports a
+/// call it stopped waiting for as `outcome_unknown`.
 #[async_trait]
 pub trait ToolProvider: Send + Sync {
     /// A short name for this provider, recorded in audit records.
@@ -407,7 +423,10 @@ pub(crate) async fn execute_provided(
         joined = tokio::time::timeout(scope.timeout, &mut task) => joined,
         () = scope.cancellation.wait() => {
             task.abort();
-            return format!("tool error: {} cancelled with the agent turn", call.name);
+            return format!(
+                "tool error: {} cancelled with the agent turn; {OUTCOME_UNKNOWN}",
+                call.name
+            );
         }
     };
     match outcome {
@@ -423,7 +442,7 @@ pub(crate) async fn execute_provided(
         Err(_elapsed) => {
             task.abort();
             format!(
-                "tool error: {} did not finish within {} s",
+                "tool error: {} did not finish within {} s; {OUTCOME_UNKNOWN}",
                 call.name,
                 scope.timeout.as_secs()
             )
@@ -642,6 +661,7 @@ pub(crate) mod tests {
     async fn a_hung_call_is_bounded_by_the_time_limit() {
         let result = run("hang", json!({}), Duration::from_millis(50)).await;
         assert!(result.contains("did not finish"), "{result}");
+        assert!(result.contains("outcome_unknown"), "{result}");
     }
 
     #[tokio::test]
@@ -661,5 +681,6 @@ pub(crate) mod tests {
         )
         .await;
         assert!(result.contains("cancelled"), "{result}");
+        assert!(result.contains("outcome_unknown"), "{result}");
     }
 }
