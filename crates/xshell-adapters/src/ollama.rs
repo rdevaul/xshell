@@ -220,6 +220,14 @@ impl AgentAdapter for OllamaAdapter {
                 if line.trim().is_empty() {
                     return Ok(());
                 }
+                if done {
+                    // Nothing follows the final chunk. Data that does could
+                    // add tool calls to a response already taken as complete
+                    // (F26).
+                    return Err(AdapterError::InvalidResponse(
+                        "the agent endpoint sent data after the end of its response".into(),
+                    ));
+                }
                 began = true;
                 let chunk: OllamaChunk = serde_json::from_str(line)
                     .map_err(|error| AdapterError::InvalidResponse(error.to_string()))?;
@@ -378,6 +386,22 @@ mod tests {
         .unwrap();
         assert_eq!(response.tool_calls[0].name, "read_file");
         assert_eq!(response.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[tokio::test]
+    async fn f26_nothing_is_accepted_after_the_final_chunk() {
+        const DONE: &str = "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\"}\n";
+        assert_refused(
+            stream(format!("{DONE}{OLLAMA_CALL}")).await,
+            "after the end of its response",
+        );
+        assert_refused(
+            stream(format!("{OLLAMA_CALL}{DONE}{OLLAMA_CALL}")).await,
+            "after the end of its response",
+        );
+        // Blank lines after the final chunk are not data.
+        let response = stream(format!("{OLLAMA_CALL}{DONE}\n\n")).await.unwrap();
+        assert_eq!(response.tool_calls.len(), 1);
     }
 
     #[tokio::test]

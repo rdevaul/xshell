@@ -665,6 +665,31 @@ max_sessions = 64
   session unless it is `--ephemeral`, so a supervisor starting many runs
   should use `--ephemeral` or close sessions it no longer needs.
 
+### Connections
+
+These limits are fixed, not configured:
+
+| Limit | Value |
+|---|---|
+| Connections served at once | 256 |
+| Of those, from processes the daemon itself started | 32 |
+| Time for a new connection to send its `open` request | 10 seconds |
+| Time to finish a request once its first byte is sent | 30 seconds |
+
+- **Refusal:** a connection beyond a limit gets the error code `busy` and is
+  closed. A connection that misses a deadline is closed.
+- **Idle connections:** a client that is sending nothing is not on a clock;
+  only a request that has begun must be finished.
+- **The client's side:** `xshell` gives a local daemon 10 seconds to answer
+  its `open` request, and refuses a socket served by another user's process.
+- **What the limits do not do:** they bound the threads and buffers clients
+  can make the daemon hold. They do not keep the daemon available against
+  another process of the same user that takes every place, because a process
+  is not identified until it has opened a connection. The separate limit for
+  the daemon's own descendants covers an agent's commands, to the extent
+  that descendants can be recognized (see
+  [Who may control the daemon](#who-may-control-the-daemon)).
+
 Not yet budgeted (finding F10): a session's total use across turns, which
 waits on persistent goals, and the size of a session's retained history,
 which compaction bounds only when it is configured.
@@ -681,7 +706,9 @@ parent's tool result; its transcript is not added to the session's history.
 Over the protocol, every event the subagent emits arrives wrapped in a
 `subagent` execution event naming it (`delegate-1`, …), between
 `subagent_started` and `subagent_finished`. Its tool-call ids carry the same
-scope (`delegate-1/<id>`). An approval it needs is an ordinary pending
+scope (`delegate-1/<id>`). A `/` in an id a model chose is written `%2F`
+(and `%` is written `%25`), so no agent can name a call inside another
+agent's scope. An approval it needs is an ordinary pending
 approval for the session, answered with the existing `approve` request using
 that scoped id, so whichever controller is attached to the parent session
 decides it. Answering `q` to a subagent's prompt aborts the whole turn. See
