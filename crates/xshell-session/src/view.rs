@@ -49,14 +49,7 @@ impl ImageResource {
 pub fn load_image_file(requested: &Path, cwd: &Path) -> Result<ImageFile> {
     let limit = crate::MAX_UPLOAD_IMAGE_BYTES;
     let resolved = resolve_path(requested, cwd)?;
-    let mut file = File::open(&resolved)
-        .with_context(|| format!("cannot open image {}", resolved.display()))?;
-    let metadata = file
-        .metadata()
-        .with_context(|| format!("cannot inspect image {}", resolved.display()))?;
-    if !metadata.is_file() {
-        bail!("image is not a regular file: {}", resolved.display());
-    }
+    let (mut file, _) = open_regular_file(&resolved, "image")?;
     let mut bytes = Vec::new();
     file.by_ref()
         .take(limit + 1)
@@ -83,19 +76,42 @@ pub fn load_image_file(requested: &Path, cwd: &Path) -> Result<ImageFile> {
     })
 }
 
-pub fn load_view_resource(requested: &Path, cwd: &Path) -> Result<ViewResource> {
-    let resolved = resolve_path(requested, cwd)?;
-    let mut file = File::open(&resolved)
-        .with_context(|| format!("cannot open view resource {}", resolved.display()))?;
+/// Open `path` and check that it is a regular file.
+///
+/// Opening a FIFO for reading waits for a writer, and nothing may ever write
+/// to it: each such request left a daemon thread waiting for good, and the
+/// same call in the CLI never returned (F26). The open therefore does not
+/// wait, and the kind of file is read from the open descriptor.
+fn open_regular_file(path: &Path, what: &str) -> Result<(File, std::fs::Metadata)> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("cannot open {what} {}", path.display()))?;
     let metadata = file
         .metadata()
-        .with_context(|| format!("cannot inspect view resource {}", resolved.display()))?;
+        .with_context(|| format!("cannot inspect {what} {}", path.display()))?;
     if !metadata.is_file() {
-        bail!(
-            "view resource is not a regular file: {}",
-            resolved.display()
-        );
+        bail!("{what} is not a regular file: {}", path.display());
     }
+    // The flag means nothing for a regular file; clear it so that the
+    // descriptor is an ordinary one.
+    // SAFETY: fcntl(2) on a descriptor `file` owns, with flags it returned.
+    unsafe {
+        let flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
+    }
+    Ok((file, metadata))
+}
+
+pub fn load_view_resource(requested: &Path, cwd: &Path) -> Result<ViewResource> {
+    let resolved = resolve_path(requested, cwd)?;
+    let (mut file, metadata) = open_regular_file(&resolved, "view resource")?;
     if metadata.len() > MAX_VIEW_BYTES as u64 {
         bail!(
             "view resource exceeds the {} byte text-view limit",
@@ -173,6 +189,31 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn f26_a_fifo_is_refused_without_waiting_for_a_writer() {
+        let temporary = TempDir::new().unwrap();
+        let fifo = temporary.path().join("pipe");
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `name` is a valid C string for the duration of the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let cwd = temporary.path().to_owned();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let view = load_view_resource(&fifo, &cwd).map(|_| ());
+            let image = load_image_file(&fifo, &cwd).map(|_| ());
+            let _ = done.send((view, image));
+        });
+        let (view, image) = finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("opening a FIFO waited for a writer");
+        for error in [view.unwrap_err(), image.unwrap_err()] {
+            assert!(
+                error.to_string().contains("is not a regular file"),
+                "{error:#}"
+            );
+        }
+    }
 
     #[test]
     fn loads_bounded_utf8_and_reports_metadata() {

@@ -19,6 +19,37 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy};
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a local daemon has to answer an open request.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Refuse a socket that another user's process is serving. The client sends
+/// that process the control token and then everything the user types, so the
+/// directory's permissions are not left as the only check (F26).
+fn require_own_daemon(stream: &UnixStream, socket: &Path) -> Result<()> {
+    let uid = xshell_platform::peer_uid(stream)
+        .with_context(|| format!("cannot identify the service at {}", socket.display()))?;
+    let own = xshell_platform::effective_uid();
+    if uid != own {
+        bail!(
+            "the session service at {} is run by uid {uid}, not by this user (uid {own}); \
+             refusing to connect to it",
+            socket.display()
+        );
+    }
+    Ok(())
+}
+
+/// Whether `error` is a socket read that ran out of time.
+fn is_timeout(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            )
+        })
+    })
+}
 /// A repair waits for the remote service manager to settle and for the daemon
 /// to accept a connection, so it needs a longer bound than a read-only probe.
 const REMOTE_REPAIR_TIMEOUT: Duration = Duration::from_secs(60);
@@ -210,6 +241,7 @@ impl SessionClient {
                 socket.display()
             )
         })?;
+        require_own_daemon(&stream, socket)?;
         set_close_on_exec(&stream)?;
         stream
             .set_read_timeout(Some(PROBE_TIMEOUT))
@@ -246,23 +278,48 @@ impl SessionClient {
     /// Connect to the local daemon at `socket`, authenticating with the
     /// control token it keeps beside the socket (F27).
     pub fn connect(socket: &Path, client_version: &str) -> Result<Self> {
+        Self::connect_within(socket, client_version, OPEN_TIMEOUT)
+    }
+
+    fn connect_within(socket: &Path, client_version: &str, open_timeout: Duration) -> Result<Self> {
         let stream = UnixStream::connect(socket).with_context(|| {
             format!(
                 "cannot connect to xshell session service at {}",
                 socket.display()
             )
         })?;
+        require_own_daemon(&stream, socket)?;
         let token = crate::read_token(&crate::control_token_path(socket))?;
         set_close_on_exec(&stream)?;
         let writer = stream.try_clone().context("cannot clone session socket")?;
         set_close_on_exec(&writer)?;
-        Self::open(
+        // The daemon answers an open request at once. Without a limit, a
+        // process that holds the socket but never answers would hang the
+        // client here (F26). Later requests have no limit: some wait on a
+        // turn for as long as it runs.
+        let timeouts = stream.try_clone().context("cannot clone session socket")?;
+        timeouts
+            .set_read_timeout(Some(open_timeout))
+            .context("cannot set session open timeout")?;
+        let opened = Self::open(
             Box::new(stream),
             Box::new(writer),
             TransportGuard::Local,
             client_version,
             Some(token),
-        )
+        );
+        let client = match opened {
+            Err(error) if is_timeout(&error) => bail!(
+                "the session service at {} did not answer within {:?}",
+                socket.display(),
+                open_timeout
+            ),
+            opened => opened?,
+        };
+        timeouts
+            .set_read_timeout(None)
+            .context("cannot clear session open timeout")?;
+        Ok(client)
     }
 
     /// Discover an installed remote binary and its running daemon without
@@ -1055,6 +1112,23 @@ fn set_close_on_exec(stream: &UnixStream) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn f26_a_service_that_never_answers_does_not_hang_the_client() {
+        let temporary = tempfile::TempDir::new().unwrap();
+        let socket = temporary.path().join("xshelld.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        crate::write_new_token(&crate::control_token_path(&socket)).unwrap();
+        // Accepts the connection and holds it without answering.
+        let held = std::thread::spawn(move || listener.accept().unwrap().0);
+        let started = std::time::Instant::now();
+        let error = SessionClient::connect_within(&socket, "test", Duration::from_millis(300))
+            .err()
+            .expect("an unanswered open succeeded");
+        assert!(error.to_string().contains("did not answer"), "{error:#}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(held.join().unwrap());
+    }
 
     fn read(json: &serde_json::Value) -> Result<ServerResponse> {
         let mut bytes = serde_json::to_vec(json).unwrap();
