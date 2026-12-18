@@ -645,6 +645,19 @@ fn trust_file_lines_outside_the_subset_are_errors() {
             "YYYYMMDD",
         ),
         (format!("a@example.com namespaces=\"x {key}"), "not closed"),
+        // M-16: a repeated option is refused, not resolved to the last one.
+        (
+            format!("a@example.com namespaces=\"git\",namespaces=\"skill-manifest\" {key}"),
+            "more than once",
+        ),
+        (
+            format!("a@example.com valid-before=\"20200101Z\",valid-before=\"20990101Z\" {key}"),
+            "more than once",
+        ),
+        (
+            format!("a@example.com valid-after=\"20990101Z\",VALID-AFTER=\"20200101Z\" {key}"),
+            "more than once",
+        ),
         ("a@example.com ssh-ed25519".to_owned(), "expected a key"),
         ("a@example.com ssh-ed25519 !!!".to_owned(), "not base64"),
         ("a@example.com".to_owned(), "expected a key type"),
@@ -677,12 +690,23 @@ fn malformed_revoked_key_files_are_errors() {
         "fixture-signer@example.com",
         "ssh-ed25519 !!!",
         "ssh-ed25519",
+        // M-17: a key that is damaged, or not of the type named, is an
+        // error; it would otherwise revoke nothing.
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICFSq9Llrq9pSoYLJT7FKSR89drk5OMFmtnQ/WU6Ig==",
+        "ssh-ed25519 AAAA",
+        "ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAICFSq9Llrq9pSoYLJT7FKSR89drk5OMFmtnQ/WU6IhHj",
+        "ssh-rsa AAAAB3NzaC1yc2EAAAADAQ==",
     ] {
         let error = RevokedKeys::parse(text).expect_err(text);
         assert!(
             matches!(error, SkillError::TrustFile { line: 1, .. }),
             "{error}"
         );
+    }
+    // Whole keys are accepted, of a type that can sign and of one that
+    // cannot.
+    for name in ["signer.pub", "rsa.pub"] {
+        RevokedKeys::parse(&fixture_text(name)).expect(name);
     }
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("krl");

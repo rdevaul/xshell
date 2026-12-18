@@ -968,7 +968,7 @@ fn load_config(path: Option<&Path>) -> Result<ConfigFile> {
     };
     let source = fs::read_to_string(path)
         .with_context(|| format!("cannot read configuration file {}", path.display()))?;
-    toml::from_str(&source)
+    crate::parse_config_toml(&source)
         .with_context(|| format!("invalid configuration file {}", path.display()))
 }
 

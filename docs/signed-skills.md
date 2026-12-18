@@ -207,6 +207,9 @@ have. Where it differs from `ssh-keygen`:
 | Key types | All | `ssh-ed25519` |
 | A key on several lines | Each principal is tried | The first line that allows the signature names the signer |
 
+An option given more than once on a line is refused, as `ssh-keygen` refuses
+it: taking the last would let a later value replace an earlier limit.
+
 Comment lines and blank lines are skipped, so a file `skill-signer trust`
 maintains (which comments out a revoked signer's line) reads as intended.
 
@@ -226,7 +229,9 @@ registry's rule that a name belongs to its first publisher.
 
 A key in `revoked_keys` verifies nothing. The file lists one key per line,
 as a public key of any type (`ssh-ed25519 AAAA…`) or as a fingerprint
-(`SHA256:…`). OpenSSH's binary revocation lists are refused with a message
+(`SHA256:…`). A key that is damaged, or whose data is not of the type the
+line names, is an error naming the line: it would otherwise revoke nothing.
+OpenSSH's binary revocation lists are refused with a message
 saying so. The check is made at installation,
 when the daemon starts, and when a session that uses the skill is created,
 so revoking a key stops its skills being offered without removing them by

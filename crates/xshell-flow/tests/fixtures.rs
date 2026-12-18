@@ -135,3 +135,75 @@ fn dot_projection_shows_contract_routes_and_loop_feedback() {
     assert!(dot.contains("label=\"feedback: model\""));
     assert!(dot.contains("label=\"refine [bounded loop]\""));
 }
+
+fn scope(id: &str, parent: Option<&str>) -> xshell_flow::Region {
+    xshell_flow::Region {
+        id: id.to_owned(),
+        parent: parent.map(str::to_owned),
+        nodes: Vec::new(),
+        kind: xshell_flow::RegionKind::Scope,
+        annotations: Default::default(),
+    }
+}
+
+/// The regions `flow.validate()` reports as being on, or leading into, a
+/// parent cycle.
+fn regions_in_a_parent_cycle(flow: &Flow) -> Vec<String> {
+    let Err(error) = flow.validate() else {
+        return Vec::new();
+    };
+    let mut paths: Vec<_> = error
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.code == "F0310")
+        .map(|diagnostic| diagnostic.path.clone())
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// M-23: every region whose parents lead into a cycle is reported, and no
+/// other.
+#[test]
+fn m23_a_region_parent_cycle_is_reported_for_each_region_that_reaches_it() {
+    let mut flow = load("linear.json");
+    flow.regions = vec![
+        scope("root", None),
+        scope("child", Some("root")),
+        scope("a", Some("b")),
+        scope("b", Some("a")),
+        scope("into-cycle", Some("a")),
+        scope("self", Some("self")),
+    ];
+    assert_eq!(
+        regions_in_a_parent_cycle(&flow),
+        [
+            "regions.a.parent",
+            "regions.b.parent",
+            "regions.into-cycle.parent",
+            "regions.self.parent"
+        ]
+    );
+}
+
+/// M-23: a deep, valid nesting is checked in time linear in its depth.
+#[test]
+fn m23_a_deep_region_nesting_validates_in_linear_time() {
+    let mut flow = load("linear.json");
+    let depth = 20_000;
+    flow.regions = (0..depth)
+        .map(|index| {
+            let parent = (index > 0).then(|| format!("r{}", index - 1));
+            scope(&format!("r{index}"), parent.as_deref())
+        })
+        .collect();
+    // Declared deepest first, so each walk starts at the bottom.
+    flow.regions.reverse();
+    let started = std::time::Instant::now();
+    assert!(regions_in_a_parent_cycle(&flow).is_empty());
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(20),
+        "validating {depth} nested regions took {elapsed:?}"
+    );
+}

@@ -46,6 +46,34 @@ impl fmt::Display for PlanError {
 
 impl std::error::Error for PlanError {}
 
+/// A promotion runs only on a contract's valid outcome: every route that
+/// activates it is the `valid` route of a gate, and there is at least one.
+/// With no route a task is always active, so a `promote` reached any other
+/// way would apply its paths with no contract having accepted them (M-25).
+fn check_promotions(tasks: &[TaskTemplate], diagnostics: &mut Vec<PlanDiagnostic>) {
+    for task in tasks {
+        if !matches!(task.operation, TaskOperation::Promote { .. }) {
+            continue;
+        }
+        let routes = &task.readiness.activate_on_any;
+        let message = if routes.is_empty() {
+            "promote must be reached by the valid route of a gate"
+        } else if routes
+            .iter()
+            .any(|route| route.outcome != crate::PlanGateOutcome::Valid)
+        {
+            "promote may be reached only by the valid route of a gate"
+        } else {
+            continue;
+        };
+        diagnostics.push(PlanDiagnostic {
+            code: "P0501".into(),
+            path: format!("tasks.{}.readiness.activate_on_any", task.id),
+            message: message.into(),
+        });
+    }
+}
+
 pub fn lower(flow: &Flow) -> Result<Plan, PlanError> {
     if let Err(error) = flow.validate() {
         return Err(PlanError {
@@ -79,6 +107,7 @@ pub fn lower(flow: &Flow) -> Result<Plan, PlanError> {
     let loops = planner.lower_loops();
     let regions = planner.lower_regions();
     crate::conflict::check_write_conflicts(flow, &tasks, &mut planner.diagnostics);
+    check_promotions(&tasks, &mut planner.diagnostics);
     if !planner.diagnostics.is_empty() {
         return Err(planner.finish_error());
     }
