@@ -276,7 +276,7 @@ action = "prompt"    # added to sensitive_paths
 patterns = ["secrets/**"]
 
 [[session_fabric.sensitivity]]
-action = "block"     # agent read tools can never read these
+action = "block"     # refused to the agent's file tools in every mode
 patterns = ["*.pem", "*.key", "*.p12", "id_rsa", "id_ed25519"]
 ```
 
@@ -287,6 +287,8 @@ config/.env`); a client policy never can. A `block` path is refused to
 every mode, whatever either policy says. A write to a `prompt` path is gated as
 a sensitive path. Sensitivity governs the agent's file tools; a shell command
 that reads or writes such a file is governed by the policy's `run_shell` rules.
+`//view` and `//attach` are the user's own commands and are not checked
+against either class.
 
 **xshell's own files are always blocked**, whatever the configuration:
 - the session state directory, which holds every durable session's history,
