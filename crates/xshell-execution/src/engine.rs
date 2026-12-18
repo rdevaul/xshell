@@ -515,6 +515,12 @@ pub struct TurnPolicy {
     /// Applied before every provider request (staged on a copy and committed
     /// once the provider accepts) and after a turn completes. Failed and
     /// cancelled turns restore the pre-turn history.
+    ///
+    /// The retry after a provider refuses a request as too long is the
+    /// exception. The history, and the pre-turn copy a failed turn restores,
+    /// are both shortened in place before the retry is sent, so a turn that
+    /// then fails leaves the session shorter than it found it. Restoring the
+    /// full history would make every later turn overflow the same way.
     pub compactor: Arc<dyn Compactor>,
     /// The tools this agent is offered and may dispatch. Calls outside the
     /// set are refused before approval.
