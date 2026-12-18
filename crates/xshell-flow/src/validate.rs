@@ -448,21 +448,44 @@ impl<'a> Validator<'a> {
         }
     }
 
+    /// Report each region whose chain of parents returns to a region already
+    /// on the chain. A region's answer is recorded once known, so each is
+    /// walked once: walking every chain from its start is quadratic in the
+    /// depth of a valid nesting (M-23).
     fn check_region_parent_cycles(&mut self) {
+        // Whether the chain from a region reaches a cycle.
+        let mut reaches_cycle: BTreeMap<&str, bool> = BTreeMap::new();
+        let mut cyclic = Vec::new();
         for region in &self.flow.regions {
-            let mut seen = BTreeSet::new();
+            let mut chain = Vec::new();
+            let mut on_chain = BTreeSet::new();
             let mut current = Some(region.id.as_str());
-            while let Some(id) = current {
-                if !seen.insert(id) {
-                    self.error(
-                        "F0310",
-                        format!("regions.{}.parent", region.id),
-                        "region parent relationship contains a cycle",
-                    );
-                    break;
+            let found = loop {
+                let Some(id) = current else {
+                    break false;
+                };
+                if let Some(&known) = reaches_cycle.get(id) {
+                    break known;
                 }
+                if !on_chain.insert(id) {
+                    break true;
+                }
+                chain.push(id);
                 current = self.regions.get(id).and_then(|item| item.parent.as_deref());
+            };
+            for id in chain {
+                reaches_cycle.insert(id, found);
             }
+            if found {
+                cyclic.push(region.id.as_str());
+            }
+        }
+        for id in cyclic {
+            self.error(
+                "F0310",
+                format!("regions.{id}.parent"),
+                "region parent relationship contains a cycle",
+            );
         }
     }
 
