@@ -51,7 +51,12 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 // client that submitted the turn. The minimum rises to 40: the daemon must
 // not serve a client that would approve without a key, and a client's
 // approvals would be refused by a daemon it could otherwise speak to.
-pub const SESSION_PROTOCOL_VERSION: u32 = 40;
+//
+// 41 adds the skill-management requests (docs/signed-skills.md §5.1).
+pub const SESSION_PROTOCOL_VERSION: u32 = 41;
+
+/// The session protocol that added the skill requests.
+pub const SKILLS_PROTOCOL_VERSION: u32 = 41;
 
 /// The session protocol that added [`ModelBinding::subagents`].
 pub const SUBAGENT_MODELS_PROTOCOL_VERSION: u32 = 39;
@@ -170,6 +175,9 @@ pub struct SessionConfig {
     /// What sessions may ask for when they contain their shell commands
     /// (see [`crate::ShellBounds`]).
     pub shell: crate::ShellBounds,
+    /// Signed skills: off unless the operator turns them on (see
+    /// docs/signed-skills.md).
+    pub skills: crate::SkillsConfig,
 }
 
 /// Built-in `max_sessions`.
@@ -292,6 +300,13 @@ impl SessionConfig {
         if let Some(file) = config_file {
             patterns.push(anchored(file));
         }
+        // The skill trust files and a store kept outside the state
+        // directory: an agent may neither read nor change who it trusts.
+        let skill_paths = self.skills.protected_paths();
+        for path in &skill_paths {
+            patterns.push(anchored(path));
+            patterns.push(format!("{}/**", anchored(path)));
+        }
         // An audit signing key, wherever an audit directory is: one that
         // `xshell-auditd --directory` names is not known here.
         patterns.push("signing-key".to_owned());
@@ -300,7 +315,8 @@ impl SessionConfig {
         xshell_execution::SensitivePaths::new(patterns).with_protected(
             directories
                 .into_iter()
-                .chain(config_file.map(std::path::Path::to_path_buf)),
+                .chain(config_file.map(std::path::Path::to_path_buf))
+                .chain(skill_paths),
         )
     }
 
@@ -358,6 +374,7 @@ impl Default for SessionConfig {
             max_sessions: DEFAULT_MAX_SESSIONS,
             max_concurrent_turns: DEFAULT_MAX_CONCURRENT_TURNS,
             shell: crate::ShellBounds::default(),
+            skills: crate::SkillsConfig::default(),
         }
     }
 }
@@ -1120,6 +1137,63 @@ mod tests {
         let blocked = config.protected_paths(Some(&state), Some(&local_config), None);
         assert!(blocked.matches(&local_config));
         assert!(!blocked.matches(&project.join("README.md")));
+    }
+
+    #[test]
+    fn the_skill_trust_files_and_an_outside_store_are_always_blocked() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let etc = root.join("etc/xshell");
+        let store = root.join("srv/skills");
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        let signers = etc.join("skill_signers");
+        let revoked = etc.join("skill_revoked");
+        std::fs::write(&signers, "").unwrap();
+        std::fs::write(&revoked, "").unwrap();
+        let config = SessionConfig {
+            skills: crate::SkillsConfig {
+                enabled: true,
+                allowed_signers: Some(signers.clone()),
+                revoked_keys: Some(revoked.clone()),
+                store: Some(store.clone()),
+                ..Default::default()
+            },
+            ..SessionConfig::default()
+        };
+        let blocked = config.protected_paths(Some(&root.join("state")), None, None);
+        for path in [
+            &signers,
+            &revoked,
+            &store,
+            &store.join("yapcad/abc/SKILL.md"),
+        ] {
+            assert!(blocked.matches(path), "{} was not blocked", path.display());
+        }
+        for path in [&signers, &revoked, &store] {
+            assert!(blocked.protected().contains(path), "{}", path.display());
+        }
+        assert!(!blocked.matches(&etc.join("other")));
+
+        // `~` is the home directory, as elsewhere in the configuration.
+        let home = crate::SkillsConfig {
+            allowed_signers: Some("~/.config/xshell/skill_signers".into()),
+            ..Default::default()
+        };
+        let expected =
+            PathBuf::from(std::env::var_os("HOME").unwrap()).join(".config/xshell/skill_signers");
+        assert_eq!(home.protected_paths(), [expected]);
+    }
+
+    #[test]
+    fn enabled_skills_need_trusted_signers() {
+        let config = crate::SkillsConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("allowed_signers"), "{error}");
+        crate::SkillsConfig::default().validate().unwrap();
     }
 
     #[test]

@@ -136,6 +136,39 @@ pub enum ClientRequest {
         session_id: String,
         path: PathBuf,
     },
+    /// Check the skill in a directory on the session host and say what
+    /// installing it would do. Changes nothing. Local only, like the other
+    /// skill requests (docs/signed-skills.md §5.1).
+    SkillInspect {
+        /// Absolute.
+        path: PathBuf,
+    },
+    /// Install the skill in a directory on the session host and make it
+    /// current for its name.
+    SkillInstall {
+        /// Absolute.
+        path: PathBuf,
+        /// The manifest hash the operator was shown by `SkillInspect`: if
+        /// the directory now holds another skill, nothing is installed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<String>,
+        /// Trust this skill's signer for its name from now on, in place of
+        /// the signer it was first installed from.
+        #[serde(default)]
+        replace_signer: bool,
+    },
+    SkillList,
+    /// Check installed skills in full: one, or all of them.
+    SkillVerify {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Remove a skill, or one version of it (a prefix of its manifest hash).
+    SkillRemove {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
+    },
 }
 
 /// Largest image file a client may upload: the store's per-image limit.
@@ -172,6 +205,11 @@ impl ClientRequest {
     /// version when the request sets it.
     pub fn since_protocol(&self) -> u32 {
         match self {
+            Self::SkillInspect { .. }
+            | Self::SkillInstall { .. }
+            | Self::SkillList
+            | Self::SkillVerify { .. }
+            | Self::SkillRemove { .. } => crate::SKILLS_PROTOCOL_VERSION,
             // An older daemon would drop the subagents' models and run them
             // on the session's.
             Self::Create { session } if session.model.subagents.is_some() => {
@@ -273,6 +311,22 @@ pub enum ServerResponse {
     },
     ImageStored {
         image: xshell_core::ImageRef,
+    },
+    SkillCandidate {
+        candidate: xshell_skills::Candidate,
+    },
+    SkillInstalled {
+        skill: xshell_skills::SkillSummary,
+    },
+    SkillList {
+        skills: Vec<xshell_skills::Listed>,
+    },
+    SkillVerified {
+        skills: Vec<xshell_skills::Checked>,
+    },
+    SkillRemoved {
+        name: String,
+        removed: Vec<String>,
     },
     Error {
         code: String,

@@ -28,6 +28,7 @@ xshell-core = { path = "../xshell-core" }
 xshell-execution = { path = "../xshell-execution" }
 xshell-platform = { path = "../xshell-platform" }
 xshell-pty = { path = "../xshell-pty" }
+xshell-skills = { path = "../xshell-skills" }
 
 [dev-dependencies]
 base64.workspace = true

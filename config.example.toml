@@ -268,6 +268,14 @@ pty_escape = "ctrl-]"
 # allowed_read_only = ["~/.cargo", "~/.rustup"]
 # max_network = "none"                   # or "loopback", "full"
 
+# Signed skills (docs/signed-skills.md): off until you name who may sign them
+# and install each one with `xshell skills install DIR`.
+# [session_fabric.skills]
+# enabled = true
+# allowed_signers = "~/.config/xshell/skill_signers"   # OpenSSH allowed_signers
+# revoked_keys = "~/.config/xshell/skill_revoked"      # optional
+# allow_scripts_uncontained = false
+
 # Sensitivity classes: "prompt" paths need approval for agent reads (as
 # sensitive_paths); "block" paths can never be read by agent read tools.
 # [[session_fabric.sensitivity]]

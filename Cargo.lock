@@ -2134,6 +2134,7 @@ dependencies = [
  "xshell-pty",
  "xshell-release",
  "xshell-session",
+ "xshell-skills",
  "xshell-view",
 ]
 
@@ -2255,6 +2256,7 @@ dependencies = [
  "xshell-execution",
  "xshell-platform",
  "xshell-pty",
+ "xshell-skills",
 ]
 
 [[package]]

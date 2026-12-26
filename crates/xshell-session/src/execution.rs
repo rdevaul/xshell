@@ -76,6 +76,9 @@ pub struct DaemonPolicy {
     /// expose: its state directory, configuration file, audit directory and
     /// control token.
     pub protected_paths: Vec<std::path::PathBuf>,
+    /// The installed skills and who is trusted to sign them; `None` when
+    /// skills are off.
+    pub skills: Option<Arc<crate::DaemonSkills>>,
 }
 
 /// A compiled-in [`ContextProvider`], as the daemon's policy holds it.
@@ -110,6 +113,7 @@ impl Default for DaemonPolicy {
             context: None,
             shell: crate::ShellBounds::default(),
             protected_paths: Vec::new(),
+            skills: None,
         }
     }
 }
@@ -215,6 +219,11 @@ impl ExecutionCoordinator {
     /// Turns running now across all sessions.
     pub fn running_turns(&self) -> usize {
         self.inner.running_turns.load(Ordering::Acquire)
+    }
+
+    /// The daemon's skills, if they are on.
+    pub fn skills(&self) -> Option<&Arc<crate::DaemonSkills>> {
+        self.inner.policy.skills.as_ref()
     }
 
     /// The tools providers add to every agent turn.
