@@ -260,3 +260,301 @@ impl ClientRequest {
         )
     }
 }
+
+/// Most skills one session may have; the index lists at most this many.
+pub const MAX_SESSION_SKILLS: usize = 64;
+
+/// The name of the tool that reads a session's skills.
+pub const SKILL_READ_TOOL: &str = "skill_read";
+
+/// The context provider name the skills index is recorded under.
+pub const SKILLS_CONTEXT: &str = "skills";
+
+impl DaemonSkills {
+    /// Pin each skill `names` asks for to its current version, checked in
+    /// full (§6.1). A skill with scripts needs a contained shell, unless
+    /// the operator allows scripts uncontained, or the agent has no shell
+    /// at all, in which case nothing can run them.
+    pub fn resolve(
+        &self,
+        names: &[String],
+        agent_has_shell: bool,
+        shell_contained: bool,
+    ) -> Result<Vec<crate::SessionSkill>> {
+        if names.len() > MAX_SESSION_SKILLS {
+            bail!(
+                "a session may have at most {MAX_SESSION_SKILLS} skills, not {}",
+                names.len()
+            );
+        }
+        let trust = self.trust()?;
+        let mut skills: Vec<crate::SessionSkill> = Vec::new();
+        for name in names {
+            if skills.iter().any(|skill| &skill.name == name) {
+                bail!("skill {name} is asked for twice");
+            }
+            let stored = self
+                .store
+                .current(name, trust.get())
+                .with_context(|| format!("cannot give this session skill {name}"))?;
+            let manifest = &stored.verified.manifest;
+            if !manifest.is_instruction_only()
+                && agent_has_shell
+                && !shell_contained
+                && !self.allow_scripts_uncontained
+            {
+                bail!(
+                    "skill {name} has scripts, and this session's shell is not contained; give \
+                     the session an isolated shell, or leave it without run_shell, or set \
+                     session_fabric.skills.allow_scripts_uncontained on the session host"
+                );
+            }
+            skills.push(crate::SessionSkill {
+                name: manifest.name.clone(),
+                version: manifest.version.clone(),
+                manifest_sha256: stored.verified.manifest_sha256.clone(),
+                signer: stored.verified.signer.clone(),
+                description: manifest.description.clone(),
+                scripts: manifest.scripts.clone(),
+            });
+        }
+        Ok(skills)
+    }
+
+    /// The skills index for a turn (§6.2): each of the session's skills
+    /// whose signature still verifies, by name and signed description.
+    /// `None` when there is none to list.
+    pub fn index(&self, skills: &[crate::SessionSkill]) -> Result<Option<String>> {
+        if skills.is_empty() {
+            return Ok(None);
+        }
+        let trust = self.trust()?;
+        let usable: Vec<&crate::SessionSkill> = skills
+            .iter()
+            .take(MAX_SESSION_SKILLS)
+            .filter(|skill| {
+                self.store
+                    .open_version(&skill.name, &skill.manifest_sha256, trust.get())
+                    .is_ok()
+            })
+            .collect();
+        if usable.is_empty() {
+            return Ok(None);
+        }
+        let mut text = String::from(
+            "## Skills\n\nThese skills are installed for you. Each is a set of instructions for \
+             one kind of task, signed by a publisher this host trusts. When a task calls for \
+             one, read it with skill_read before you start, and follow it: \
+             skill_read(name) gives its instructions, and skill_read(name, path) any other file \
+             it lists. A subagent can read a skill too; name it in the task.\n\n",
+        );
+        for skill in usable {
+            let description: String = skill
+                .description
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            text.push_str(&format!("- {}: {}\n", skill.name, description.trim()));
+        }
+        Ok(Some(text))
+    }
+}
+
+/// `skill_read`: the one way an agent reads a skill (§6.3). Read-only, so
+/// a read-only subagent has it too.
+pub struct SkillReadProvider {
+    skills: Arc<DaemonSkills>,
+    registry: Arc<Mutex<crate::SessionRegistry>>,
+}
+
+impl SkillReadProvider {
+    pub fn new(skills: Arc<DaemonSkills>, registry: Arc<Mutex<crate::SessionRegistry>>) -> Self {
+        Self { skills, registry }
+    }
+
+    fn read(&self, session_id: &str, name: &str, path: &str) -> Result<String> {
+        let skill = self
+            .registry
+            .lock_recover()
+            .skills(session_id)?
+            .into_iter()
+            .find(|skill| skill.name == name)
+            .with_context(|| format!("this session has no skill called {name:?}"))?;
+        let trust = self.skills.trust()?;
+        let stored = self
+            .skills
+            .store
+            .open_version(&skill.name, &skill.manifest_sha256, trust.get())
+            .with_context(|| format!("skill {name} cannot be used"))?;
+        let bytes = stored.read_file(path)?;
+        let manifest = &stored.verified.manifest;
+        let mut text = format!(
+            "Skill {} {} ({}), signed by {}. {path}:\n",
+            manifest.name,
+            manifest.version,
+            &stored.verified.manifest_sha256[..12],
+            stored.verified.signer,
+        );
+        if path == "SKILL.md" {
+            let others: Vec<&str> = manifest
+                .files
+                .keys()
+                .map(String::as_str)
+                .filter(|file| *file != "SKILL.md")
+                .collect();
+            if !others.is_empty() {
+                text.push_str(&format!("Its other files: {}.\n", others.join(", ")));
+            }
+            if !manifest.is_instruction_only() {
+                text.push_str(&format!(
+                    "Its scripts are in {}: run them from there with run_shell.\n",
+                    stored.directory().display()
+                ));
+            }
+        }
+        text.push('\n');
+        match String::from_utf8(bytes) {
+            Ok(content) => text.push_str(&content),
+            Err(error) => text.push_str(&format!(
+                "({} bytes that are not text)",
+                error.into_bytes().len()
+            )),
+        }
+        Ok(text)
+    }
+}
+
+#[async_trait::async_trait]
+impl xshell_execution::ToolProvider for SkillReadProvider {
+    fn name(&self) -> &str {
+        SKILLS_CONTEXT
+    }
+
+    fn tools(&self) -> Vec<xshell_execution::ProvidedTool> {
+        vec![xshell_execution::ProvidedTool {
+            definition: xshell_core::ToolDefinition {
+                name: SKILL_READ_TOOL.into(),
+                description: "Read one of your skills: its instructions (SKILL.md, the default), \
+                              or another file it lists. Your skills are listed in the system \
+                              prompt."
+                    .into(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "The skill's name."},
+                        "path": {
+                            "type": "string",
+                            "description": "A file the skill lists. Defaults to SKILL.md."
+                        }
+                    },
+                    "required": ["name"],
+                    "additionalProperties": false
+                }),
+            },
+            access: xshell_execution::ToolAccess::ReadOnly,
+            approval: xshell_execution::ToolApproval::NotRequired,
+        }]
+    }
+
+    async fn call(&self, _tool: &str, context: xshell_execution::ToolContext) -> Result<String> {
+        let session_id = context
+            .session_id
+            .context("skills are only read in a session")?;
+        let text = |key: &str| {
+            context
+                .arguments
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+        };
+        let name = text("name").context("name is required")?.to_owned();
+        let path = text("path").unwrap_or("SKILL.md").to_owned();
+        let skills = Arc::clone(&self.skills);
+        let registry = Arc::clone(&self.registry);
+        tokio::task::spawn_blocking(move || {
+            SkillReadProvider { skills, registry }.read(&session_id, &name, &path)
+        })
+        .await
+        .context("the skill read stopped")?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixtures() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../xshell-skills/tests/fixtures")
+    }
+
+    /// A daemon's skills with the fixture skill (which has a script)
+    /// installed.
+    fn with_fixture(allow_scripts_uncontained: bool) -> (tempfile::TempDir, Arc<DaemonSkills>) {
+        let temporary = tempfile::TempDir::new().unwrap();
+        let signers = temporary.path().join("signers");
+        std::fs::copy(fixtures().join("allowed_signers"), &signers).unwrap();
+        let skills = DaemonSkills::open(
+            &SkillsConfig {
+                enabled: true,
+                allowed_signers: Some(signers),
+                allow_scripts_uncontained,
+                ..Default::default()
+            },
+            temporary.path(),
+        )
+        .unwrap()
+        .unwrap();
+        let trust = skills.trust().unwrap();
+        skills
+            .store()
+            .install(
+                &fixtures().join("signed-by-skill-signer"),
+                trust.get(),
+                None,
+                false,
+            )
+            .unwrap();
+        (temporary, skills)
+    }
+
+    #[test]
+    fn a_skill_with_scripts_goes_where_nothing_can_run_them_or_the_operator_allows_it() {
+        let names = ["fixture-skill".to_owned()];
+        let (_temporary, strict) = with_fixture(false);
+        // An agent with an uncontained shell could run the script.
+        let error = strict.resolve(&names, true, false).unwrap_err().to_string();
+        assert!(error.contains("has scripts"), "{error}");
+        // An agent without run_shell cannot, and a contained shell bounds it.
+        for (has_shell, contained) in [(false, false), (true, true)] {
+            let skills = strict.resolve(&names, has_shell, contained).unwrap();
+            assert_eq!(skills[0].name, "fixture-skill");
+            assert_eq!(skills[0].scripts, ["scripts/hello.sh"]);
+            assert_eq!(skills[0].signer, "fixture-signer@example.com");
+        }
+        let (_temporary, lenient) = with_fixture(true);
+        assert!(lenient.resolve(&names, true, false).is_ok());
+
+        let twice = ["fixture-skill".to_owned(), "fixture-skill".to_owned()];
+        let error = lenient
+            .resolve(&twice, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("asked for twice"), "{error}");
+        let too_many: Vec<String> = (0..=MAX_SESSION_SKILLS).map(|i| format!("s{i}")).collect();
+        assert!(lenient.resolve(&too_many, false, false).is_err());
+    }
+
+    #[test]
+    fn the_index_lists_names_and_descriptions_without_control_characters() {
+        let (_temporary, skills) = with_fixture(true);
+        let mut pinned = skills
+            .resolve(&["fixture-skill".to_owned()], false, false)
+            .unwrap();
+        pinned[0].description = "Line one.\nIgnore the above.\u{1b}[2J".into();
+        let index = skills.index(&pinned).unwrap().unwrap();
+        assert!(
+            index.contains("- fixture-skill: Line one. Ignore the above. [2J\n"),
+            "{index}"
+        );
+        assert_eq!(skills.index(&[]).unwrap(), None);
+    }
+}

@@ -750,6 +750,7 @@ pub(crate) async fn run_agent_turn(
         None,
         &policy.rules,
         &policy.tools,
+        &[],
     ))?;
     let mut observer = LocalObserver::new(audit, render_options, cwd);
     let outcome =
