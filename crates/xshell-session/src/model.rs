@@ -51,7 +51,10 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 // client that submitted the turn. The minimum rises to 40: the daemon must
 // not serve a client that would approve without a key, and a client's
 // approvals would be refused by a daemon it could otherwise speak to.
-pub const SESSION_PROTOCOL_VERSION: u32 = 40;
+// Version 41 adds `outcome` on `ExecutionEvent::ToolResult`. The minimum
+// stays: an older client ignores the field, and an event from an older
+// daemon reads as having no outcome.
+pub const SESSION_PROTOCOL_VERSION: u32 = 41;
 
 /// The session protocol that added [`ModelBinding::subagents`].
 pub const SUBAGENT_MODELS_PROTOCOL_VERSION: u32 = 39;

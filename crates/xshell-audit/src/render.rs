@@ -391,11 +391,17 @@ pub fn summary(event: &AuditEvent) -> String {
         AuditEvent::ToolResult {
             name,
             result,
+            outcome,
             images,
             ..
         } => format!(
-            "{} -> {}{} ({} bytes)",
+            "{}{} -> {}{} ({} bytes)",
             one_line(name, 40),
+            // An ordinary result needs no label; any other outcome is said.
+            match outcome.as_deref() {
+                None | Some("ok") => String::new(),
+                Some(other) => format!(" [{}]", one_line(other, 20)),
+            },
             one_line(result, 120),
             if images.is_empty() {
                 String::new()
@@ -970,9 +976,36 @@ mod tests {
             call_id: "c".into(),
             name: "run_shell\x1b[31m".into(),
             result: hostile.into(),
+            outcome: None,
             images: Vec::new(),
         };
         assert!(!summary(&event).contains('\x1b'));
+    }
+
+    #[test]
+    fn f26_a_tool_result_shows_an_outcome_other_than_ok() {
+        let result = |outcome: Option<&str>| AuditEvent::ToolResult {
+            call_id: "c".into(),
+            name: "run_shell".into(),
+            result: "tool error: looks bad".into(),
+            outcome: outcome.map(str::to_owned),
+            images: Vec::new(),
+        };
+        // A record from before the field, and an ordinary result, read as
+        // they did.
+        assert!(summary(&result(None)).starts_with("run_shell -> "));
+        assert!(summary(&result(Some("ok"))).starts_with("run_shell -> "));
+        assert!(summary(&result(Some("refused"))).starts_with("run_shell [refused] -> "));
+        assert!(!summary(&result(Some("x\x1b[2J"))).contains('\x1b'));
+
+        // The field is absent, not null, when there is no outcome, so an
+        // earlier record's bytes are unchanged.
+        let old = serde_json::to_value(result(None)).unwrap();
+        assert!(old.get("outcome").is_none(), "{old}");
+        assert_eq!(
+            serde_json::to_value(result(Some("timed_out"))).unwrap()["outcome"],
+            "timed_out"
+        );
     }
 
     #[test]

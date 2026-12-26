@@ -835,6 +835,12 @@ fn the_daemon_policy_always_allows_a_listed_command_without_a_prompt() {
     let events = events(&output);
     assert!(!names(&events).contains(&"approval_needed"), "{events:?}");
     assert!(marker.exists());
+    // The command ran, and the event says so (F26).
+    let result = events
+        .iter()
+        .find(|event| event["event"] == "tool_result")
+        .unwrap();
+    assert_eq!(result["outcome"], "ok", "{result}");
 }
 
 #[test]
@@ -1062,7 +1068,13 @@ fn f24_the_daemons_own_state_and_config_are_never_read() {
     assert!(
         results.iter().all(|result| result.contains("blocked")),
         "{results:?}"
-    );
+    ); // A blocked call was not run, and the event says so (F26).
+    for event in events
+        .iter()
+        .filter(|event| event["event"] == "tool_result")
+    {
+        assert_eq!(event["outcome"], "refused", "{event}");
+    }
 }
 
 /// Spawn `xshell run` with a pipe on descriptor 3 for approval decisions.

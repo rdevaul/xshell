@@ -1174,6 +1174,7 @@ mod tests {
                 call_id: "call-1".into(),
                 name: "run_shell".into(),
                 result: "exit status: 0".into(),
+                outcome: None,
                 images: Vec::new(),
             },
             AuditEvent::AgentError {

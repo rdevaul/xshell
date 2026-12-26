@@ -10,6 +10,7 @@
 //! `docs/tool-providers.md` for the design.
 
 use crate::engine::CancellationFlag;
+use crate::outcome::{ToolOutcome, ToolOutput};
 use crate::tools::{Tool, truncate};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
@@ -404,9 +405,12 @@ pub(crate) async fn execute_provided(
     tool: &RegisteredTool,
     call: &ToolCall,
     scope: CallScope<'_>,
-) -> String {
+) -> ToolOutput {
     let Some(arguments) = call.arguments.as_object() else {
-        return format!("tool error: {} arguments must be a JSON object", call.name);
+        return ToolOutput::error(format!(
+            "tool error: {} arguments must be a JSON object",
+            call.name
+        ));
     };
     let context = ToolContext {
         arguments: arguments.clone(),
@@ -423,28 +427,35 @@ pub(crate) async fn execute_provided(
         joined = tokio::time::timeout(scope.timeout, &mut task) => joined,
         () = scope.cancellation.wait() => {
             task.abort();
-            return format!(
-                "tool error: {} cancelled with the agent turn; {OUTCOME_UNKNOWN}",
-                call.name
+            return ToolOutput::new(
+                ToolOutcome::Unknown,
+                format!(
+                    "tool error: {} cancelled with the agent turn; {OUTCOME_UNKNOWN}",
+                    call.name
+                ),
             );
         }
     };
     match outcome {
-        Ok(Ok(Ok(output))) => truncate(output),
-        Ok(Ok(Err(error))) => format!("tool error: {error:#}"),
-        Ok(Err(join_error)) if join_error.is_panic() => {
-            format!(
-                "tool error: {} failed unexpectedly (provider panicked)",
-                call.name
-            )
-        }
-        Ok(Err(_)) => format!("tool error: {} was stopped", call.name),
+        Ok(Ok(Ok(output))) => ToolOutput::ok(truncate(output)),
+        Ok(Ok(Err(error))) => ToolOutput::error(format!("tool error: {error:#}")),
+        Ok(Err(join_error)) if join_error.is_panic() => ToolOutput::error(format!(
+            "tool error: {} failed unexpectedly (provider panicked)",
+            call.name
+        )),
+        Ok(Err(_)) => ToolOutput::new(
+            ToolOutcome::Unknown,
+            format!("tool error: {} was stopped", call.name),
+        ),
         Err(_elapsed) => {
             task.abort();
-            format!(
-                "tool error: {} did not finish within {} s; {OUTCOME_UNKNOWN}",
-                call.name,
-                scope.timeout.as_secs()
+            ToolOutput::new(
+                ToolOutcome::Unknown,
+                format!(
+                    "tool error: {} did not finish within {} s; {OUTCOME_UNKNOWN}",
+                    call.name,
+                    scope.timeout.as_secs()
+                ),
             )
         }
     }
@@ -635,6 +646,7 @@ pub(crate) mod tests {
             scope(timeout, CancellationFlag::default()),
         )
         .await
+        .text
     }
 
     #[tokio::test]
@@ -680,6 +692,9 @@ pub(crate) mod tests {
             scope(Duration::from_secs(60), cancellation),
         )
         .await;
+        // xshell stopped waiting; whether the tool took effect is not known.
+        assert_eq!(result.outcome, ToolOutcome::Unknown);
+        let result = result.text;
         assert!(result.contains("cancelled"), "{result}");
         assert!(result.contains("outcome_unknown"), "{result}");
     }

@@ -1097,6 +1097,7 @@ give its approval_key; denied",
             call_id,
             name,
             result,
+            outcome,
             images,
         } => {
             output.event(tagged(json!({
@@ -1104,6 +1105,7 @@ give its approval_key; denied",
                 "call_id": call_id,
                 "name": name,
                 "result": result,
+                "outcome": outcome,
                 "images": (!images.is_empty()).then_some(images),
             })));
         }

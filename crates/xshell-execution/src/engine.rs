@@ -1,6 +1,7 @@
 use crate::budget::{BudgetExhausted, TurnBudget, TurnLimits};
 use crate::call_id::CallIds;
 use crate::environment::remove_credentials;
+use crate::outcome::{ToolOutcome, ToolOutput};
 use crate::process::{
     LINGER_GRACE, ShellEnd, configure_process_group, restrict_inherited_descriptors,
     supervise_shell,
@@ -262,6 +263,11 @@ pub enum ExecutionEvent {
         call_id: String,
         name: String,
         result: String,
+        /// How the call ended. `result` is text for the model, and a tool's
+        /// own output can read like a failure, so this is the field to go
+        /// by. Absent only in an event from a build that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<ToolOutcome>,
         /// Images the tool produced, such as the file `view_image` showed.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<xshell_core::ImageRef>,
@@ -1489,18 +1495,16 @@ Continue the task. If it is complete, say so."
 
             let mut subagent_aborted = false;
             let mut result_images = Vec::new();
-            let result = if denied_by_policy {
-                "tool denied by the approval policy".into()
+            let output = if denied_by_policy {
+                ToolOutput::refused("tool denied by the approval policy")
             } else if decision != ApprovalDecision::Approve {
                 // Say who denied it: the model is told, and so is anyone
                 // reading the transcript.
-                match approver {
-                    None => "tool denied: the approval mode is off".into(),
-                    Some(Approver::NoApprover) => {
-                        "tool denied: nobody was available to approve it".into()
-                    }
-                    Some(_) => "tool denied by user".into(),
-                }
+                ToolOutput::refused(match approver {
+                    None => "tool denied: the approval mode is off",
+                    Some(Approver::NoApprover) => "tool denied: nobody was available to approve it",
+                    Some(_) => "tool denied by user",
+                })
             } else if tool.is(Tool::DelegateTask) {
                 // A delegation counts as tool activity even if the subagent
                 // ran nothing, so the parent's turn never rolls back over
@@ -1544,7 +1548,9 @@ Continue the task. If it is complete, say so."
                         text
                     }
                     // Unreachable: the tool is only in the set with a store.
-                    None => "tool error: view_image is not available to this agent".into(),
+                    None => {
+                        ToolOutput::refused("tool error: view_image is not available to this agent")
+                    }
                 }
             } else {
                 observed_tool_activity = true;
@@ -1562,15 +1568,17 @@ Continue the task. If it is complete, say so."
             // Jobs that ended since the root agent was last told, once. Only
             // the root agent is told: it started them, and a subagent that
             // took the once-only notice would leave it never knowing.
+            let outcome = output.outcome;
             let result = if policy.agent_scope.is_none() {
-                result + &budget.jobs().take_notices()
+                output.text + &budget.jobs().take_notices()
             } else {
-                result
+                output.text
             };
             observer.emit(ExecutionEvent::ToolResult {
                 call_id: scoped.id.clone(),
                 name: call.name.clone(),
                 result: result.clone(),
+                outcome: Some(outcome),
                 images: result_images.clone(),
             });
             budget.record_tool_output(result.len());
@@ -1696,7 +1704,7 @@ is returned to the other agent as the task's result, so make it a complete, self
 answer that states what you found and anything you could not determine.";
 
 struct Delegation {
-    result: String,
+    result: ToolOutput,
     aborted: bool,
 }
 
@@ -1719,7 +1727,7 @@ async fn run_delegation(
     number: usize,
 ) -> Delegation {
     let refused = |message: String| Delegation {
-        result: format!("tool error: {message}"),
+        result: ToolOutput::error(format!("tool error: {message}")),
         aborted: false,
     };
     let task = match call
@@ -1816,6 +1824,15 @@ async fn run_delegation(
     .await;
     let aborted = child.aborted;
 
+    // The delegation's own outcome, beside the status its `SubagentFinished`
+    // event carries: a subagent that was stopped did not fail.
+    let tool_outcome = match &outcome {
+        Ok(()) if aborted => ToolOutcome::Cancelled,
+        Ok(()) => ToolOutcome::Ok,
+        Err(error) if error.downcast_ref::<BudgetExhausted>().is_some() => ToolOutcome::Error,
+        Err(_) if observer.cancellation().is_cancelled() => ToolOutcome::Cancelled,
+        Err(_) => ToolOutcome::Error,
+    };
     let (status, message, result) = match outcome {
         Ok(()) if aborted => (
             "aborted",
@@ -1851,7 +1868,7 @@ async fn run_delegation(
         message,
     });
     Delegation {
-        result: truncate(result),
+        result: ToolOutput::new(tool_outcome, truncate(result)),
         aborted,
     }
 }
@@ -1942,6 +1959,7 @@ fn refuse_tool_call(
         call_id: scoped.id.clone(),
         name: call.name.clone(),
         result: result.clone(),
+        outcome: Some(ToolOutcome::Refused),
         images: Vec::new(),
     });
     history.push(ChatMessage::tool_result(call, result));
@@ -7150,6 +7168,111 @@ the agent returned an invalid response: invalid arguments for tool {F16_INJECTIO
             .unwrap();
             assert_eq!(adapter.requests.len(), 1 + allowed);
         }
+    }
+
+    /// The outcome of each tool result, by call id.
+    fn tool_outcomes(events: &[ExecutionEvent]) -> Vec<(&str, Option<ToolOutcome>)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::ToolResult {
+                    call_id, outcome, ..
+                } => Some((call_id.as_str(), *outcome)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn f26_every_tool_result_says_how_the_call_ended() {
+        let temporary = TempDir::new().unwrap();
+        let named = |id: &str, name: &str, arguments: serde_json::Value| ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments,
+        };
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([
+                AssistantResponse {
+                    tool_calls: vec![
+                        // Output that reads like a failure is not one.
+                        shell_call("imitation", "printf 'tool error: not really'"),
+                        // The command ran; its status is in the text.
+                        shell_call("nonzero", "exit 7"),
+                        shell_call("denied", "true"),
+                        named("unknown-tool", "delete_everything", json!({})),
+                        named("missing", "read_file", json!({"path": "no-such-file"})),
+                        shell_call("slow", "sleep 30"),
+                    ],
+                    ..Default::default()
+                },
+                AssistantResponse {
+                    content: "done".into(),
+                    ..Default::default()
+                },
+            ]),
+            requests: Vec::new(),
+        };
+        let policy = TurnPolicy::new(ApprovalPolicy::Ask).with_limits(TurnLimits {
+            shell_timeout: Duration::from_secs(1),
+            ..TurnLimits::default()
+        });
+        let mut observer = recording_observer([
+            ApprovalDecision::Approve,
+            ApprovalDecision::Approve,
+            ApprovalDecision::Deny,
+            ApprovalDecision::Approve,
+        ]);
+        run_agent_turn(
+            &mut adapter,
+            &mut Vec::new(),
+            "go".into(),
+            temporary.path(),
+            &policy,
+            &mut observer,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            tool_outcomes(&observer.events),
+            [
+                ("imitation", Some(ToolOutcome::Ok)),
+                ("nonzero", Some(ToolOutcome::Ok)),
+                ("denied", Some(ToolOutcome::Refused)),
+                ("unknown-tool", Some(ToolOutcome::Refused)),
+                ("missing", Some(ToolOutcome::Error)),
+                ("slow", Some(ToolOutcome::TimedOut)),
+            ]
+        );
+        let results = tool_results(&observer.events);
+        assert!(
+            results[0].1.contains("tool error: not really"),
+            "{results:?}"
+        );
+        assert!(results[1].1.starts_with("exit status: 7"), "{results:?}");
+        assert!(results[4].1.starts_with("tool error:"), "{results:?}");
+    }
+
+    #[test]
+    fn f26_a_tool_result_without_an_outcome_still_reads() {
+        // What a daemon older than protocol 41 sends.
+        let old =
+            json!({"type": "tool_result", "call_id": "a", "name": "run_shell", "result": "x"});
+        let event: ExecutionEvent = serde_json::from_value(old.clone()).unwrap();
+        assert!(matches!(
+            &event,
+            ExecutionEvent::ToolResult { outcome: None, .. }
+        ));
+        assert_eq!(serde_json::to_value(&event).unwrap(), old);
+        let new = ExecutionEvent::ToolResult {
+            call_id: "a".into(),
+            name: "run_shell".into(),
+            result: "x".into(),
+            outcome: Some(ToolOutcome::TimedOut),
+            images: Vec::new(),
+        };
+        assert_eq!(serde_json::to_value(&new).unwrap()["outcome"], "timed_out");
     }
 
     #[tokio::test]

@@ -654,6 +654,7 @@ mod tests {
                 call_id: "call-1".into(),
                 name: "view_image".into(),
                 result: "image attached".into(),
+                outcome: None,
                 images: vec![image],
             })
             .unwrap();

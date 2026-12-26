@@ -207,12 +207,14 @@ client, so it cannot be approved from here. Answer n to deny the call or q to en
                             call_id,
                             name,
                             result,
+                            outcome,
                             images,
                         } => {
                             audit.append_execution(AuditEvent::ToolResult {
                                 call_id,
                                 name,
                                 result: result.clone(),
+                                outcome: outcome.map(|outcome| outcome.as_str().to_owned()),
                                 images: images.iter().map(xshell_session::audit_image).collect(),
                             })?;
                             print!("{tag}");
@@ -633,6 +635,7 @@ impl TurnObserver for LocalObserver<'_> {
                 call_id,
                 name,
                 result,
+                outcome,
                 images,
             } => {
                 // Only for tools that are read-only: not run_shell, and not
@@ -650,6 +653,7 @@ impl TurnObserver for LocalObserver<'_> {
                     call_id,
                     name,
                     result: result.clone(),
+                    outcome: outcome.map(|outcome| outcome.as_str().to_owned()),
                     images: images.iter().map(xshell_session::audit_image).collect(),
                 });
                 print!("{tag}");

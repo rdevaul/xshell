@@ -71,6 +71,13 @@ exactly.
 
 Changes by version, newest first:
 
+- v41 adds `outcome` on the `tool_result` execution event: `ok`, `error`,
+  `refused`, `cancelled`, `timed_out` or `unknown` (see
+  [headless events](headless.md)). The minimum stays at 40: an older client
+  ignores the field, and an event from an older daemon has none.
+- v40 adds `approval_key` on the accepted response and on `approve` (see
+  [Who may control the daemon](#who-may-control-the-daemon)). The minimum
+  rises to 40.
 - v39 adds `subagents` on the model binding (see
   [Subagent models](#subagent-models)), `model` on the `subagent_started`
   event, and `last_prompt` on a turn's token usage. The minimum stays at 36:
