@@ -179,6 +179,24 @@ export OPENROUTER_API_KEY='your-key-here'
 cargo run -p xshell-cli -- --profile openrouter-qwen
 ```
 
+OpenAI's own models use the same `provider = "openai"`. For a reasoning
+model, set `api = "responses"`: xshell then speaks the Responses API, which
+returns the model's reasoning so that it can be sent back with the next tool
+step, where Chat Completions discards it between steps. The reasoning arrives
+encrypted, is kept with the session, and nothing is stored at OpenAI. `effort`
+sets how much the model reasons, on either API (see
+[docs/openai-provider.md](docs/openai-provider.md)).
+
+```toml
+[models.gpt]
+provider = "openai"
+api = "responses"
+model = "YOUR_OPENAI_REASONING_MODEL"
+api_key_env = "OPENAI_API_KEY"
+effort = "medium"
+max_output_tokens = 32768
+```
+
 Anthropic models use `provider = "anthropic"`, which speaks the Messages API
 directly (see [docs/anthropic-provider.md](docs/anthropic-provider.md)). Set
 `effort` explicitly, since its default differs by model. Thinking stays off

@@ -639,6 +639,73 @@ impl AnthropicSettings {
     }
 }
 
+/// Settings only the OpenAI provider reads. They travel with a model
+/// binding, as [`AnthropicSettings`] do. The output limit is not here: it
+/// is [`AnthropicSettings::max_output_tokens`], which both providers send.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAiSettings {
+    /// Which API the endpoint is spoken to with: "chat" (Chat Completions,
+    /// the default) or "responses" (the Responses API).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
+    /// How much the model reasons, such as "low" or "high". Sent as it is;
+    /// the values a model takes are the endpoint's to check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Responses API only: ask for a summary of the model's reasoning,
+    /// "auto", "concise" or "detailed". Unset: none is asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_summary: Option<String>,
+}
+
+impl OpenAiSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether the profile chose the Responses API.
+    pub fn uses_responses(&self) -> bool {
+        self.api.as_deref() == Some("responses")
+    }
+
+    /// Refuse a value no endpoint takes, before a request is made with it.
+    pub fn validate(&self) -> Result<(), String> {
+        match self.api.as_deref() {
+            None | Some("chat" | "responses") => {}
+            Some(other) => {
+                return Err(format!(
+                    "api must be \"chat\" or \"responses\", not {other:?}"
+                ));
+            }
+        }
+        if let Some(effort) = &self.effort
+            && (effort.is_empty()
+                || effort.len() > 32
+                || !effort
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte == b'_' || byte == b'-'))
+        {
+            return Err(format!(
+                "effort must be a lowercase word such as \"low\" or \"high\", not {effort:?}"
+            ));
+        }
+        match self.reasoning_summary.as_deref() {
+            None => {}
+            Some(_) if !self.uses_responses() => {
+                return Err("reasoning_summary needs api = \"responses\"".into());
+            }
+            Some("auto" | "concise" | "detailed") => {}
+            Some(other) => {
+                return Err(format!(
+                    "reasoning_summary must be \"auto\", \"concise\" or \"detailed\", not {other:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentDescriptor {
     pub id: String,

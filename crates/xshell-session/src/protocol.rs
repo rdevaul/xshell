@@ -1,8 +1,7 @@
 use crate::{
     ApprovalReply, AttachmentRole, EventBatch, ImageResource, MIN_SESSION_PROTOCOL_VERSION,
-    ModelBinding, PtySize, PtyTicket, SESSION_PROTOCOL_VERSION, SUBAGENT_MODELS_PROTOCOL_VERSION,
-    SessionCreation, SessionDescriptor, SessionSnapshot, ShellCompletionResult, TurnInput,
-    ViewResource,
+    ModelBinding, PtySize, PtyTicket, SESSION_PROTOCOL_VERSION, SessionCreation, SessionDescriptor,
+    SessionSnapshot, ShellCompletionResult, TurnInput, ViewResource,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -172,20 +171,20 @@ impl ClientRequest {
     /// version when the request sets it.
     pub fn since_protocol(&self) -> u32 {
         match self {
-            // An older daemon would drop the subagents' models and run them
-            // on the session's.
-            Self::Create { session } if session.model.subagents.is_some() => {
-                SUBAGENT_MODELS_PROTOCOL_VERSION
-            }
-            Self::Update { model, .. } if model.subagents.is_some() => {
-                SUBAGENT_MODELS_PROTOCOL_VERSION
-            }
+            // An older daemon would drop what it does not read from a
+            // binding: it would run subagents on the session's model, and
+            // speak Chat Completions without a profile's OpenAI settings.
+            Self::Create { session } => session
+                .model
+                .since_protocol()
+                .unwrap_or(MIN_SESSION_PROTOCOL_VERSION),
+            Self::Update { model, .. } => model
+                .since_protocol()
+                .unwrap_or(MIN_SESSION_PROTOCOL_VERSION),
             Self::Open { .. }
             | Self::List
-            | Self::Create { .. }
             | Self::Attach { .. }
             | Self::Switch { .. }
-            | Self::Update { .. }
             | Self::Snapshot { .. }
             | Self::Submit { .. }
             | Self::Events { .. }
@@ -282,6 +281,8 @@ pub enum ServerResponse {
 
 #[cfg(test)]
 mod tests {
+    use crate::SUBAGENT_MODELS_PROTOCOL_VERSION;
+
     #[test]
     fn a_binding_with_subagent_models_is_not_sent_to_an_older_daemon() {
         let model = |subagents: Option<Box<crate::SubagentBindings>>| ModelBinding {
@@ -297,6 +298,7 @@ mod tests {
             vision: false,
             max_images: None,
             anthropic: Default::default(),
+            openai: Default::default(),
             subagents,
         };
         let update = |subagents| ClientRequest::Update {
@@ -327,6 +329,28 @@ mod tests {
         assert_eq!(
             create(subagents()).since_protocol(),
             SUBAGENT_MODELS_PROTOCOL_VERSION
+        );
+        // A binding with OpenAI settings needs a daemon that reads them,
+        // whether it is the session's model or a subagent's.
+        let mut reasoning = model(None);
+        reasoning.openai.api = Some("responses".into());
+        let with_openai = |model: ModelBinding| ClientRequest::Update {
+            session_id: "s".into(),
+            model,
+            cwd: "/".into(),
+            history: Vec::new(),
+        };
+        assert_eq!(
+            with_openai(reasoning.clone()).since_protocol(),
+            crate::OPENAI_SETTINGS_PROTOCOL_VERSION
+        );
+        let delegating = model(Some(Box::new(crate::SubagentBindings {
+            default: Some(reasoning),
+            inherit: None,
+        })));
+        assert_eq!(
+            with_openai(delegating).since_protocol(),
+            crate::OPENAI_SETTINGS_PROTOCOL_VERSION
         );
         // The minimum has since passed this version (F27 raised it to 40),
         // so every peer now reads the field and the gate no longer refuses

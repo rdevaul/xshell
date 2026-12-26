@@ -51,6 +51,7 @@ fn model(name: &str) -> ModelBinding {
         vision: false,
         max_images: None,
         anthropic: Default::default(),
+        openai: Default::default(),
         subagents: None,
     }
 }
@@ -1453,6 +1454,7 @@ fn f3_sigterm_cancels_agent_tool_process_group_before_exit() {
                 vision: false,
                 max_images: None,
                 anthropic: Default::default(),
+                openai: Default::default(),
                 subagents: None,
             },
             cwd: temporary.path().into(),
@@ -1714,6 +1716,7 @@ fn attached_and_viewed_images_reach_the_model_re_encoded_and_bounded() {
         vision,
         max_images: None,
         anthropic: Default::default(),
+        openai: Default::default(),
         subagents: None,
     };
     let creation = |name: &str, vision| SessionCreation {
@@ -1893,6 +1896,7 @@ fn a_vision_model_is_shown_the_sessions_stored_images() {
         vision,
         max_images: None,
         anthropic: Default::default(),
+        openai: Default::default(),
         subagents: None,
     };
     let session = client
@@ -2217,6 +2221,7 @@ fn agent_turn_waits_for_remote_approval_then_continues() {
                 vision: false,
                 max_images: None,
                 anthropic: Default::default(),
+                openai: Default::default(),
                 subagents: None,
             },
             cwd: temporary.path().into(),
@@ -2381,6 +2386,7 @@ fn f9_tool_call_from_an_unfinished_stream_never_runs() {
                 vision: false,
                 max_images: None,
                 anthropic: Default::default(),
+                openai: Default::default(),
                 subagents: None,
             },
             cwd: temporary.path().into(),
@@ -2484,6 +2490,7 @@ fn a_dropped_response_is_retried_and_the_turn_completes() {
                 vision: false,
                 max_images: None,
                 anthropic: Default::default(),
+                openai: Default::default(),
                 subagents: None,
             },
             cwd: temporary.path().into(),
@@ -2619,6 +2626,7 @@ fn subagent_approval_round_trips_through_the_daemon_under_its_scoped_id() {
                 vision: false,
                 max_images: None,
                 anthropic: Default::default(),
+                openai: Default::default(),
                 subagents: None,
             },
             cwd: temporary.path().into(),
@@ -2955,6 +2963,7 @@ fn f1_failed_agent_effect_survives_durable_session_reload() {
                     vision: false,
                     max_images: None,
                     anthropic: Default::default(),
+                    openai: Default::default(),
                     subagents: None,
                 },
                 cwd: temporary.path().into(),
@@ -3380,6 +3389,7 @@ fn daemon_clamps_client_approval_to_its_configured_ceiling() {
                 vision: false,
                 max_images: None,
                 anthropic: Default::default(),
+                openai: Default::default(),
                 subagents: None,
             },
             cwd: temporary.path().into(),
@@ -3609,6 +3619,7 @@ fn h3_audit_records_turn_authority_and_what_decided_each_call() {
                 vision: false,
                 max_images: None,
                 anthropic: Default::default(),
+                openai: Default::default(),
                 subagents: None,
             },
             cwd: temporary.path().into(),
@@ -4328,6 +4339,7 @@ fn daemon_clamps_requested_limits_to_its_ceiling_and_enforces_them() {
                 vision: false,
                 max_images: None,
                 anthropic: Default::default(),
+                openai: Default::default(),
                 subagents: None,
             },
             cwd: temporary.path().into(),
@@ -4445,6 +4457,7 @@ fn f23_binding(base_url: &str, api_key_env: Option<&str>) -> ModelBinding {
         vision: false,
         max_images: None,
         anthropic: Default::default(),
+        openai: Default::default(),
         subagents: None,
     }
 }

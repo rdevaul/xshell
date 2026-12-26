@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xshell_adapters::AnthropicOptions;
 use xshell_audit::AuditConfig;
-use xshell_core::AnthropicSettings;
+use xshell_core::{AnthropicSettings, OpenAiSettings};
 use xshell_execution::{
     CommandCredential, CredentialCommandSpec, LimitSettings, Policy, PolicyConfig, TurnLimits,
 };
@@ -87,10 +87,20 @@ pub struct ModelProfile {
     /// Anthropic only: the `anthropic-version` header.
     #[serde(default)]
     pub api_version: Option<String>,
-    /// Anthropic only: the effort level. Always set it: the default differs
-    /// by model.
+    /// Anthropic: the effort level. Always set it: the default differs by
+    /// model. OpenAI: how much the model reasons (`reasoning_effort`), sent
+    /// only when set.
     #[serde(default)]
     pub effort: Option<String>,
+    /// OpenAI only: "chat" for Chat Completions (the default) or
+    /// "responses" for the Responses API, which carries a reasoning model's
+    /// reasoning from one tool step to the next.
+    #[serde(default)]
+    pub api: Option<String>,
+    /// OpenAI with `api = "responses"` only: ask for a summary of the
+    /// reasoning, "auto", "concise" or "detailed".
+    #[serde(default)]
+    pub reasoning_summary: Option<String>,
     /// Anthropic only: "adaptive" or "omit".
     #[serde(default)]
     pub thinking: Option<String>,
@@ -134,7 +144,11 @@ impl ModelProfile {
         AnthropicSettings {
             auth: self.auth.clone(),
             api_version: self.api_version.clone(),
-            effort: self.effort.clone(),
+            // On an OpenAI profile the effort is an OpenAI setting.
+            effort: self
+                .effort
+                .clone()
+                .filter(|_| self.provider != Provider::Openai),
             thinking: self.thinking.clone(),
             thinking_display: self.thinking_display.clone(),
             max_output_tokens: self.max_output_tokens,
@@ -145,6 +159,18 @@ impl ModelProfile {
             compact_at_tokens: self.compact_at_tokens,
             compact_instructions: self.compact_instructions.clone(),
             history: self.history.clone(),
+        }
+    }
+
+    /// The profile's OpenAI settings, which are empty for other providers.
+    pub fn openai_settings(&self) -> OpenAiSettings {
+        OpenAiSettings {
+            api: self.api.clone(),
+            effort: self
+                .effort
+                .clone()
+                .filter(|_| self.provider == Provider::Openai),
+            reasoning_summary: self.reasoning_summary.clone(),
         }
     }
 
@@ -166,6 +192,13 @@ impl ModelProfile {
     fn validate(&self, name: &str) -> Result<()> {
         self.credential_command(name)?;
         let settings = self.anthropic_settings();
+        if self.provider == Provider::Openai {
+            self.openai_settings()
+                .validate()
+                .map_err(anyhow::Error::msg)?;
+        } else if self.api.is_some() || self.reasoning_summary.is_some() {
+            bail!("api and reasoning_summary apply only to provider = \"openai\"");
+        }
         if self.provider == Provider::Anthropic {
             AnthropicOptions::from_settings(&settings).map_err(anyhow::Error::msg)?;
         } else {
@@ -178,9 +211,9 @@ impl ModelProfile {
             }
             if !others.is_default() {
                 bail!(
-                    "auth, api_version, effort, thinking, thinking_display, betas, send_betas, \
+                    "auth, api_version, thinking, thinking_display, betas, send_betas, \
 cache_ttl, context_management, compact_at_tokens, compact_instructions and history apply only to \
-provider = \"anthropic\", and max_output_tokens to \"anthropic\" and \"openai\""
+provider = \"anthropic\", and effort and max_output_tokens to \"anthropic\" and \"openai\""
                 );
             }
         }
@@ -238,6 +271,7 @@ impl ActiveModel {
             vision: self.vision,
             max_images: self.max_images,
             anthropic: self.anthropic.clone(),
+            openai: self.openai.clone(),
             subagents: None,
         }
     }
@@ -268,6 +302,7 @@ impl ActiveModel {
             vision: binding.vision,
             max_images: binding.max_images,
             anthropic: binding.anthropic,
+            openai: binding.openai,
             origin_host_id: None,
         })
     }
@@ -302,6 +337,8 @@ pub struct ActiveModel {
     pub max_images: Option<usize>,
     /// Settings for the Anthropic provider; empty for the others.
     pub anthropic: AnthropicSettings,
+    /// Settings for the OpenAI provider; empty for the others.
+    pub openai: OpenAiSettings,
     /// The host whose session supplied this binding, or `None` when it came
     /// from this client's own configuration and command line. A binding a
     /// host supplied is that host's to use: it is never sent to another
@@ -422,6 +459,10 @@ impl XshellConfig {
                 .filter(|profile| profile.provider == provider)
                 .map(ModelProfile::anthropic_settings)
                 .unwrap_or_default(),
+            openai: selected
+                .filter(|profile| profile.provider == provider)
+                .map(ModelProfile::openai_settings)
+                .unwrap_or_default(),
             origin_host_id: None,
         })
     }
@@ -450,6 +491,7 @@ impl XshellConfig {
             vision: profile.vision,
             max_images: profile.max_images,
             anthropic: profile.anthropic_settings(),
+            openai: profile.openai_settings(),
             origin_host_id: None,
         })
     }
@@ -962,7 +1004,7 @@ api_key_env = "OPENROUTER_API_KEY"
             [models.local]
             provider = "openai"
             model = "qwen"
-            effort = "high"
+            thinking = "adaptive"
             "#,
         );
         let error = misplaced.models["local"]
@@ -970,6 +1012,89 @@ api_key_env = "OPENROUTER_API_KEY"
             .unwrap_err()
             .to_string();
         assert!(error.contains("only to provider"), "{error}");
+    }
+
+    #[test]
+    fn an_openai_profile_takes_an_api_an_effort_and_a_reasoning_summary() {
+        let config = parse(
+            r#"
+            [models.gpt]
+            provider = "openai"
+            model = "gpt-test"
+            api = "responses"
+            effort = "high"
+            reasoning_summary = "auto"
+            max_output_tokens = 32768
+            [models.chat]
+            provider = "openai"
+            model = "gpt-test"
+            effort = "low"
+            "#,
+        );
+        config.models["gpt"].validate("p").unwrap();
+        config.models["chat"].validate("p").unwrap();
+        let active = config.resolve_profile("gpt").unwrap();
+        assert!(active.openai.uses_responses());
+        assert_eq!(active.openai.effort.as_deref(), Some("high"));
+        assert_eq!(active.openai.reasoning_summary.as_deref(), Some("auto"));
+        // The effort is OpenAI's here, not an Anthropic setting.
+        assert_eq!(active.anthropic.effort, None);
+        assert_eq!(active.anthropic.max_output_tokens, Some(32768));
+        // The settings survive the round trip through a session binding.
+        let binding = active.to_session_binding();
+        assert_eq!(binding.openai, active.openai);
+        let back = ActiveModel::from_session_binding(binding).unwrap();
+        assert_eq!(back.openai, active.openai);
+        // Chat Completions is the default, and a profile without OpenAI
+        // settings sends a binding an older daemon reads in full.
+        let chat = config.resolve_profile("chat").unwrap();
+        assert!(!chat.openai.uses_responses());
+        assert_eq!(chat.openai.effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn openai_settings_are_validated_and_scoped_to_the_provider() {
+        for (case, body, expected) in [
+            (
+                "an unknown api",
+                "provider = \"openai\"\napi = \"assistants\"",
+                "api must be",
+            ),
+            (
+                "a summary without the Responses API",
+                "provider = \"openai\"\nreasoning_summary = \"auto\"",
+                "needs api",
+            ),
+            (
+                "an unknown summary",
+                "provider = \"openai\"\napi = \"responses\"\nreasoning_summary = \"all\"",
+                "reasoning_summary must be",
+            ),
+            (
+                "an effort that is not a word",
+                "provider = \"openai\"\neffort = \"High!\"",
+                "effort must be",
+            ),
+            (
+                "an api on another provider",
+                "provider = \"anthropic\"\napi = \"responses\"",
+                "only to provider",
+            ),
+            (
+                "a summary on another provider",
+                "provider = \"ollama\"\nreasoning_summary = \"auto\"",
+                "only to provider",
+            ),
+            (
+                "an effort on a provider without one",
+                "provider = \"ollama\"\neffort = \"high\"",
+                "only to provider",
+            ),
+        ] {
+            let config = parse(&format!("[models.m]\nmodel = \"x\"\n{body}\n"));
+            let error = config.models["m"].validate("p").unwrap_err().to_string();
+            assert!(error.contains(expected), "{case}: {error}");
+        }
     }
 
     #[test]
@@ -1314,6 +1439,7 @@ model = "m"
             vision: false,
             max_images: None,
             anthropic: Default::default(),
+            openai: Default::default(),
             origin_host_id: Some(host.into()),
         }
     }
