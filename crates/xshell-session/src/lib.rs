@@ -30,6 +30,7 @@ pub use containment::{
 pub use control_token::{control_token_path, read_token, tokens_match, write_new_token};
 pub use credentials::{
     ConfiguredModel, CredentialRoutes, credential_command_spec, default_model_base_url,
+    parse_config_toml,
 };
 pub use execution::{ContextSource, DaemonPolicy, ExecutionCoordinator};
 pub use model::{

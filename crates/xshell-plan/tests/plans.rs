@@ -263,6 +263,145 @@ fn obvious_unordered_write_conflicts_are_rejected() {
     );
 }
 
+/// M-24: tasks that an edge, or a path of edges, puts in order may write the
+/// same place, whichever of them is declared first.
+#[test]
+fn m24_ordered_tasks_may_share_a_write_scope() {
+    for pair in [["mesh", "solve"], ["mesh", "output"], ["input", "output"]] {
+        for reversed in [false, true] {
+            let mut flow = load_flow("linear.json");
+            for id in pair {
+                flow.nodes
+                    .iter_mut()
+                    .find(|node| node.id == id)
+                    .unwrap()
+                    .capabilities
+                    .write
+                    .push("shared/**".into());
+            }
+            if reversed {
+                flow.nodes.reverse();
+            }
+            if let Err(error) = xshell_plan::lower(&flow) {
+                panic!("{pair:?} reversed={reversed}: {error}");
+            }
+        }
+    }
+}
+
+/// M-24: a long chain of writers with separate write scopes is analysed
+/// without searching the graph for every pair of tasks.
+#[test]
+fn m24_a_long_chain_of_writers_is_analysed_quickly() {
+    let mut flow = load_flow("parallel-join.json");
+    let lint = flow
+        .nodes
+        .iter()
+        .find(|node| node.id == "lint")
+        .unwrap()
+        .clone();
+    let source = flow
+        .edges
+        .iter()
+        .find(|edge| edge.to.node == "lint")
+        .unwrap()
+        .clone();
+    let mut previous = "lint".to_owned();
+    for index in 0..1500 {
+        let id = format!("lint{index}");
+        let mut node = lint.clone();
+        node.id = id.clone();
+        node.capabilities.write = vec![format!("out/{index}/**")];
+        flow.nodes.push(node);
+        let mut data = source.clone();
+        data.id = format!("source-{index}");
+        data.to.node = id.clone();
+        flow.edges.push(data);
+        flow.edges.push(xshell_flow::Edge {
+            id: format!("after-{index}"),
+            from: xshell_flow::Endpoint {
+                node: previous,
+                port: None,
+            },
+            to: xshell_flow::Endpoint {
+                node: id.clone(),
+                port: None,
+            },
+            kind: xshell_flow::EdgeKind::Dependency,
+        });
+        previous = id;
+    }
+    let started = std::time::Instant::now();
+    let result = xshell_plan::lower(&flow);
+    let elapsed = started.elapsed();
+    if let Err(error) = &result {
+        panic!(
+            "{}",
+            error.to_string().chars().take(600).collect::<String>()
+        );
+    }
+    assert!(
+        elapsed < std::time::Duration::from_secs(20),
+        "analysing a chain of 1500 writers took {elapsed:?}"
+    );
+}
+
+/// M-25: a promotion is reached by the valid route of a gate and by nothing
+/// else.
+#[test]
+fn m25_a_promotion_needs_the_valid_route_of_a_gate() {
+    use xshell_flow::{EdgeKind, GateOutcome};
+    let promotion = || {
+        let mut flow = load_flow("branch.json");
+        flow.nodes
+            .iter_mut()
+            .find(|node| node.id == "publish")
+            .unwrap()
+            .kind = NodeKind::Promote {
+            paths: vec!["analysis.json".into()],
+        };
+        flow
+    };
+    let refused = |flow: &xshell_flow::Flow| {
+        let error = xshell_plan::lower(flow).expect_err("the promotion was accepted");
+        let codes: Vec<_> = error.diagnostics().iter().map(|d| d.code.clone()).collect();
+        assert_eq!(codes, ["P0501"], "{error}");
+    };
+
+    if let Err(error) = xshell_plan::lower(&promotion()) {
+        panic!("a promotion on the valid route was refused: {error}");
+    }
+
+    // No route: the promotion would always be active.
+    let mut flow = promotion();
+    flow.edges
+        .retain(|edge| !(edge.to.node == "publish" && matches!(edge.kind, EdgeKind::Route { .. })));
+    refused(&flow);
+
+    // A route for another outcome, alone or beside the valid one.
+    for outcome in [
+        GateOutcome::Invalid,
+        GateOutcome::Error,
+        GateOutcome::Cancelled,
+    ] {
+        let mut flow = promotion();
+        let route = flow
+            .edges
+            .iter_mut()
+            .find(|edge| edge.to.node == "publish" && matches!(edge.kind, EdgeKind::Route { .. }))
+            .unwrap();
+        let valid = route.clone();
+        route.kind = EdgeKind::Route { outcome };
+        route.id = format!("{}-other", route.id);
+        // The repair branch already takes the invalid route.
+        flow.edges.retain(|edge| edge.to.node != "repair");
+        flow.nodes.retain(|node| node.id != "repair");
+        refused(&flow);
+        flow.edges.push(valid);
+        refused(&flow);
+    }
+}
+
 #[test]
 fn mutually_exclusive_branches_may_share_a_write_scope() {
     let mut flow = load_flow("branch.json");

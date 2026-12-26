@@ -62,6 +62,62 @@ pub struct ConfiguredModel {
     pub api_key_ttl: Option<String>,
 }
 
+/// Parse a configuration file's TOML. An error gives the line, the column
+/// and what was wrong, and never quotes the file.
+///
+/// The `toml` error prints the offending line, and names a string of the
+/// wrong type by its value. Either can be an `api_key_command` argument that
+/// holds a token, and the error goes to the terminal or the service log
+/// (M-14).
+pub fn parse_config_toml<T: serde::de::DeserializeOwned>(source: &str) -> Result<T> {
+    toml::from_str(source).map_err(|error| {
+        let message = without_string_values(error.message());
+        match error.span() {
+            Some(span) => {
+                let before = source.get(..span.start).unwrap_or(source);
+                let line = before.matches('\n').count() + 1;
+                let column = before
+                    .rsplit('\n')
+                    .next()
+                    .map_or(0, |last| last.chars().count())
+                    + 1;
+                anyhow::anyhow!("line {line}, column {column}: {message}")
+            }
+            None => anyhow::anyhow!("{message}"),
+        }
+    })
+}
+
+/// `message` with each `string "…"` (how serde names an unexpected string)
+/// replaced by `a string`.
+fn without_string_values(message: &str) -> String {
+    const MARKER: &str = "string \"";
+    let mut clean = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(start) = rest.find(MARKER) {
+        clean.push_str(&rest[..start]);
+        clean.push_str("a string");
+        let value = &rest[start + MARKER.len()..];
+        // The value is written as a Rust string literal: it ends at the
+        // first quote that no backslash escapes.
+        let mut escaped = false;
+        let end = value.char_indices().find_map(|(index, character)| {
+            if escaped {
+                escaped = false;
+                None
+            } else if character == '\\' {
+                escaped = true;
+                None
+            } else {
+                (character == '"').then_some(index + 1)
+            }
+        });
+        rest = end.map_or("", |end| &value[end..]);
+    }
+    clean.push_str(rest);
+    clean
+}
+
 /// Check a profile's credential command settings and return the command, or
 /// `None` when the profile has none.
 ///
@@ -263,6 +319,60 @@ fn normalize(base_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M-14: a configuration error says where and what, and shows nothing
+    /// from the file.
+    #[test]
+    fn m14_a_configuration_error_does_not_quote_the_file() {
+        const TOKEN: &str = "s.bootstrap-TOKEN";
+        let cases = [
+            // The list is not closed.
+            (
+                format!("[models.m]\napi_key_command = [\"vault\", \"{TOKEN}\"\n"),
+                "line ",
+            ),
+            // A string where a list belongs: serde names it by its value.
+            (
+                format!("[models.m]\nprovider = \"openai\"\napi_key_command = \"vault {TOKEN}\"\n"),
+                "line 3, column 19: invalid type: a string, expected a sequence",
+            ),
+            // The same with a quote and a backslash inside the value.
+            (
+                format!(
+                    "[models.m]\nprovider = \"openai\"\napi_key_command = \"a\\\"b\\\\ {TOKEN}\"\n"
+                ),
+                "invalid type: a string, expected a sequence",
+            ),
+            (
+                format!("[models.m]\napi_key_command = [\"vault\", \"{TOKEN}\"]\n"),
+                "missing field `provider`",
+            ),
+        ];
+        for (source, expected) in cases {
+            let error =
+                parse_config_toml::<BTreeMap<String, BTreeMap<String, ConfiguredModel>>>(&source)
+                    .expect_err(&source);
+            let text = format!("{error:#}");
+            assert!(!text.contains("TOKEN"), "{text}");
+            assert!(!text.contains("vault"), "{text}");
+            assert!(text.contains(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn m14_string_values_are_removed_from_a_message() {
+        for (message, expected) in [
+            ("plain", "plain"),
+            (
+                r#"invalid type: string "a \"b\" c", expected x"#,
+                "invalid type: a string, expected x",
+            ),
+            (r#"string "one" and string "two""#, "a string and a string"),
+            (r#"string "never closed"#, "a string"),
+        ] {
+            assert_eq!(without_string_values(message), expected);
+        }
+    }
 
     fn binding(provider: &str, base_url: &str, api_key_env: Option<&str>) -> ModelBinding {
         ModelBinding {

@@ -159,11 +159,23 @@ impl AgentRenderer {
         }
 
         self.pending.push_str(&sanitized);
-        while let Some(newline) = self.pending.find('\n') {
-            let mut line = self.pending.drain(..=newline).collect::<String>();
-            line.pop();
-            self.process_line(line, output)?;
+        // Walk the complete lines and remove them in one step afterwards:
+        // removing each from the front would copy the rest every time, which
+        // is quadratic in a large document of short lines (M-13).
+        let pending = mem::take(&mut self.pending);
+        let mut consumed = 0;
+        let mut result = Ok(());
+        while let Some(length) = pending[consumed..].find('\n') {
+            let line = pending[consumed..consumed + length].to_owned();
+            consumed += length + 1;
+            result = self.process_line(line, output);
+            if result.is_err() {
+                break;
+            }
         }
+        self.pending = pending;
+        self.pending.drain(..consumed);
+        result?;
         let streaming_threshold = self.options.width.saturating_mul(4).min(MAX_PENDING_BYTES);
         if self.pending.len() >= streaming_threshold {
             let line = mem::take(&mut self.pending);
@@ -1239,6 +1251,71 @@ mod tests {
             ansi,
             width,
         }
+    }
+
+    /// M-13: a large document of short lines is rendered in time linear in
+    /// its size. Removing each line from the front of the buffer takes
+    /// minutes here.
+    #[test]
+    fn m13_many_short_lines_render_in_linear_time() {
+        let document = "\n".repeat(4 * 1024 * 1024);
+        let started = std::time::Instant::now();
+        let mut output = Vec::new();
+        let mut renderer = AgentRenderer::new(options(true, false, 80));
+        renderer.push(&document, &mut output).unwrap();
+        renderer.finish(&mut output).unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(30),
+            "4 MiB of empty lines took {elapsed:?}"
+        );
+    }
+
+    /// M-13: a document gives the same output whole as in pieces.
+    #[test]
+    fn m13_a_document_renders_the_same_whole_as_in_pieces() {
+        let document = "# Title\n\nsome *text* here\n\n- one\n- two\n\n".repeat(2000);
+        let mut whole = Vec::new();
+        let mut renderer = AgentRenderer::new(options(true, false, 80));
+        renderer.push(&document, &mut whole).unwrap();
+        renderer.finish(&mut whole).unwrap();
+        assert!(!whole.is_empty());
+
+        for size in [1, 7, 4096] {
+            let mut pieces = Vec::new();
+            let mut renderer = AgentRenderer::new(options(true, false, 80));
+            for piece in document.as_bytes().chunks(size) {
+                renderer
+                    .push(std::str::from_utf8(piece).unwrap(), &mut pieces)
+                    .unwrap();
+            }
+            renderer.finish(&mut pieces).unwrap();
+            assert_eq!(whole, pieces, "in pieces of {size}");
+        }
+    }
+
+    /// A write that fails part way leaves the unprocessed lines pending.
+    #[test]
+    fn m13_a_failed_write_keeps_the_lines_not_yet_processed() {
+        struct FailAfter(usize);
+        impl Write for FailAfter {
+            fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::Error::other("closed"));
+                }
+                self.0 -= 1;
+                Ok(buffer.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut renderer = AgentRenderer::new(options(true, false, 80));
+        let mut output = FailAfter(1);
+        let error = renderer.push("one\n\ntwo\n\nthree\n\nfour", &mut output);
+        assert!(error.is_err());
+        assert!(renderer.pending.ends_with("four"), "{:?}", renderer.pending);
+        assert!(!renderer.pending.contains("one"), "{:?}", renderer.pending);
     }
 
     #[test]

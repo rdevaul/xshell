@@ -439,7 +439,7 @@ action = "prompt"     # read-only tools need approval for these paths
 patterns = [".env", ".env.*", ".git/config", ".aws/**", ".ssh/**"]
 
 [[session_fabric.sensitivity]]
-action = "block"      # agent tools can never read these paths
+action = "block"      # refused to the agent's file tools in every mode
 patterns = ["*.pem", "*.key", "*.p12", "*.pfx", "id_rsa", "id_ed25519"]
 ```
 
@@ -448,9 +448,12 @@ patterns = ["*.pem", "*.key", "*.p12", "*.pfx", "id_rsa", "id_ed25519"]
   that prompt. Only the daemon's own policy can always-allow a sensitive
   path, and only by naming it (`read_file: config/.env`); a client overlay
   never can.
-- **`block`:** every read through agent tools is denied in every mode,
+- **`block`:** the agent's file tools are refused the path in every mode,
   whatever either policy says. That covers `read_file`, `list_directory`,
-  `view_image`, and render inputs.
+  `view_image`, `write_file` and `edit_file`. There is no render tool yet;
+  one would have to check its inputs the same way.
+- **Not covered:** `//view` and `//attach` are the user's own commands.
+  Neither `prompt` nor `block` applies to them.
 - **Matching:** patterns are matched against the canonical path of the
   opened object, as for sensitive paths today (F4). The existing
   `sensitive_paths` list becomes the `prompt` class, so current

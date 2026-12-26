@@ -148,9 +148,11 @@ impl CommandCredential {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let mut child = command
-            .spawn()
-            .map_err(|error| self.failure(format!("could not be started: {}", error.kind())))?;
+        // Recorded as a child this code waits on, so the daemon's orphan
+        // reaper (Linux) cannot take its exit status first (M-21).
+        let mut child =
+            xshell_platform::children::spawn_waited(|| command.spawn(), tokio::process::Child::id)
+                .map_err(|error| self.failure(format!("could not be started: {}", error.kind())))?;
         let mut stdout = child.stdout.take().expect("stdout was piped");
         let finished = tokio::time::timeout(self.timeout, async {
             let mut output = Vec::new();

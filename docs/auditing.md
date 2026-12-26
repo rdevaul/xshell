@@ -95,7 +95,8 @@ stops responding therefore cannot freeze xshell:
 
 Audit events are recorded by the process that performs the action, so the
 record cannot be skipped by disconnecting a client or lost to a bounded replay
-journal.
+journal. Two requests the daemon performs are exceptions; see "What the
+daemon does not record" below.
 
 - **Standalone CLI** (session fabric disabled): the CLI executes everything and
   records everything.
@@ -120,6 +121,24 @@ down gracefully. A daemon that is killed leaves verifiable chains without final
 checkpoints, which the verifier reports (`--allow-open` verifies them without
 failing).
 
+**What the daemon does not record.** The daemon performs two requests for a
+client without writing a record of its own:
+
+- **Replacing a session's state** (`Update`): its model, working directory
+  and conversation. The attached CLI records a model switch when it makes
+  one. Nothing records that the conversation was replaced.
+- **Reading a file for `//view`** (`ViewSource`). The attached CLI records
+  the view operation.
+
+For these two, the record depends on the client. The xshell CLI writes the
+records named above; another program speaking the session protocol as the
+same user could make either request and leave none.
+
+**Records after a close.** Once an xshell session is closed, the daemon drops
+any later record for it. The final checkpoint therefore says that nothing was
+removed from the log as written. It does not say that nothing happened
+afterwards.
+
 ## Log format
 
 Each session is stored as `sessions/<session-id>.jsonl`, one JSON entry per
@@ -140,7 +159,8 @@ commitment, and checkpoint hash also cover the checkpoint body's stored bytes.
 Checkpoints have their own sequence and previous-checkpoint hash, so copied,
 removed, or reordered checkpoint entries are detectable as well. A final
 checkpoint distinguishes a cleanly closed log from a log whose tail may have
-been removed, and nothing may follow it.
+been removed, and nothing may follow it. Records the daemon dropped after the
+close are not in the log at all (see "Records after a close").
 
 Every checkpoint also contains a blinded, domain-separated SHA-256 witness
 commitment. A future peer, RFC 3161, transparency-log, or OpenTimestamps backend

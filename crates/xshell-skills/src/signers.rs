@@ -148,6 +148,32 @@ fn parse_signer(line: &str) -> Result<Signer, String> {
     Ok(signer)
 }
 
+/// Whether `blob` is the wire encoding of a key of type `kind`: it names that
+/// type, and an Ed25519 key parses. Keys of other types are only checked for
+/// their framing, since no such key can sign a skill.
+fn is_well_formed_key(kind: &str, blob: &[u8]) -> bool {
+    if kind == "ssh-ed25519" {
+        return PublicKey::from_blob(blob).is_ok();
+    }
+    let mut rest = blob;
+    let mut fields = 0;
+    while !rest.is_empty() {
+        let Some((length, after)) = rest.split_first_chunk::<4>() else {
+            return false;
+        };
+        let length = u32::from_be_bytes(*length) as usize;
+        if after.len() < length {
+            return false;
+        }
+        if fields == 0 && &after[..length] != kind.as_bytes() {
+            return false;
+        }
+        rest = &after[length..];
+        fields += 1;
+    }
+    fields >= 2
+}
+
 fn is_key_type(token: &str) -> bool {
     ["ssh-", "ecdsa-", "sk-", "rsa-"]
         .iter()
@@ -160,7 +186,19 @@ fn parse_options(options: &str, signer: &mut Signer) -> Result<(), String> {
             Some((name, value)) => (name, Some(unquote(value)?)),
             None => (option.as_str(), None),
         };
-        match (name.to_ascii_lowercase().as_str(), value) {
+        let name = name.to_ascii_lowercase();
+        // A repeated option is refused: taking the last one would let a
+        // later, wider value replace an earlier limit (M-16).
+        let repeated = match name.as_str() {
+            "namespaces" => signer.namespaces.is_some(),
+            "valid-after" => signer.valid_after.is_some(),
+            "valid-before" => signer.valid_before.is_some(),
+            _ => false,
+        };
+        if repeated {
+            return Err(format!("option {name} is given more than once"));
+        }
+        match (name.as_str(), value) {
             ("cert-authority", _) => {
                 return Err("certificate authorities are not supported".into());
             }
@@ -336,6 +374,11 @@ impl RevokedKeys {
                     .next()
                     .and_then(decode_base64)
                     .ok_or_else(|| fail("expected a base64 key after the key type"))?;
+                // A damaged key would be fingerprinted as it stands and
+                // revoke nothing, without a word (M-17).
+                if !is_well_formed_key(first, &blob) {
+                    return Err(fail("the key is damaged or is not of the type named"));
+                }
                 revoked.insert(fingerprint_of_blob(&blob));
             } else {
                 return Err(fail("expected a public key or a SHA256: fingerprint"));

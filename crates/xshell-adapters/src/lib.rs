@@ -283,17 +283,7 @@ async fn stream_lines(
                 "the agent endpoint sent more than {MAX_PENDING_LINE_BYTES} bytes without a line terminator"
             )));
         }
-        pending.extend_from_slice(&chunk);
-        while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
-            let mut line = pending.drain(..=newline).collect::<Vec<_>>();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            let line = std::str::from_utf8(&line)
-                .map_err(|error| AdapterError::InvalidResponse(error.to_string()))?;
-            consume(line)?;
-        }
+        take_lines(&mut pending, &chunk, &mut consume)?;
     }
 
     if !pending.is_empty() {
@@ -301,6 +291,39 @@ async fn stream_lines(
             .map_err(|error| AdapterError::InvalidResponse(error.to_string()))?;
         consume(line)?;
     }
+    Ok(())
+}
+
+/// Add `chunk` to `pending` and pass every complete line to `consume`, without
+/// its terminator. What follows the last terminator stays in `pending`.
+fn take_lines(
+    pending: &mut Vec<u8>,
+    chunk: &[u8],
+    consume: &mut impl FnMut(&str) -> Result<(), AdapterError>,
+) -> Result<(), AdapterError> {
+    // Only the new bytes can hold a terminator: the rest were searched when
+    // they arrived. Searching the whole buffer for every chunk made a line
+    // sent a few bytes at a time cost quadratic time (F26).
+    let mut search_from = pending.len();
+    pending.extend_from_slice(chunk);
+    let mut start = 0;
+    while let Some(found) = pending[search_from..]
+        .iter()
+        .position(|byte| *byte == b'\n')
+    {
+        let newline = search_from + found;
+        let mut line = &pending[start..newline];
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        let line = std::str::from_utf8(line)
+            .map_err(|error| AdapterError::InvalidResponse(error.to_string()))?;
+        consume(line)?;
+        start = newline + 1;
+        search_from = start;
+    }
+    // Remove the consumed lines once, not once per line.
+    pending.drain(..start);
     Ok(())
 }
 
@@ -663,6 +686,72 @@ mod test_support {
         let body =
             String::from_utf8(request[header_end..header_end + content_length].to_vec()).unwrap();
         (headers, body)
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    /// The lines `take_lines` yields for `chunks`, and what is left pending.
+    fn lines(chunks: &[&[u8]]) -> (Vec<String>, Vec<u8>) {
+        let mut pending = Vec::new();
+        let mut found = Vec::new();
+        for chunk in chunks {
+            take_lines(&mut pending, chunk, &mut |line| {
+                found.push(line.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        }
+        (found, pending)
+    }
+
+    #[test]
+    fn lines_are_the_same_however_the_bytes_are_divided() {
+        let body = b"first\r\nsecond\n\n\r\nfourth line\nrest";
+        let expected = ["first", "second", "", "", "fourth line"].map(str::to_owned);
+        assert_eq!(lines(&[body]), (expected.to_vec(), b"rest".to_vec()));
+        for size in 1..body.len() {
+            let chunks = body.chunks(size).collect::<Vec<_>>();
+            assert_eq!(
+                lines(&chunks),
+                (expected.to_vec(), b"rest".to_vec()),
+                "in chunks of {size}"
+            );
+        }
+        assert_eq!(lines(&[b"", b"a", b"", b"\n"]), (vec!["a".into()], vec![]));
+    }
+
+    #[test]
+    fn f26_a_line_sent_a_few_bytes_at_a_time_is_read_in_linear_time() {
+        // One megabyte in 16-byte chunks. Searching the whole pending line
+        // for every chunk reads about 34 gigabytes; searching only the new
+        // bytes reads one megabyte.
+        let chunk = [b'x'; 16];
+        let mut pending = Vec::new();
+        let mut found = 0;
+        let started = std::time::Instant::now();
+        for _ in 0..(1024 * 1024 / chunk.len()) {
+            take_lines(&mut pending, &chunk, &mut |_| {
+                found += 1;
+                Ok(())
+            })
+            .unwrap();
+        }
+        take_lines(&mut pending, b"\n", &mut |line| {
+            assert_eq!(line.len(), 1024 * 1024);
+            found += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(found, 1);
+        assert!(pending.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 }
 

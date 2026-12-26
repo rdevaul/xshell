@@ -53,6 +53,13 @@ Plan V0 records activation but does not yet define the complete runtime status
 algebra for skipped branches. Totality analysis for required outputs reached
 through only some outcomes remains future work.
 
+A `promote` task is the exception to "empty means always active": every
+route that activates it must be the `valid` route of a gate, and there must be
+at least one. Lowering refuses any other promotion (`P0501`), because it would
+apply its paths with no contract having accepted them. A promotion reached
+only through another task on the valid branch is refused too; route the gate
+to the promotion itself.
+
 ## Loop lowering
 
 Bindings crossing loop boundaries carry an explicit selection mode:

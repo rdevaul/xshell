@@ -324,7 +324,7 @@ impl XshellConfig {
         }
         let source = std::fs::read_to_string(&path)
             .with_context(|| format!("cannot read configuration file {}", path.display()))?;
-        let mut config: Self = toml::from_str(&source)
+        let mut config: Self = xshell_session::parse_config_toml(&source)
             .with_context(|| format!("invalid configuration file {}", path.display()))?;
         config
             .view
@@ -629,6 +629,26 @@ fn default_base_url(provider: Provider) -> &'static str {
 mod tests {
     use super::*;
     use crate::view::PaginationMode;
+
+    /// M-14: a configuration file that does not parse is reported by line,
+    /// without its text.
+    #[test]
+    fn m14_an_invalid_configuration_file_is_reported_without_its_text() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[models.m]\nprovider = \"openai\"\nmodel = \"m\"\napi_key_command = [\"vault\", \"s.TOKEN\"\n",
+        )
+        .unwrap();
+        let Err(error) = XshellConfig::load(Some(&path)) else {
+            panic!("the file was accepted");
+        };
+        let text = format!("{error:#}");
+        assert!(text.contains("invalid configuration file"), "{text}");
+        assert!(text.contains("line "), "{text}");
+        assert!(!text.contains("TOKEN") && !text.contains("vault"), "{text}");
+    }
 
     /// The package directory, read when the test runs. `cargo test` sets
     /// `CARGO_MANIFEST_DIR` for each test process. The compile-time `env!`

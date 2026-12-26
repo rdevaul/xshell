@@ -47,8 +47,13 @@ pub struct TurnLimits {
     pub shell_timeout: Duration,
     /// Automatic continuations per agent, after a response that ended
     /// without finishing: an empty one, one that announced a next action
-    /// without taking it, or one the output token limit cut off inside a
-    /// tool call. A response cut off in plain text is not continued.
+    /// without taking it, or one the output token limit cut off, inside a
+    /// tool call or before it made a call or finished its answer. A cut-off
+    /// response is dropped and continued once; a second in a row fails the
+    /// turn.
+    ///
+    /// Continuing after a background job ends is not counted here. The
+    /// turn's wall time and `provider_requests` bound it.
     pub auto_continues: usize,
     /// Bytes of tool results the turn may hand back to the model, summed
     /// over every agent in the turn. The result that crosses it is kept;

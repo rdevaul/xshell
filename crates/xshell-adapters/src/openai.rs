@@ -359,6 +359,14 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
                 if data.is_empty() {
                     return Ok(());
                 }
+                if saw_done {
+                    // Nothing follows the end marker. Data that does could
+                    // add tool calls to a response already taken as complete
+                    // (F26).
+                    return Err(AdapterError::InvalidResponse(
+                        "the agent endpoint sent data after the end of its response".into(),
+                    ));
+                }
                 began = true;
                 let chunk: OpenAiChunk = serde_json::from_str(data)
                     .map_err(|error| AdapterError::InvalidResponse(error.to_string()))?;
@@ -374,6 +382,14 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
                             "the agent endpoint streamed choice {} although one was requested",
                             choice.index
                         )));
+                    }
+                    if finish_reason.is_some() && !choice.delta.tool_calls.is_empty() {
+                        // The finish reason says the calls are whole. One
+                        // given before the calls ended says nothing (F26).
+                        return Err(AdapterError::InvalidResponse(
+                            "the agent endpoint sent tool calls after it finished the response"
+                                .into(),
+                        ));
                     }
                     if choice.finish_reason.is_some() {
                         finish_reason = choice.finish_reason;
@@ -717,6 +733,39 @@ data: [DONE]\n\n"
         let usage = adapter.take_failed_response().unwrap().usage.unwrap();
         assert_eq!((usage.input, usage.output), (40, 4096));
         assert_eq!(adapter.take_failed_response(), None);
+    }
+
+    #[tokio::test]
+    async fn f26_nothing_is_accepted_after_the_response_ends() {
+        const FINISHED: &str =
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        // A call after the end marker.
+        assert_refused(
+            stream(format!("{FINISHED}data: [DONE]\n\n{READ_CALL}")).await,
+            "after the end of its response",
+        );
+        // A call after the finish reason, with and without an end marker.
+        for tail in ["", "data: [DONE]\n\n"] {
+            assert_refused(
+                stream(format!("{FINISHED}{READ_CALL}{tail}")).await,
+                "after it finished the response",
+            );
+        }
+        // A finish reason given early does not vouch for a call that follows
+        // a first one.
+        assert_refused(
+            stream(format!("{READ_CALL}{FINISHED}{READ_CALL}data: [DONE]\n\n")).await,
+            "after it finished the response",
+        );
+        // What real servers send after the finish reason is still accepted:
+        // a chunk carrying only token counts, blank lines and a second marker.
+        let response = stream(format!(
+            "{READ_CALL}{FINISHED}data: {{\"choices\":[],\"usage\":{{}}}}\n\n\
+data: [DONE]\n\n\ndata: [DONE]\n\n"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(response.tool_calls.len(), 1);
     }
 
     #[tokio::test]
