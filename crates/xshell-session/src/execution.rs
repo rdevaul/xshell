@@ -76,6 +76,9 @@ pub struct DaemonPolicy {
     /// expose: its state directory, configuration file, audit directory and
     /// control token.
     pub protected_paths: Vec<std::path::PathBuf>,
+    /// The installed skills and who is trusted to sign them; `None` when
+    /// skills are off.
+    pub skills: Option<Arc<crate::DaemonSkills>>,
 }
 
 /// A compiled-in [`ContextProvider`], as the daemon's policy holds it.
@@ -110,6 +113,7 @@ impl Default for DaemonPolicy {
             context: None,
             shell: crate::ShellBounds::default(),
             protected_paths: Vec::new(),
+            skills: None,
         }
     }
 }
@@ -217,6 +221,11 @@ impl ExecutionCoordinator {
         self.inner.running_turns.load(Ordering::Acquire)
     }
 
+    /// The daemon's skills, if they are on.
+    pub fn skills(&self) -> Option<&Arc<crate::DaemonSkills>> {
+        self.inner.policy.skills.as_ref()
+    }
+
     /// The tools providers add to every agent turn.
     pub fn tools(&self) -> &ToolRegistry {
         &self.inner.policy.tools
@@ -302,6 +311,55 @@ create a session that asks for one"
         match tools {
             SessionTools::All => all,
             SessionTools::Only(names) => all.only(names),
+        }
+    }
+
+    /// A session's tools, with `skill_read` exactly when it has skills:
+    /// giving a session skills is what grants reading them.
+    fn session_toolset(&self, descriptor: &crate::SessionDescriptor) -> ToolSet {
+        let tools = self.toolset(&descriptor.tools);
+        if descriptor.skills.is_empty() {
+            tools.without_provided(crate::skills::SKILL_READ_TOOL)
+        } else {
+            tools.with_provided_tool(crate::skills::SKILL_READ_TOOL)
+        }
+    }
+
+    /// Pin the skills a new session asks for (docs/signed-skills.md §6.1).
+    /// `creation.tools` and `creation.shell` must already be checked.
+    pub fn resolve_skills(
+        &self,
+        creation: &crate::SessionCreation,
+    ) -> Result<Vec<crate::SessionSkill>> {
+        if creation.skills.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(skills) = &self.inner.policy.skills else {
+            bail!(
+                "this session asks for skills, and skills are off on this session host \
+                 (session_fabric.skills)"
+            );
+        };
+        let agent_has_shell = self
+            .toolset(&creation.tools)
+            .contains(xshell_execution::Tool::RunShell);
+        skills.resolve(
+            &creation.skills,
+            agent_has_shell,
+            !creation.shell.is_ambient(),
+        )
+    }
+
+    /// The text this turn's system prompt gains: the embedder's context,
+    /// then the skills index. Each source is recorded in the audit log by
+    /// its own hash before the model sees it.
+    fn skills_context(&self, descriptor: &crate::SessionDescriptor) -> Result<Option<TurnContext>> {
+        let Some(skills) = &self.inner.policy.skills else {
+            return Ok(None);
+        };
+        match skills.index(&descriptor.skills)? {
+            Some(index) => TurnContext::new(crate::skills::SKILLS_CONTEXT, index),
+            None => Ok(None),
         }
     }
 
@@ -448,7 +506,8 @@ with `cd`",
                 &limits,
                 requested_limits.as_ref(),
                 &rules,
-                &self.toolset(&snapshot.descriptor.tools),
+                &self.session_toolset(&snapshot.descriptor),
+                &snapshot.descriptor.skills,
             )) {
                 execution.finish(&turn_id);
                 return Err(error);
@@ -825,7 +884,8 @@ with `cd`",
                         }
                         None => None,
                     };
-                    if let Some(context) = &context {
+                    let skills_index = self.skills_context(&snapshot.descriptor)?;
+                    for context in context.iter().chain(&skills_index) {
                         audit.append(AuditEvent::TurnContext {
                             turn_id: turn_id.clone(),
                             provider: context.provider().to_owned(),
@@ -833,10 +893,19 @@ with `cd`",
                             bytes: context.bytes() as u64,
                         })?;
                     }
+                    // In a fixed order: the embedder's context, then the
+                    // skills index.
+                    let context = match (context, skills_index) {
+                        (Some(context), Some(index)) => TurnContext::new(
+                            context.provider(),
+                            format!("{}\n\n{}", context.text(), index.text()),
+                        )?,
+                        (context, index) => context.or(index),
+                    };
                     let context_bytes = context.as_ref().map_or(0, TurnContext::bytes);
                     let mut policy = TurnPolicy::new(approval)
                         .with_context(context)
-                        .with_tools(self.toolset(&snapshot.descriptor.tools))
+                        .with_tools(self.session_toolset(&snapshot.descriptor))
                         .with_session_id(session_id.clone())
                         .with_limits(limits)
                         .with_rules(ApprovalRules {

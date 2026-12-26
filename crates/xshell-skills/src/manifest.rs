@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
-use serde::Deserialize;
 use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Serialize};
 
 use crate::SkillError;
 
@@ -34,7 +34,7 @@ pub struct FileEntry {
 }
 
 /// The network level a skill's scripts need.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SkillNetwork {
     #[default]
@@ -44,7 +44,7 @@ pub enum SkillNetwork {
 }
 
 /// What a skill's scripts need from a contained shell.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Requires {
     #[serde(default)]
@@ -232,7 +232,7 @@ impl RawManifest {
 }
 
 /// 1–64 characters of `a-z`, `0-9`, `-` and `_`, starting with a letter.
-fn check_name(name: &str) -> Result<(), SkillError> {
+pub(crate) fn check_name(name: &str) -> Result<(), SkillError> {
     let mut bytes = name.bytes();
     let starts_with_letter = bytes.next().is_some_and(|b| b.is_ascii_lowercase());
     let rest_ok =

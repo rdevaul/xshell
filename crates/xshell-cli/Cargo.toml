@@ -30,6 +30,7 @@ xshell-execution = { path = "../xshell-execution" }
 xshell-pty = { path = "../xshell-pty" }
 xshell-release = { path = "../xshell-release" }
 xshell-session = { path = "../xshell-session" }
+xshell-skills = { path = "../xshell-skills" }
 xshell-view = { path = "../xshell-view" }
 
 [lints]

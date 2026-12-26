@@ -229,11 +229,23 @@ fn run(args: Args, tools: Arc<ToolRegistry>, context: Option<ContextSource>) -> 
     let host_id = load_or_create_host_id(&state_directory)?;
     config.validate_budgets()?;
     config.shell.validate()?;
+    let skills = crate::DaemonSkills::open(&config.skills, &state_directory)?;
     // One daemon per state directory: held until the process exits (F21).
     let _state_lock = lock_state_directory(&state_directory)?;
     let mut registry = SessionRegistry::load(state_directory.clone(), host_id, host_alias, user)?;
     registry.set_max_sessions(config.max_sessions);
     let registry = Arc::new(Mutex::new(registry));
+    // `skill_read` is the daemon's own tool, offered only to sessions that
+    // have skills (docs/signed-skills.md §6.3).
+    let tools = match &skills {
+        Some(skills) => tools
+            .with_provider(Arc::new(crate::skills::SkillReadProvider::new(
+                Arc::clone(skills),
+                Arc::clone(&registry),
+            )))
+            .context("cannot add skill_read to this daemon's tools")?,
+        None => tools,
+    };
     let audit = DaemonAudit::from_config(&audit_config)?;
     let (rules, warnings) = config.approval_policy()?;
     for warning in warnings {
@@ -253,7 +265,9 @@ fn run(args: Args, tools: Arc<ToolRegistry>, context: Option<ContextSource>) -> 
             ]
             .into_iter()
             .flatten()
+            .chain(config.skills.protected_paths())
             .collect(),
+            skills: skills.clone(),
             ..daemon_policy(
                 &config,
                 rules,
@@ -305,6 +319,16 @@ fn run(args: Args, tools: Arc<ToolRegistry>, context: Option<ContextSource>) -> 
         "context provider: {}",
         context_name.as_deref().unwrap_or("none")
     );
+    match &skills {
+        None => println!("skills: off"),
+        Some(skills) => {
+            let (line, warnings) = skills.startup_report();
+            println!("skills: {line}");
+            for warning in warnings {
+                eprintln!("xshelld: {warning}");
+            }
+        }
+    }
     println!("max limits: {}", execution.max_limits().summary());
     println!(
         "budgets: {} sessions, {} concurrent turns",
@@ -440,6 +464,7 @@ fn daemon_policy(
         shell: config.shell.clone(),
         // Set by the caller, which knows the paths in use.
         protected_paths: Vec::new(),
+        skills: None,
     })
 }
 
@@ -904,6 +929,13 @@ fn reject_remote_request(
     }
     // A turn record holds the turn's answer whatever its session's
     // visibility, and headless job commands run on the daemon's own host.
+    // The skill store is the operator's, on this host (§5.1).
+    if request.is_skill_management() {
+        return Ok(Some(ServerResponse::Error {
+            code: "local_only".into(),
+            message: "skills can only be managed on the session host".into(),
+        }));
+    }
     if matches!(request, ClientRequest::LocateTurn { .. }) {
         return Ok(Some(ServerResponse::Error {
             code: "local_only".into(),
@@ -1231,6 +1263,19 @@ fn process_request(
     attached_session: &mut Option<String>,
 ) -> Result<ServerResponse> {
     match request {
+        request @ (ClientRequest::SkillInspect { .. }
+        | ClientRequest::SkillInstall { .. }
+        | ClientRequest::SkillList
+        | ClientRequest::SkillVerify { .. }
+        | ClientRequest::SkillRemove { .. }) => Ok(match execution.skills() {
+            Some(skills) => skills.handle(request)?,
+            None => ServerResponse::Error {
+                code: "skills_disabled".into(),
+                message: "skills are off on this session host: set \
+                          session_fabric.skills.enabled = true and allowed_signers, then restart it"
+                    .into(),
+            },
+        }),
         ClientRequest::List => {
             let mut sessions = registry.lock_recover().list();
             for session in &mut sessions {
@@ -1254,7 +1299,10 @@ fn process_request(
             creation.cwd = xshell_execution::validate_working_directory(&creation.cwd)?;
             creation.shell = execution.resolve_shell(&creation.shell, &creation.cwd)?;
             execution.check_model_binding(&creation.model)?;
-            let session = registry.lock_recover().create(client_id, creation)?;
+            let skills = execution.resolve_skills(&creation)?;
+            let session = registry
+                .lock_recover()
+                .create_with_skills(client_id, creation, skills)?;
             if let Some(previous) = attached_session.take() {
                 detach_session(registry, execution, ptys, client_id, &previous)?;
             }
@@ -2020,6 +2068,34 @@ mod tests {
         first_byte: Option<Duration>,
     ) -> Result<Option<Vec<u8>>> {
         read_client_request_bytes(reader, first_byte, Duration::from_millis(300))
+    }
+
+    #[test]
+    fn skills_are_not_managed_through_the_ssh_proxy() {
+        for request in [
+            ClientRequest::SkillInspect {
+                path: "/tmp/skill".into(),
+            },
+            ClientRequest::SkillInstall {
+                path: "/tmp/skill".into(),
+                expected: None,
+                replace_signer: false,
+            },
+            ClientRequest::SkillList,
+            ClientRequest::SkillVerify { name: None },
+            ClientRequest::SkillRemove {
+                name: "yapcad".into(),
+                version: None,
+            },
+        ] {
+            let (daemon, mut writer) = UnixStream::pair().unwrap();
+            let mut reader = BufReader::new(daemon);
+            let refused = reject_remote_request(&request, &mut reader, &mut writer).unwrap();
+            assert!(
+                matches!(&refused, Some(ServerResponse::Error { code, .. }) if code == "local_only"),
+                "{request:?}: {refused:?}"
+            );
+        }
     }
 
     #[test]

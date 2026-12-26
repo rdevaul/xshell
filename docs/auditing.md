@@ -461,7 +461,8 @@ it:
 | 14 | 13 | `kind`, `tokens_before` and `tokens_after` on `history_compacted`, for a provider's compaction; `compactions` in `usage` |
 | 15 | 14 | `credential_refreshed` events: a model profile's credential command produced a new credential (`profile`, and `reason`: `initial`, `expired` or `rejected`) |
 | 16 | 15 | `model` on `subagent_started`: the model the subagent ran on, when it was not its parent's |
-| 17 | 16 | `outcome` on `tool_result`: how the call ended (`ok`, `error`, `refused`, `cancelled`, `timed_out` or `unknown`). A shell command that exits nonzero is `ok`, with its status in `result`. The result text is what the model was given, and a tool's own output can read like a failure, so `outcome` is the field to go by |
+| 17 | 16 | `skills` on `turn_started`: each skill in the session, with its version, manifest hash and signer |
+| 18 | 17 | `outcome` on `tool_result`: how the call ended (`ok`, `error`, `refused`, `cancelled`, `timed_out` or `unknown`). A shell command that exits nonzero is `ok`, with its status in `result`. The result text is what the model was given, and a tool's own output can read like a failure, so `outcome` is the field to go by |
 
 Image records hold the hash, media type, dimensions, byte length, and label,
 never the image bytes. Upgrade and restart `xshell-auditd` together with
