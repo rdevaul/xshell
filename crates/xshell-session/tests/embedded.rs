@@ -103,6 +103,7 @@ fn creation(name: &str, base_url: &str, cwd: &Path, tools: SessionTools) -> Sess
         history: vec![ChatMessage::system("test")],
         tools,
         shell: Default::default(),
+        skills: Vec::new(),
     }
 }
 

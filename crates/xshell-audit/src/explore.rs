@@ -1158,6 +1158,7 @@ mod tests {
                 overlay_policy: None,
                 provided_tools: None,
                 offered_tools: None,
+                skills: None,
             },
             AuditEvent::ToolRequested {
                 call_id: "call-1".into(),
@@ -1554,6 +1555,7 @@ mod tests {
             overlay_policy: None,
             provided_tools: None,
             offered_tools: None,
+            skills: None,
         };
         let error = AuditEvent::AgentError {
             message: "m".into(),

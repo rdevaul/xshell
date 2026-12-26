@@ -349,6 +349,7 @@ mod tests {
                 last_active_at_unix_ms: 0,
                 tools: Default::default(),
                 shell: Default::default(),
+                skills: Vec::new(),
             },
             history: Vec::new(),
         };

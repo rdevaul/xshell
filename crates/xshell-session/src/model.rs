@@ -51,16 +51,23 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 // client that submitted the turn. The minimum rises to 40: the daemon must
 // not serve a client that would approve without a key, and a client's
 // approvals would be refused by a daemon it could otherwise speak to.
-// Version 41 adds `outcome` on `ExecutionEvent::ToolResult`. The minimum
+//
+// 41 adds the skill-management requests (docs/signed-skills.md §5.1).
+//
+// Version 42 adds `outcome` on `ExecutionEvent::ToolResult`. The minimum
 // stays: an older client ignores the field, and an event from an older
 // daemon reads as having no outcome.
-// Version 42 adds `openai` on `ModelBinding`. The minimum stays: a client
+//
+// Version 43 adds `openai` on `ModelBinding`. The minimum stays: a client
 // does not send a binding with OpenAI settings to an older daemon, which
 // would speak Chat Completions without them.
-pub const SESSION_PROTOCOL_VERSION: u32 = 42;
+pub const SESSION_PROTOCOL_VERSION: u32 = 43;
+
+/// The session protocol that added the skill requests.
+pub const SKILLS_PROTOCOL_VERSION: u32 = 41;
 
 /// The session protocol that added [`ModelBinding::openai`].
-pub const OPENAI_SETTINGS_PROTOCOL_VERSION: u32 = 42;
+pub const OPENAI_SETTINGS_PROTOCOL_VERSION: u32 = 43;
 
 /// The session protocol that added [`ModelBinding::subagents`].
 pub const SUBAGENT_MODELS_PROTOCOL_VERSION: u32 = 39;
@@ -179,6 +186,9 @@ pub struct SessionConfig {
     /// What sessions may ask for when they contain their shell commands
     /// (see [`crate::ShellBounds`]).
     pub shell: crate::ShellBounds,
+    /// Signed skills: off unless the operator turns them on (see
+    /// docs/signed-skills.md).
+    pub skills: crate::SkillsConfig,
 }
 
 /// Built-in `max_sessions`.
@@ -301,6 +311,13 @@ impl SessionConfig {
         if let Some(file) = config_file {
             patterns.push(anchored(file));
         }
+        // The skill trust files and a store kept outside the state
+        // directory: an agent may neither read nor change who it trusts.
+        let skill_paths = self.skills.protected_paths();
+        for path in &skill_paths {
+            patterns.push(anchored(path));
+            patterns.push(format!("{}/**", anchored(path)));
+        }
         // An audit signing key, wherever an audit directory is: one that
         // `xshell-auditd --directory` names is not known here.
         patterns.push("signing-key".to_owned());
@@ -309,7 +326,8 @@ impl SessionConfig {
         xshell_execution::SensitivePaths::new(patterns).with_protected(
             directories
                 .into_iter()
-                .chain(config_file.map(std::path::Path::to_path_buf)),
+                .chain(config_file.map(std::path::Path::to_path_buf))
+                .chain(skill_paths),
         )
     }
 
@@ -367,6 +385,7 @@ impl Default for SessionConfig {
             max_sessions: DEFAULT_MAX_SESSIONS,
             max_concurrent_turns: DEFAULT_MAX_CONCURRENT_TURNS,
             shell: crate::ShellBounds::default(),
+            skills: crate::SkillsConfig::default(),
         }
     }
 }
@@ -688,6 +707,31 @@ pub struct SessionDescriptor {
     /// existed are ambient.
     #[serde(default, skip_serializing_if = "crate::ShellContainment::is_ambient")]
     pub shell: crate::ShellContainment,
+    /// The skills this session's agent may use, each pinned to the version
+    /// that was current when the session was created. Fixed for the
+    /// session's life; none when omitted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<SessionSkill>,
+}
+
+/// A skill a session was given, pinned to one version
+/// (docs/signed-skills.md §6.1). The session keeps exactly this version for
+/// its life, even after the operator installs a newer one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SessionSkill {
+    pub name: String,
+    pub version: String,
+    /// The SHA-256 of the version's `MANIFEST.json`.
+    pub manifest_sha256: String,
+    /// The trusted signer whose key signed it.
+    pub signer: String,
+    /// The signed description, which the model sees in the skills index.
+    pub description: String,
+    /// The files the skill may ask the agent to run; empty for an
+    /// instruction-only skill.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<String>,
 }
 
 /// Which tools a session's agent may use, out of those its daemon offers:
@@ -734,6 +778,10 @@ pub struct SessionCreation {
     /// Where the session's shell commands may work; ambient when omitted.
     #[serde(default, skip_serializing_if = "crate::ShellContainment::is_ambient")]
     pub shell: crate::ShellContainment,
+    /// The installed skills the session's agent may use, by name. The daemon
+    /// pins each to its current version. None when omitted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1151,6 +1199,63 @@ mod tests {
         let blocked = config.protected_paths(Some(&state), Some(&local_config), None);
         assert!(blocked.matches(&local_config));
         assert!(!blocked.matches(&project.join("README.md")));
+    }
+
+    #[test]
+    fn the_skill_trust_files_and_an_outside_store_are_always_blocked() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let etc = root.join("etc/xshell");
+        let store = root.join("srv/skills");
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        let signers = etc.join("skill_signers");
+        let revoked = etc.join("skill_revoked");
+        std::fs::write(&signers, "").unwrap();
+        std::fs::write(&revoked, "").unwrap();
+        let config = SessionConfig {
+            skills: crate::SkillsConfig {
+                enabled: true,
+                allowed_signers: Some(signers.clone()),
+                revoked_keys: Some(revoked.clone()),
+                store: Some(store.clone()),
+                ..Default::default()
+            },
+            ..SessionConfig::default()
+        };
+        let blocked = config.protected_paths(Some(&root.join("state")), None, None);
+        for path in [
+            &signers,
+            &revoked,
+            &store,
+            &store.join("yapcad/abc/SKILL.md"),
+        ] {
+            assert!(blocked.matches(path), "{} was not blocked", path.display());
+        }
+        for path in [&signers, &revoked, &store] {
+            assert!(blocked.protected().contains(path), "{}", path.display());
+        }
+        assert!(!blocked.matches(&etc.join("other")));
+
+        // `~` is the home directory, as elsewhere in the configuration.
+        let home = crate::SkillsConfig {
+            allowed_signers: Some("~/.config/xshell/skill_signers".into()),
+            ..Default::default()
+        };
+        let expected =
+            PathBuf::from(std::env::var_os("HOME").unwrap()).join(".config/xshell/skill_signers");
+        assert_eq!(home.protected_paths(), [expected]);
+    }
+
+    #[test]
+    fn enabled_skills_need_trusted_signers() {
+        let config = crate::SkillsConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("allowed_signers"), "{error}");
+        crate::SkillsConfig::default().validate().unwrap();
     }
 
     #[test]

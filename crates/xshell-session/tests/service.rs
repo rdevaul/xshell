@@ -249,6 +249,7 @@ fn terminal_stream_detaches_and_reattaches_without_stopping_job() {
             history: Vec::new(),
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let size = PtySize {
@@ -371,6 +372,7 @@ fn creating_a_session_preserves_the_previous_sessions_interactive_process() {
             history: vec![ChatMessage::system("test prompt")],
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     owner
@@ -395,6 +397,7 @@ fn creating_a_session_preserves_the_previous_sessions_interactive_process() {
             history: vec![ChatMessage::system("test prompt")],
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     assert_eq!(second.descriptor.name, "additional-work");
@@ -442,6 +445,7 @@ fn unauthorized_close_does_not_terminate_another_clients_process() {
             history: Vec::new(),
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     owner
@@ -502,6 +506,7 @@ fn dedicated_pty_stdio_transport_claims_ticket_and_streams_binary_frames() {
             history: Vec::new(),
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let size = PtySize {
@@ -586,6 +591,7 @@ fn f27_local_pty_stream_claims_its_ticket_with_the_control_token() {
             history: Vec::new(),
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let ticket = owner
@@ -647,6 +653,7 @@ fn daemon_preserves_and_switches_named_sessions() {
             history: vec![ChatMessage::system("be helpful")],
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     client
@@ -668,6 +675,7 @@ fn daemon_preserves_and_switches_named_sessions() {
             history: vec![ChatMessage::user("design a robot")],
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     assert_eq!(client.list().unwrap().len(), 2);
@@ -713,6 +721,7 @@ fn stdio_transport_proxies_protocol_to_running_daemon() {
             history: Vec::new(),
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let private = readiness
@@ -725,6 +734,7 @@ fn stdio_transport_proxies_protocol_to_running_daemon() {
             history: Vec::new(),
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     drop(readiness);
@@ -907,6 +917,7 @@ fn stdio_transport_proxies_protocol_to_running_daemon() {
                 history: Vec::new(),
                 tools: Default::default(),
                 shell: Default::default(),
+                skills: Vec::new(),
             },
         },
     );
@@ -1104,6 +1115,7 @@ fn shell_turn_continues_after_disconnect_and_replays_on_attach() {
             history: vec![ChatMessage::system("test")],
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let turn_id = client
@@ -1173,6 +1185,7 @@ fn running_turn_survives_switching_to_another_session_and_back() {
             history: Vec::new(),
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let other = client
@@ -1185,6 +1198,7 @@ fn running_turn_survives_switching_to_another_session_and_back() {
             history: Vec::new(),
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     client.switch(running.descriptor.id.clone()).unwrap();
@@ -1252,6 +1266,7 @@ fn event_journal_retains_completed_turns_until_its_bounds_require_eviction() {
             history: Vec::new(),
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let session_id = session.descriptor.id;
@@ -1324,6 +1339,7 @@ fn running_shell_turn_can_be_cancelled() {
             history: Vec::new(),
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let turn_id = client
@@ -1391,6 +1407,7 @@ fn f3_sigterm_cancels_captured_shell_process_group_before_exit() {
             history: Vec::new(),
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     client
@@ -1463,6 +1480,7 @@ fn f3_sigterm_cancels_agent_tool_process_group_before_exit() {
             history: vec![ChatMessage::system("test")],
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let session_id = session.descriptor.id;
@@ -1544,6 +1562,7 @@ fn f3_sigterm_terminates_pty_process_group_before_exit() {
             history: Vec::new(),
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     client
@@ -1595,6 +1614,7 @@ fn f3_sigkill_recovers_durable_shell_as_outcome_unknown() {
                 history: vec![ChatMessage::system("test")],
                 tools: Default::default(),
                 shell: Default::default(),
+                skills: Vec::new(),
             })
             .unwrap();
         session_id = session.descriptor.id;
@@ -1728,6 +1748,7 @@ fn attached_and_viewed_images_reach_the_model_re_encoded_and_bounded() {
         history: vec![ChatMessage::system("test")],
         tools: Default::default(),
         shell: Default::default(),
+        skills: Vec::new(),
     };
 
     // A session whose model has no vision refuses uploads.
@@ -1909,6 +1930,7 @@ fn a_vision_model_is_shown_the_sessions_stored_images() {
             history: vec![ChatMessage::system("test")],
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let session_id = session.descriptor.id.clone();
@@ -2134,6 +2156,7 @@ fn f33_an_agent_turn_is_refused_while_the_working_directory_is_gone() {
             history: vec![ChatMessage::system("test")],
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let id = session.descriptor.id.clone();
@@ -2230,6 +2253,7 @@ fn agent_turn_waits_for_remote_approval_then_continues() {
             history: vec![ChatMessage::system("test")],
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let other = client
@@ -2242,6 +2266,7 @@ fn agent_turn_waits_for_remote_approval_then_continues() {
             history: Vec::new(),
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     client.switch(session.descriptor.id.clone()).unwrap();
@@ -2395,6 +2420,7 @@ fn f9_tool_call_from_an_unfinished_stream_never_runs() {
             history: vec![ChatMessage::system("test")],
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     client
@@ -2499,6 +2525,7 @@ fn a_dropped_response_is_retried_and_the_turn_completes() {
             history: vec![ChatMessage::system("test")],
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     // The default limits: retries are on without being asked for.
@@ -2635,6 +2662,7 @@ fn subagent_approval_round_trips_through_the_daemon_under_its_scoped_id() {
             history: vec![ChatMessage::system("test")],
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let turn_id = client
@@ -2796,6 +2824,7 @@ fn subagents_run_on_the_models_the_session_names_for_them() {
             history: vec![ChatMessage::system("test")],
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     // The session keeps the subagents' models.
@@ -2890,6 +2919,7 @@ fn a_subagent_model_is_held_to_the_hosts_credential_routes() {
         history: Vec::new(),
         tools: Default::default(),
         shell: Default::default(),
+        skills: Vec::new(),
     };
 
     // A credential this host has no profile for may not go to a subagent's
@@ -2972,6 +3002,7 @@ fn f1_failed_agent_effect_survives_durable_session_reload() {
                 history: vec![ChatMessage::system("test")],
                 tools: Default::default(),
                 shell: Default::default(),
+                skills: Vec::new(),
             })
             .unwrap();
         session_id = session.descriptor.id.clone();
@@ -3117,6 +3148,7 @@ fn daemon_audits_execution_without_an_attached_client() {
             history: vec![ChatMessage::system("test")],
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     client
@@ -3282,6 +3314,7 @@ fn required_audit_failure_releases_turn_reservation_and_prevents_execution() {
             history: Vec::new(),
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
 
@@ -3398,6 +3431,7 @@ fn daemon_clamps_client_approval_to_its_configured_ceiling() {
             history: vec![ChatMessage::system("test")],
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     // The client asks for unattended execution; the daemon must not grant it.
@@ -3628,6 +3662,7 @@ fn h3_audit_records_turn_authority_and_what_decided_each_call() {
             history: vec![ChatMessage::system("test")],
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let session_id = session.descriptor.id.clone();
@@ -3808,6 +3843,7 @@ fn run_terminal_job_and_collect_log(
             history: Vec::new(),
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let ticket = client
@@ -3896,6 +3932,7 @@ fn f3_sigterm_records_shell_resolution_before_final_audit_closure() {
             history: Vec::new(),
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     client
@@ -3935,6 +3972,7 @@ fn rejected_duplicate_submit_is_not_recorded_as_accepted_input() {
             history: Vec::new(),
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let accepted = "sleep 0.25; printf accepted-marker";
@@ -4052,6 +4090,7 @@ fn terminating_an_active_process_finalizes_stream_before_completion() {
             history: Vec::new(),
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let command = "printf capture-ready; cat";
@@ -4219,6 +4258,7 @@ fn f6_a_hung_audit_peer_cannot_freeze_other_sessions_control_or_shutdown() {
                 history: Vec::new(),
                 tools: Default::default(),
                 shell: Default::default(),
+                skills: Vec::new(),
             })
             .unwrap()
             .descriptor
@@ -4348,6 +4388,7 @@ fn daemon_clamps_requested_limits_to_its_ceiling_and_enforces_them() {
             history: vec![ChatMessage::system("test")],
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let requested = xshell_execution::TurnLimits {
@@ -4486,6 +4527,7 @@ base_url = \"{configured_url}\"\napi_key_env = \"F23_ROUTED_KEY\"\n"
         history: vec![ChatMessage::system("test")],
         tools: Default::default(),
         shell: Default::default(),
+        skills: Vec::new(),
     };
 
     // Creating a session that names an arbitrary variable is refused, and
@@ -4610,6 +4652,7 @@ base_url = \"{base_url}\"\napi_key_command = [\"/bin/sh\", \"-c\", {}]\n",
         history: vec![ChatMessage::system("test")],
         tools: Default::default(),
         shell: Default::default(),
+        skills: Vec::new(),
     };
 
     // The command runs only for its own profile and endpoint.
@@ -4748,6 +4791,7 @@ fn f30_adopted_orphans_are_reaped() {
             history: vec![ChatMessage::system("test")],
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let session_id = session.descriptor.id;
@@ -4881,6 +4925,7 @@ fn shell_creation(name: &str, cwd: &Path, shell: ShellContainment) -> SessionCre
         history: Vec::new(),
         tools: Default::default(),
         shell,
+        skills: Vec::new(),
     }
 }
 
@@ -5062,6 +5107,7 @@ fn turn_waiting_for_approval() -> WaitingApproval {
             history: vec![ChatMessage::system("test")],
             tools: Default::default(),
             shell: Default::default(),
+            skills: Vec::new(),
         })
         .unwrap();
     let session_id = session.descriptor.id;

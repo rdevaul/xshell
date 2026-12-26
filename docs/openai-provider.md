@@ -18,7 +18,7 @@ one of two APIs with `api`:
 | `max_output_tokens` | both | The most tokens one reply may produce, reasoning included. See below for the field it is sent in. |
 | `reasoning_summary` | responses | `"auto"`, `"concise"` or `"detailed"`: ask for a summary of the reasoning, which is what xshell shows of it. Unset, none is asked for. OpenAI gives summaries only to some organizations, and refuses the request from the others. |
 
-The settings travel with the session's model binding (session protocol 42),
+The settings travel with the session's model binding (session protocol 43),
 so a remote daemon speaks the API the client's profile chose. A client does
 not send a binding with these settings to an older daemon, which would
 ignore them and speak Chat Completions.

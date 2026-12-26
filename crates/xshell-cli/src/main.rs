@@ -10,6 +10,7 @@ mod model;
 mod pty_ui;
 mod session;
 mod sessions_ui;
+mod skills;
 mod tools;
 mod turn;
 mod util;
@@ -139,6 +140,9 @@ enum Command {
     Result(headless::JobArgs),
     /// Cancel a session's active turn and report how it ended.
     Cancel(headless::JobArgs),
+    /// Install, list, check and remove the session host's signed skills
+    /// (see docs/signed-skills.md).
+    Skills(skills::SkillsArgs),
 }
 
 #[tokio::main]
@@ -175,6 +179,15 @@ async fn run() -> Result<()> {
             }
         }
     }
+    if let Some(Command::Skills(skills)) = args
+        .command
+        .take_if(|command| matches!(command, Command::Skills(_)))
+    {
+        let config = args.config.clone();
+        let code =
+            tokio::task::spawn_blocking(move || skills::run(config.as_deref(), skills)).await??;
+        std::process::exit(code);
+    }
     if let Some(command) = args.command.take() {
         let interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         headless::watch_signals(std::sync::Arc::clone(&interrupted));
@@ -208,6 +221,7 @@ async fn run() -> Result<()> {
             Command::Cancel(job) => {
                 headless::job(headless::JobCommand::Cancel, shared, job, interrupted)
             }
+            Command::Skills(_) => unreachable!("skills commands are run above"),
         })
         .await?;
         std::process::exit(code);
