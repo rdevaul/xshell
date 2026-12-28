@@ -8,6 +8,7 @@ mod environment;
 mod images;
 mod ingest;
 mod jobs;
+mod outcome;
 mod policy;
 mod prepared;
 mod process;
@@ -52,6 +53,7 @@ pub use ingest::{
     ingest_into, source_image_type,
 };
 pub use jobs::ShellJobs;
+pub use outcome::ToolOutcome;
 pub use policy::{
     ApprovalRules, CallFacts, DecisionBasis, Policy, PolicyConfig, PolicyDecision, PolicyLayer,
     PolicyList, RuledDecision, default_decision, policy_identity,

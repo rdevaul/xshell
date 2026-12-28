@@ -31,7 +31,8 @@ use std::path::PathBuf;
 /// - 14: adds `AuditEvent::CredentialRefreshed`.
 /// - 15: adds the `model` field on `AuditEvent::SubagentStarted`.
 /// - 16: adds the `skills` field on `AuditEvent::TurnStarted`.
-pub const AUDIT_FORMAT_VERSION: u32 = 16;
+/// - 17: adds the `outcome` field on `AuditEvent::ToolResult`.
+pub const AUDIT_FORMAT_VERSION: u32 = 17;
 pub const MIN_SUPPORTED_AUDIT_FORMAT_VERSION: u32 = 1;
 /// The first format whose hashes and signatures cover the stored body bytes.
 pub const STORED_BYTES_AUDIT_FORMAT_VERSION: u32 = 10;
@@ -59,11 +60,12 @@ pub const STORED_BYTES_AUDIT_FORMAT_VERSION: u32 = 10;
 /// - 15: adds `CredentialRefreshed` (format 14).
 /// - 16: adds `model` on `SubagentStarted` (format 15).
 /// - 17: adds `skills` on `TurnStarted` (format 16).
+/// - 18: adds `outcome` on `ToolResult` (format 17).
 ///
 /// Tagged enum variants are not forward-compatible in serde, so mixed-version
 /// peers must fail at handshake. New fields are not either: an older service
 /// would drop them and sign a record without them.
-pub const AUDIT_PROTOCOL_VERSION: u32 = 17;
+pub const AUDIT_PROTOCOL_VERSION: u32 = 18;
 
 /// Tokens a provider reported for one model response. `input` excludes
 /// input read from or written to a prompt cache.
@@ -405,6 +407,13 @@ pub enum AuditEvent {
         call_id: String,
         name: String,
         result: String,
+        /// How the call ended: `ok`, `error`, `refused`, `cancelled`,
+        /// `timed_out` or `unknown`. `result` is text for the model, and a
+        /// tool's own output can read like a failure, so this is the field
+        /// to go by. Absent in records from earlier formats, so they hash
+        /// unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<String>,
         /// Images the tool returned to the model. Absent when there are
         /// none, so records from earlier formats hash unchanged.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

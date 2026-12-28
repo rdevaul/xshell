@@ -1304,6 +1304,7 @@ mod tests {
                 call_id: "call-1".into(),
                 name: "run_shell".into(),
                 result: "clear \x1b[2J the screen".into(),
+                outcome: None,
                 images: Vec::new(),
             },
             AuditEvent::AgentError {

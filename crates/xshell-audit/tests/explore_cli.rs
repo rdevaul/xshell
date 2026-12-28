@@ -57,6 +57,7 @@ impl Fixture {
                 call_id: "call-1".into(),
                 name: "run_shell".into(),
                 result: "first line\nsecond \x1b[2Jline".into(),
+                outcome: None,
                 images: Vec::new(),
             },
         ] {

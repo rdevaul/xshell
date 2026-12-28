@@ -1332,11 +1332,13 @@ impl DaemonObserver {
                 call_id,
                 name,
                 result,
+                outcome,
                 images,
             } => self.audit(AuditEvent::ToolResult {
                 call_id: call_id.clone(),
                 name: name.clone(),
                 result: result.clone(),
+                outcome: outcome.map(|outcome| outcome.as_str().to_owned()),
                 images: images.iter().map(crate::audit_image).collect(),
             }),
             ExecutionEvent::TurnAborted => {}

@@ -53,7 +53,11 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 // approvals would be refused by a daemon it could otherwise speak to.
 //
 // 41 adds the skill-management requests (docs/signed-skills.md §5.1).
-pub const SESSION_PROTOCOL_VERSION: u32 = 41;
+//
+// Version 42 adds `outcome` on `ExecutionEvent::ToolResult`. The minimum
+// stays: an older client ignores the field, and an event from an older
+// daemon reads as having no outcome.
+pub const SESSION_PROTOCOL_VERSION: u32 = 42;
 
 /// The session protocol that added the skill requests.
 pub const SKILLS_PROTOCOL_VERSION: u32 = 41;

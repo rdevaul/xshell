@@ -2,6 +2,7 @@ use crate::SensitivePaths;
 use crate::engine::CancellationFlag;
 use crate::environment::apply_agent_environment;
 use crate::jobs::{ShellJobs, group_alive, status_text};
+use crate::outcome::{ToolOutcome, ToolOutput, ended};
 use crate::prepared::{self, ObjectKind, PreparedObject, WriteTarget};
 use crate::process::{
     LINGER_GRACE, ShellEnd, Stream, configure_process_group, restrict_inherited_descriptors,
@@ -848,7 +849,7 @@ pub(crate) async fn execute_tool_cancellable(
     )
     .await;
     jobs.shut_down();
-    output
+    output.text
 }
 
 /// Run a prepared call. A read-only tool reads from the object prepared for
@@ -861,9 +862,10 @@ pub(crate) async fn execute_prepared(
     shell_timeout: Duration,
     runner: &dyn ShellRunner,
     jobs: &Arc<ShellJobs>,
-) -> String {
+) -> ToolOutput {
     let output = match preparation {
-        Preparation::Failed(message) | Preparation::Blocked(message) => return message,
+        Preparation::Failed(message) => return ToolOutput::error(message),
+        Preparation::Blocked(message) => return ToolOutput::refused(message),
         Preparation::Write(target) => match Tool::from_name(&call.name) {
             Some(Tool::WriteFile) => write_file(target, &call.arguments).await,
             Some(Tool::EditFile) => edit_file(target, &call.arguments).await,
@@ -924,8 +926,8 @@ pub(crate) async fn execute_prepared(
         },
     };
     match output {
-        Ok(output) => truncate(output),
-        Err(error) => format!("tool error: {error:#}"),
+        Ok(output) => ToolOutput::ok(truncate(output)),
+        Err(error) => ToolOutput::from_error(&error),
     }
 }
 
@@ -936,14 +938,16 @@ pub(crate) async fn execute_view_image(
     call: &ToolCall,
     preparation: Preparation,
     images: Arc<dyn crate::SessionImages>,
-) -> (String, Vec<xshell_core::ImageRef>) {
+) -> (ToolOutput, Vec<xshell_core::ImageRef>) {
     let object = match preparation {
         Preparation::Read(object) => object,
-        Preparation::Failed(message) | Preparation::Blocked(message) => {
-            return (message, Vec::new());
-        }
+        Preparation::Failed(message) => return (ToolOutput::error(message), Vec::new()),
+        Preparation::Blocked(message) => return (ToolOutput::refused(message), Vec::new()),
         Preparation::Other | Preparation::Write(_) => {
-            return ("tool error: view_image was not prepared".into(), Vec::new());
+            return (
+                ToolOutput::error("tool error: view_image was not prepared"),
+                Vec::new(),
+            );
         }
     };
     let label = call
@@ -963,15 +967,15 @@ pub(crate) async fn execute_view_image(
     .await;
     match result {
         Ok(image) => (
-            format!(
+            ToolOutput::ok(format!(
                 "Viewed {}: {}x{} PNG, shown with this result.",
                 image.label(),
                 image.width(),
                 image.height()
-            ),
+            )),
             vec![image],
         ),
-        Err(error) => (format!("tool error: {error:#}"), Vec::new()),
+        Err(error) => (ToolOutput::from_error(&error), Vec::new()),
     }
 }
 
@@ -991,10 +995,14 @@ async fn run_blocking_within<T: Send + 'static>(
     match tokio::time::timeout(deadline, tokio::task::spawn_blocking(work)).await {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => Err(anyhow::anyhow!("filesystem worker failed: {error}")),
-        Err(_) => bail!(
-            "the filesystem did not respond within {} ms; the operation may still finish",
-            deadline.as_millis()
-        ),
+        // The worker cannot be stopped, so what it was doing may yet happen.
+        Err(_) => Err(ended(
+            ToolOutcome::Unknown,
+            format!(
+                "the filesystem did not respond within {} ms; the operation may still finish",
+                deadline.as_millis()
+            ),
+        )),
     }
 }
 
@@ -1243,13 +1251,21 @@ they were killed and the output collected until then is shown"
                 .to_owned(),
         ),
         ShellEnd::Cancelled => {
-            bail!("shell tool cancelled; the process group was killed and reaped")
+            return Err(ended(
+                ToolOutcome::Cancelled,
+                "shell tool cancelled; the process group was killed and reaped",
+            ));
         }
-        ShellEnd::TimedOut => bail!(
-            "shell tool timed out after {} seconds; the process group was killed and reaped. \
-Run long commands with background: true",
-            timeout.as_secs()
-        ),
+        ShellEnd::TimedOut => {
+            return Err(ended(
+                ToolOutcome::TimedOut,
+                format!(
+                    "shell tool timed out after {} seconds; the process group was killed and \
+reaped. Run long commands with background: true",
+                    timeout.as_secs()
+                ),
+            ));
+        }
     };
     // Processes the command left running in its group (started with `&` and
     // their output redirected) become a job the agent can see and stop.
@@ -2201,6 +2217,7 @@ print $f $$; close $f; sleep 1000000' & sleep 1000000",
             jobs,
         )
         .await
+        .text
     }
 
     #[tokio::test]
