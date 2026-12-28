@@ -32,6 +32,7 @@ it can only be used through that host"
         vision: active.vision,
         max_images: active.max_images,
         anthropic: active.anthropic.clone(),
+        openai: active.openai.clone(),
     })
 }
 
@@ -130,6 +131,19 @@ pub(crate) fn print_model(active: &ActiveModel, daemon_owned: bool) {
     println!("provider: {:?}", active.provider);
     println!("model: {}", active.model);
     println!("endpoint: {}", active.base_url);
+    if active.provider == Provider::Openai {
+        println!(
+            "api: {}",
+            if active.openai.uses_responses() {
+                "responses"
+            } else {
+                "chat completions"
+            }
+        );
+        if let Some(effort) = &active.openai.effort {
+            println!("reasoning effort: {effort}");
+        }
+    }
     match active.max_history_bytes {
         Some(0) => println!("history budget: unlimited (profile)"),
         Some(bytes) => println!("history budget: {bytes} bytes (profile)"),

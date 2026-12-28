@@ -1108,6 +1108,7 @@ mod tests {
                 vision: false,
                 max_images: None,
                 anthropic: Default::default(),
+                openai: Default::default(),
                 origin_host_id: None,
             }
         }

@@ -32,7 +32,7 @@ use tokio::process::Command;
 use tokio::sync::Notify;
 use xshell_adapters::{
     AgentAdapter, AnthropicAdapter, AnthropicOptions, CredentialSource, FailedResponse,
-    OllamaAdapter, OpenAiCompatibleAdapter,
+    OllamaAdapter, OpenAiCompatibleAdapter, OpenAiResponsesAdapter,
 };
 use xshell_core::{
     AdapterError, AgentEvent, AssistantResponse, ChatMessage, ChatRequest, DEFAULT_SYSTEM_PROMPT,
@@ -379,6 +379,8 @@ pub struct AdapterConfig {
     /// Settings for the Anthropic provider; ignored by the others, except
     /// `max_output_tokens`, which the OpenAI-compatible provider also sends.
     pub anthropic: xshell_core::AnthropicSettings,
+    /// Settings for the OpenAI provider; ignored by the others.
+    pub openai: xshell_core::OpenAiSettings,
 }
 
 /// A one-way "stop" signal shared between a running turn and whoever may
@@ -463,18 +465,40 @@ pub fn build_adapter(config: &AdapterConfig) -> Result<Box<dyn AgentAdapter>> {
             if sends_credential {
                 xshell_adapters::check_credential_endpoint(&config.base_url)?;
             }
-            let adapter = OpenAiCompatibleAdapter::new(
-                &config.base_url,
-                &config.model,
-                resolve_api_key(config)?,
-            )
-            .with_vision(config.vision)
-            .with_max_images(config.max_images)
-            .with_max_output_tokens(config.anthropic.max_output_tokens);
-            Box::new(match command {
-                Some(command) => adapter.with_credential_source(command),
-                None => adapter,
-            })
+            config
+                .openai
+                .validate()
+                .map_err(|error| anyhow::anyhow!("invalid OpenAI settings: {error}"))?;
+            if config.openai.uses_responses() {
+                let adapter = OpenAiResponsesAdapter::new(
+                    &config.base_url,
+                    &config.model,
+                    resolve_api_key(config)?,
+                )
+                .with_vision(config.vision)
+                .with_max_images(config.max_images)
+                .with_max_output_tokens(config.anthropic.max_output_tokens)
+                .with_reasoning_effort(config.openai.effort.clone())
+                .with_reasoning_summary(config.openai.reasoning_summary.clone());
+                Box::new(match command {
+                    Some(command) => adapter.with_credential_source(command),
+                    None => adapter,
+                })
+            } else {
+                let adapter = OpenAiCompatibleAdapter::new(
+                    &config.base_url,
+                    &config.model,
+                    resolve_api_key(config)?,
+                )
+                .with_vision(config.vision)
+                .with_max_images(config.max_images)
+                .with_max_output_tokens(config.anthropic.max_output_tokens)
+                .with_reasoning_effort(config.openai.effort.clone());
+                Box::new(match command {
+                    Some(command) => adapter.with_credential_source(command),
+                    None => adapter,
+                })
+            }
         }
         "anthropic" => {
             let options = AnthropicOptions::from_settings(&config.anthropic)
@@ -2328,6 +2352,35 @@ fn expand_tilde(path: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_openai_profile_is_served_by_the_api_it_names() {
+        let config = |api: Option<&str>| AdapterConfig {
+            provider: "openai".into(),
+            model: "gpt-test".into(),
+            base_url: "http://127.0.0.1:9".into(),
+            api_key_env: None,
+            api_key_command: None,
+            vision: false,
+            max_images: None,
+            anthropic: Default::default(),
+            openai: xshell_core::OpenAiSettings {
+                api: api.map(str::to_owned),
+                ..Default::default()
+            },
+        };
+        let served_by = |api| build_adapter(&config(api)).unwrap().descriptor().id;
+        assert_eq!(served_by(None), "openai-compatible");
+        assert_eq!(served_by(Some("chat")), "openai-compatible");
+        assert_eq!(served_by(Some("responses")), "openai-responses");
+        // A value from a client is checked here too, not only in its
+        // configuration file.
+        let error = build_adapter(&config(Some("assistants")))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("invalid OpenAI settings"), "{error}");
+    }
     use serde_json::json;
     use std::collections::VecDeque;
     use tempfile::TempDir;

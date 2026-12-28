@@ -3,6 +3,7 @@ mod credential;
 mod images;
 mod ollama;
 mod openai;
+mod openai_responses;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -15,6 +16,7 @@ pub use anthropic::{AnthropicAdapter, AnthropicAuth, AnthropicOptions, CacheTtl}
 pub use credential::{CredentialRefreshed, CredentialSource, IssuedCredential, RefreshReason};
 pub use ollama::OllamaAdapter;
 pub use openai::OpenAiCompatibleAdapter;
+pub use openai_responses::OpenAiResponsesAdapter;
 
 /// Time allowed to establish a TCP/TLS connection to the provider.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -79,6 +81,18 @@ loopback address",
             "refusing to send an API key over the {scheme:?} scheme; use https"
         ))),
     }
+}
+
+/// Whether `base_url` is OpenAI's own API, as opposed to another server
+/// that speaks the same protocol.
+pub(crate) fn is_openai_host(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|url| {
+            url.host_str()
+                .map(|host| host.eq_ignore_ascii_case("api.openai.com"))
+        })
+        .unwrap_or(false)
 }
 
 fn is_loopback_host(url: &reqwest::Url) -> bool {
@@ -857,6 +871,19 @@ mod credential_tests {
             [RefreshReason::Initial, RefreshReason::Rejected]
         );
         assert!(reasons(&mut adapter).is_empty(), "reported once");
+
+        // The Responses API: the same bearer token.
+        let body = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}}\n\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n";
+        let (base_url, server) = serve_checking_credential("token-2", 2, body.into());
+        let mut adapter = OpenAiResponsesAdapter::new(base_url, "m", None)
+            .with_credential_source(Rotating::new(2));
+        let response = adapter.chat_stream(request(), &mut |_| {}).await.unwrap();
+        assert_eq!(response.content, "ok");
+        assert_eq!(server.join().unwrap(), ["token-1", "token-2"]);
+        assert_eq!(
+            reasons(&mut adapter),
+            [RefreshReason::Initial, RefreshReason::Rejected]
+        );
 
         // Anthropic: the x-api-key header by default.
         let (base_url, server) = serve_checking_credential("token-2", 2, anthropic_body());

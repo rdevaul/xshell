@@ -19,9 +19,12 @@ pub struct OpenAiCompatibleAdapter {
     credentials: Credentials,
     vision: bool,
     max_images: Option<usize>,
-    /// The most tokens one response may produce, sent as `max_tokens`.
-    /// `None` sends nothing, so the server's own default applies.
+    /// The most tokens one response may produce (see [`OutputLimit`] for
+    /// the field it is sent in). `None` sends nothing, so the server's own
+    /// default applies.
     max_output_tokens: Option<u32>,
+    /// How much the model reasons, sent as `reasoning_effort`.
+    reasoning_effort: Option<String>,
     /// What arrived of the last response, when it failed after it began.
     failed: Option<FailedResponse>,
 }
@@ -40,6 +43,7 @@ impl OpenAiCompatibleAdapter {
             vision: false,
             max_images: None,
             max_output_tokens: None,
+            reasoning_effort: None,
             failed: None,
         }
     }
@@ -65,12 +69,44 @@ impl OpenAiCompatibleAdapter {
         self
     }
 
-    /// Ask for at most this many output tokens per response (`max_tokens`).
-    /// Without it the server's default applies, which can be small enough
-    /// to cut off a reasoning model before it writes anything.
+    /// Ask for at most this many output tokens per response. Without it the
+    /// server's default applies, which can be small enough to cut off a
+    /// reasoning model before it writes anything.
     pub fn with_max_output_tokens(mut self, max_output_tokens: Option<u32>) -> Self {
         self.max_output_tokens = max_output_tokens;
         self
+    }
+
+    /// Ask the model to reason this much (`reasoning_effort`), for a model
+    /// that takes the setting. Without it nothing is sent.
+    pub fn with_reasoning_effort(mut self, effort: Option<String>) -> Self {
+        self.reasoning_effort = effort;
+        self
+    }
+
+    /// Which field carries the output limit. OpenAI's reasoning models
+    /// refuse `max_tokens` and take `max_completion_tokens`, which counts
+    /// reasoning as well as the answer. Many other servers know only
+    /// `max_tokens`, and one that ignores a field it does not know would
+    /// leave the reply unlimited without saying so. The newer field is
+    /// therefore used only where it is known to be read: at OpenAI's own
+    /// API, and on a profile that sets a reasoning effort, which says the
+    /// model is one of that kind.
+    fn output_limit(&self) -> OutputLimit {
+        let Some(limit) = self.max_output_tokens else {
+            return OutputLimit::default();
+        };
+        if self.reasoning_effort.is_some() || crate::is_openai_host(&self.base_url) {
+            OutputLimit {
+                max_tokens: None,
+                max_completion_tokens: Some(limit),
+            }
+        } else {
+            OutputLimit {
+                max_tokens: Some(limit),
+                max_completion_tokens: None,
+            }
+        }
     }
 
     fn endpoint(&self) -> String {
@@ -88,8 +124,19 @@ struct OpenAiRequest<'a> {
     /// Asks for a final chunk with the response's token counts. Without it
     /// most servers (vLLM, SGLang, llama.cpp, OpenAI) report none.
     stream_options: OpenAiStreamOptions,
+    #[serde(flatten)]
+    output_limit: OutputLimit,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
+}
+
+/// The output limit, in whichever of the two fields the endpoint reads.
+#[derive(Default, Serialize)]
+struct OutputLimit {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -309,7 +356,8 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
             stream_options: OpenAiStreamOptions {
                 include_usage: true,
             },
-            max_tokens: self.max_output_tokens,
+            output_limit: self.output_limit(),
+            reasoning_effort: self.reasoning_effort.as_deref(),
         };
         if self.credentials.is_some() {
             crate::check_credential_endpoint(&self.base_url)?;
@@ -608,6 +656,8 @@ mod tests {
         assert!(request.contains("\"stream_options\":{\"include_usage\":true}"));
         // No limit configured: the server's default applies.
         assert!(!request.contains("max_tokens"));
+        assert!(!request.contains("max_completion_tokens"));
+        assert!(!request.contains("reasoning_effort"));
     }
 
     #[tokio::test]
@@ -627,6 +677,74 @@ mod tests {
             .await
             .unwrap();
         assert!(server.join().unwrap().contains("\"max_tokens\":32768"));
+    }
+
+    #[tokio::test]
+    async fn a_reasoning_effort_is_sent_and_moves_the_limit_to_the_newer_field() {
+        let (base_url, server) = serve_once(
+            "text/event-stream",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                .into(),
+        );
+        let mut adapter = OpenAiCompatibleAdapter::new(base_url, "test-model", None)
+            .with_max_output_tokens(Some(32768))
+            .with_reasoning_effort(Some("high".into()));
+        adapter
+            .chat_stream(
+                ChatRequest::new(vec![ChatMessage::user("hello")], Vec::new()),
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        let request = server.join().unwrap();
+        assert!(
+            request.contains("\"reasoning_effort\":\"high\""),
+            "{request}"
+        );
+        assert!(
+            request.contains("\"max_completion_tokens\":32768"),
+            "{request}"
+        );
+        assert!(!request.contains("\"max_tokens\""), "{request}");
+    }
+
+    #[test]
+    fn the_limit_field_follows_the_endpoint() {
+        let fields = |base_url: &str, effort: Option<&str>| {
+            let adapter = OpenAiCompatibleAdapter::new(base_url, "m", None)
+                .with_max_output_tokens(Some(100))
+                .with_reasoning_effort(effort.map(str::to_owned));
+            serde_json::to_value(adapter.output_limit()).unwrap()
+        };
+        // OpenAI's own API refuses the older field for its reasoning models.
+        assert_eq!(
+            fields("https://api.openai.com/v1", None),
+            json!({"max_completion_tokens": 100})
+        );
+        assert_eq!(
+            fields("https://API.OpenAI.com", None),
+            json!({"max_completion_tokens": 100})
+        );
+        // Another server may know only the older one.
+        assert_eq!(
+            fields("http://127.0.0.1:8000/v1", None),
+            json!({"max_tokens": 100})
+        );
+        // A host that only resembles OpenAI's is another server.
+        assert_eq!(
+            fields("https://api.openai.com.example.net/v1", None),
+            json!({"max_tokens": 100})
+        );
+        assert_eq!(
+            fields("http://127.0.0.1:8000/v1", Some("low")),
+            json!({"max_completion_tokens": 100})
+        );
+        // No limit: neither field, and no effort unless one is set.
+        let unlimited = OpenAiCompatibleAdapter::new("https://api.openai.com", "m", None);
+        assert_eq!(
+            serde_json::to_value(unlimited.output_limit()).unwrap(),
+            json!({})
+        );
     }
 
     const READ_CALL: &str = concat!(

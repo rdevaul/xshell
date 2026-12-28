@@ -141,14 +141,36 @@ provider = "openai"
 model = "YOUR_OPENAI_MODEL"
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
-# The most tokens one reply may produce, sent as `max_tokens` (this provider
-# and anthropic). Unset on an OpenAI-compatible profile, nothing is
-# sent and the server's default applies, which can be small enough for a
-# reasoning model to spend it all thinking. A reply the limit cuts off is
-# dropped and the model is told to continue more briefly; a second in a row
-# fails the turn. OpenAI's own reasoning models refuse `max_tokens` (they take
-# `max_completion_tokens`), so leave it unset for api.openai.com.
+# The most tokens one reply may produce (this provider and anthropic). Unset
+# on an OpenAI-compatible profile, nothing is sent and the server's default
+# applies, which can be small enough for a reasoning model to spend it all
+# thinking. A reply the limit cuts off is dropped and the model is told to
+# continue more briefly; a second in a row fails the turn. The limit is sent
+# as `max_tokens`, except to api.openai.com and on a profile that sets
+# `effort`, where it is sent as `max_completion_tokens`: OpenAI's reasoning
+# models refuse the older field.
 # max_output_tokens = 32768
+# How much a reasoning model reasons, sent as `reasoning_effort`. The values
+# a model takes are the endpoint's ("low", "medium", "high" and so on).
+# effort = "medium"
+
+# An OpenAI reasoning model through the Responses API. Chat Completions (the
+# default, `api = "chat"`) does not return the model's reasoning, so every
+# tool step starts without it. With `api = "responses"` the reasoning comes
+# back encrypted, is kept with the session and is sent again with the step
+# it belongs to. Nothing is stored at OpenAI (`store: false`). See
+# docs/openai-provider.md.
+# [models.gpt]
+# provider = "openai"
+# api = "responses"
+# model = "YOUR_OPENAI_REASONING_MODEL"
+# base_url = "https://api.openai.com/v1"
+# api_key_env = "OPENAI_API_KEY"
+# effort = "medium"
+# max_output_tokens = 32768
+# Show a summary of the reasoning: "auto", "concise" or "detailed". Unset,
+# none is asked for. OpenAI gives summaries only to some organizations.
+# reasoning_summary = "auto"
 
 # A gateway that issues short-lived tokens: instead of api_key_env, name a
 # program whose standard output is the credential. It runs without a shell,

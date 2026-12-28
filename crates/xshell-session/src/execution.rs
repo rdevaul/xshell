@@ -238,7 +238,14 @@ impl ExecutionCoordinator {
     /// the same rules.
     pub fn check_model_binding(&self, model: &ModelBinding) -> Result<()> {
         self.inner.policy.credential_routes.check(model)?;
+        model
+            .openai
+            .validate()
+            .map_err(|error| anyhow::anyhow!("invalid OpenAI settings: {error}"))?;
         for (role, binding) in model.subagents.iter().flat_map(|models| models.bindings()) {
+            binding.openai.validate().map_err(|error| {
+                anyhow::anyhow!("the {role} subagent model: invalid OpenAI settings: {error}")
+            })?;
             if binding.subagents.is_some() {
                 bail!(
                     "the {role} subagent model names subagent models of its own; subagents do not delegate"
@@ -1433,6 +1440,7 @@ fn adapter_config(model: &ModelBinding, routes: &CredentialRoutes) -> AdapterCon
         vision: model.vision,
         max_images: model.max_images,
         anthropic: model.anthropic.clone(),
+        openai: model.openai.clone(),
     }
 }
 

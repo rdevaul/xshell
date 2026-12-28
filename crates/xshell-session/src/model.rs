@@ -57,10 +57,17 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 // Version 42 adds `outcome` on `ExecutionEvent::ToolResult`. The minimum
 // stays: an older client ignores the field, and an event from an older
 // daemon reads as having no outcome.
-pub const SESSION_PROTOCOL_VERSION: u32 = 42;
+//
+// Version 43 adds `openai` on `ModelBinding`. The minimum stays: a client
+// does not send a binding with OpenAI settings to an older daemon, which
+// would speak Chat Completions without them.
+pub const SESSION_PROTOCOL_VERSION: u32 = 43;
 
 /// The session protocol that added the skill requests.
 pub const SKILLS_PROTOCOL_VERSION: u32 = 41;
+
+/// The session protocol that added [`ModelBinding::openai`].
+pub const OPENAI_SETTINGS_PROTOCOL_VERSION: u32 = 43;
 
 /// The session protocol that added [`ModelBinding::subagents`].
 pub const SUBAGENT_MODELS_PROTOCOL_VERSION: u32 = 39;
@@ -599,6 +606,13 @@ pub struct ModelBinding {
         skip_serializing_if = "xshell_core::AnthropicSettings::is_default"
     )]
     pub anthropic: xshell_core::AnthropicSettings,
+    /// Settings for the OpenAI provider, from the client's profile. Absent
+    /// for other providers and in sessions saved before them.
+    #[serde(
+        default,
+        skip_serializing_if = "xshell_core::OpenAiSettings::is_default"
+    )]
+    pub openai: xshell_core::OpenAiSettings,
     /// The models the session's `delegate_task` subagents run on. Absent,
     /// they run on this model. The daemon checks each binding's credential
     /// route as it does this one's, so a subagent's model is chosen by the
@@ -642,6 +656,20 @@ impl SubagentBindings {
 }
 
 impl ModelBinding {
+    /// The session protocol that added the newest thing this binding sets,
+    /// its subagents' bindings included, or `None` when every protocol this
+    /// build speaks carries all of it.
+    pub fn since_protocol(&self) -> Option<u32> {
+        let own = (!self.openai.is_default()).then_some(OPENAI_SETTINGS_PROTOCOL_VERSION);
+        let subagents = self.subagents.as_ref().map(|subagents| {
+            subagents
+                .bindings()
+                .filter_map(|(_, binding)| binding.since_protocol())
+                .fold(SUBAGENT_MODELS_PROTOCOL_VERSION, u32::max)
+        });
+        own.max(subagents)
+    }
+
     /// How events and audit records name the model: its profile and model
     /// id, or the model id alone.
     pub fn label(&self) -> String {
@@ -1006,6 +1034,7 @@ mod tests {
             vision: false,
             max_images: None,
             anthropic: Default::default(),
+            openai: Default::default(),
             subagents: None,
         }
     }
