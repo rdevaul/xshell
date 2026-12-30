@@ -437,6 +437,26 @@ session's interactive process is running; stop it first"
     /// Create a fresh sibling of the active session on the same host. This is
     /// used by the raw-mode session picker, where the normal REPL arguments are
     /// deliberately unavailable.
+    /// Rename the active session.
+    pub fn rename(&mut self, name: String) -> Result<SessionDescriptor> {
+        let id = self
+            .active
+            .as_ref()
+            .map(|session| session.id.clone())
+            .context("there is no session to name")?;
+        let descriptor = self.client_mut()?.rename(id, name)?;
+        self.active = Some(descriptor.clone());
+        Ok(descriptor)
+    }
+
+    /// Names taken on the active host.
+    pub fn names(&mut self) -> Vec<String> {
+        self.client_mut()
+            .and_then(SessionClient::list)
+            .map(|sessions| sessions.into_iter().map(|session| session.name).collect())
+            .unwrap_or_default()
+    }
+
     pub fn create_sibling(&mut self, name: String) -> Result<SessionSnapshot> {
         let current = self
             .active

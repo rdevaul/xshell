@@ -208,3 +208,11 @@ connection as before. With auditing off it says so instead.
 
 Colours, glyphs, layout and motion for all of these are in
 [design guidelines](design-guidelines.md).
+
+Sessions have names. The first is `default`. `//new` with no name starts
+`chat-1` (the first free number) and asks, in gold with the waiting scanner
+on the bottom row, for a better one: what is typed becomes the name (spaces
+turn into `-`), and `⏎` on nothing keeps `chat-1`. `//name NAME` renames the
+current session at any time, and `//name` alone asks. Renaming needs an
+xshelld that speaks session protocol 44; after upgrading, run
+`xshelld service restart`.

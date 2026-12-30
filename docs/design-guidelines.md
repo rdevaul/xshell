@@ -37,7 +37,7 @@ grey.
 | Text | terminal default | — | Replies, typed input, questions being asked, key names |
 | Red | `#e10f32` (225, 15, 50) | 160 / 197 | The `xshell` word, the model dot when it answers, the prompt `›`, the chosen answer, ✓, the input caret |
 | Red gradient | `#ff1e37` → `#e10f32` | 197 → 160 | The `xshell` word and the model name on the welcome screen |
-| Gold | `#ffaf00` (255, 175, 0) | 214 | What waits on the person: `$` commands, Approve, `[y/N/q]`, "did you mean //…", waiting for xshelld |
+| Gold | `#ffaf00` (255, 175, 0) | 214 | What waits on the person: `$` commands, Approve, `[y/N/q]`, "did you mean //…", "name this session", waiting for xshelld, and the `›` of every question xshell asks |
 | Orange | `#ff8700` | 208 | The galaxy's arms; secondary accents in the audit browser |
 | Grey | `#928e89` (146, 142, 137) | 245 | Descriptions, status, tool output, key meanings |
 | Dim | `#736f6b` (115, 111, 107) | 242 | The unchosen answer, faint notes |
@@ -56,7 +56,7 @@ for a selection.
 | Glyph | Meaning |
 |---|---|
 | `●` | The model: red when it answers, grey otherwise |
-| `›` | The prompt, and the chosen item in a list or answer |
+| `›` | The prompt (red), and wherever xshell asks for something: an approval, a question, the chosen item in a list or answer (gold) |
 | `▌` | The input marker in the margin, and the caret in a text field |
 | `✓` | Done |
 | `⏎` `esc` `←→` `↑↓` `tab` `ctrl-c` | Key names in hints, always lower case |
@@ -90,7 +90,7 @@ Bold is for the chosen answer and for problems only. Italics are for asides
 - Pixels fade between frames (eased) rather than switch.
 - In the chat, the `xshell` word glitches into a six-cell pixel galaxy while
   the model thinks, and a gold scanner runs on a grey bar while an approval
-  waits. A cancel glitches back to the word.
+  or any other question (a session's name) waits on the person. A cancel glitches back to the word.
 - A step that waits (starting xshelld, sudo) shows `…` cycling once every
   1.2 s, nothing faster.
 

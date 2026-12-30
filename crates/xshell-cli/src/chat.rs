@@ -142,6 +142,9 @@ static AWAITING: AtomicBool = AtomicBool::new(false);
 /// ended: the bottom row blends into the scanner and back.
 static AWAIT_START: Mutex<Option<Instant>> = Mutex::new(None);
 static AWAIT_END: Mutex<Option<Instant>> = Mutex::new(None);
+/// xshell itself is asking the person something (outside a turn): the
+/// bottom row runs the waiting scanner as it does for an approval.
+static ASKING: AtomicBool = AtomicBool::new(false);
 /// The turn ended from the wait (cancelled at the prompt): the scanner, not
 /// the galaxy, glitches back into the logo.
 static ENDED_WAITING: AtomicBool = AtomicBool::new(false);
@@ -542,10 +545,17 @@ pub(crate) fn turn_started(input_bytes: usize) {
         *ended = None;
     }
     WORKING.store(true, Ordering::Relaxed);
+    start_ticking();
+}
+
+/// Run the model bar's animation while a turn or a question lasts, and
+/// through the dot's closing animation after it.
+fn start_ticking() {
     if !TICKING.swap(true, Ordering::Relaxed) {
         std::thread::spawn(|| {
-            // Through the turn, and the dot's closing animation after it.
-            while active() && (WORKING.load(Ordering::Relaxed) || closing()) {
+            while active()
+                && (WORKING.load(Ordering::Relaxed) || ASKING.load(Ordering::Relaxed) || closing())
+            {
                 redraw_model_bar();
                 std::thread::sleep(Duration::from_millis(crate::util::frame_ms(40, 150)));
             }
@@ -700,7 +710,8 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
     let stats = STATS.lock().ok().and_then(|stats| stats.clone());
     let working = WORKING.load(Ordering::Relaxed);
     let failed = !working && stats.as_ref().is_some_and(|stats| stats.failed);
-    let awaiting = working && AWAITING.load(Ordering::Relaxed);
+    let asking = ASKING.load(Ordering::Relaxed);
+    let awaiting = (working && AWAITING.load(Ordering::Relaxed)) || asking;
     let status = if awaiting {
         "waiting"
     } else if working {
@@ -770,21 +781,22 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
             "─".repeat(12 - full)
         );
     }
-    let seconds = stats
-        .as_ref()
-        .and_then(|stats| stats.started)
-        .map_or(0.0, |started| started.elapsed().as_secs_f32());
-    let ended = ENDED.lock().ok().and_then(|ended| *ended);
-    // Waiting for an approval: a still gold square where the dot sits,
-    // under the prompt's `›`.
-    // Waiting for an approval: "xshell" in gold, still.
-    // Waiting for an approval: a small game of pong in a dark box.
     let since = |slot: &Mutex<Option<Instant>>| {
         slot.lock()
             .ok()
             .and_then(|at| *at)
             .map(|at| at.elapsed().as_secs_f32())
     };
+    // A question has no turn to keep time: the scanner runs on its own.
+    let seconds = if asking {
+        since(&AWAIT_START).unwrap_or(0.0)
+    } else {
+        stats
+            .as_ref()
+            .and_then(|stats| stats.started)
+            .map_or(0.0, |started| started.elapsed().as_secs_f32())
+    };
+    let ended = ENDED.lock().ok().and_then(|ended| *ended);
     let dot = if awaiting {
         // Into the scanner, with gold glyphs through the change.
         let waited = since(&AWAIT_START).unwrap_or(SCANNER_IN_SECONDS);
@@ -1274,7 +1286,7 @@ pub(crate) fn approval_prompt(summary: &str, why: &str, answers: &str) -> String
     let mut prompt = String::from("\n");
     prompt += &hang_at(
         &format!(
-            "{TOOL_INDENT}\x1b[1m{}Approve{RESET} `{summary}`{why}? \x1b[1m{}{answers}{RESET} ",
+            "{TOOL_INDENT}\x1b[1m{}Approve{RESET} `{summary}`{why}? \x1b[1m{}{answers} ›{RESET} ",
             gold(),
             gold()
         ),
@@ -1356,11 +1368,57 @@ pub(crate) fn suggestion(typed: &str, suggested: &str) -> String {
     let indent = if active() { TOOL_INDENT } else { "" };
     format!(
         "\r\x1b[K{indent}{grey}no command {typed} · did you mean {gold}{suggested}{grey}?   \
-         {white}⏎{grey} yes   {white}esc{grey} no {RESET}",
+         {white}⏎{grey} yes   {white}esc{grey} no  \x1b[1m{gold}›{RESET} ",
         grey = grey(),
         gold = gold(),
         white = white(),
     )
+}
+
+/// Ask the person for a line of text: the question in gold over a gold
+/// `›`, while the bottom row runs the waiting scanner. None for esc, or
+/// when nothing could be read.
+pub(crate) fn ask(question: &str, hint: &str) -> Option<String> {
+    let styled = active();
+    if styled {
+        if let Ok(mut start) = AWAIT_START.lock() {
+            *start = Some(Instant::now());
+        }
+        ASKING.store(true, Ordering::Relaxed);
+        if let Ok(mut ended) = ENDED.lock() {
+            *ended = None;
+        }
+        start_ticking();
+        write_now(&format!(
+            "\r\x1b[K{TOOL_INDENT}{}{question}{}  {hint}{RESET}\n{TOOL_INDENT}\x1b[1m{}›{RESET} ",
+            gold(),
+            grey(),
+            gold()
+        ));
+    } else {
+        print!("{question} ({hint}) › ");
+        let _ = std::io::stdout().flush();
+    }
+    let mut line = String::new();
+    let read = std::io::stdin().read_line(&mut line);
+    if styled {
+        // The scanner glitches back into the logo, as after a cancelled
+        // approval.
+        ASKING.store(false, Ordering::Relaxed);
+        ENDED_WAITING.store(true, Ordering::Relaxed);
+        if let Ok(mut end) = AWAIT_END.lock() {
+            *end = Some(Instant::now());
+        }
+        if let Ok(mut ended) = ENDED.lock() {
+            *ended = Some(Instant::now());
+        }
+        start_ticking();
+    }
+    match read {
+        Ok(0) | Err(_) => None,
+        Ok(_) if line.contains('\x1b') => None,
+        Ok(_) => Some(line.trim().to_owned()),
+    }
 }
 
 /// A turn ended in an error (a cancelled turn included).

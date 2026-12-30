@@ -82,7 +82,6 @@ fn red_spans(text: &str) -> Vec<(String, Style)> {
         .map(|(index, ch)| span(ch.to_string(), Style::fg(red_gradient(index, count)).bold()))
         .collect()
 }
-const PINK: Rgb = CRIMSON;
 const AMBER: Rgb = Rgb(230, 180, 80);
 const RED: Rgb = Rgb(255, 30, 55);
 const DOT_GREY: Rgb = Rgb(85, 85, 92);
@@ -705,9 +704,9 @@ fn question(name: &str, meaning: &str, asked: bool, choice: bool) -> Vec<(String
     ];
     if asked {
         let (yes, no) = if choice {
-            (Style::fg(CRIMSON).bold(), Style::fg(DIM))
+            (Style::fg(GOLD).bold(), Style::fg(DIM))
         } else {
-            (Style::fg(DIM), Style::fg(CRIMSON).bold())
+            (Style::fg(DIM), Style::fg(GOLD).bold())
         };
         line.push(span(if choice { "› yes" } else { "  yes" }, yes));
         line.push(span(if choice { "    no" } else { "  › no" }, no));
@@ -844,7 +843,7 @@ fn setup_lines(lines: &mut Vec<Line>, setup: &Setup, profile: &Profile) {
             if setup.step == Step::Lingering {
                 field.push(span(format!("  checking{dots}"), Style::fg(GREY)));
             } else {
-                field.push(span("▌", Style::fg(CRIMSON)));
+                field.push(span("▌", Style::fg(GOLD)));
             }
             block.push(field);
             if let Some(note) = &setup.note {
@@ -887,7 +886,7 @@ fn form_lines(app: &App) -> Vec<Line> {
         let focused = app.field == field && form.busy.is_none();
         let mut line = if focused {
             vec![
-                span("› ", Style::fg(PINK).bold()),
+                span("› ", Style::fg(GOLD).bold()),
                 span(format!("{label:<10}"), Style::default()),
             ]
         } else {
@@ -1092,7 +1091,7 @@ fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, 
             for (index, saved) in app.profiles.iter().enumerate().skip(first).take(8) {
                 let chosen = index == app.model_pick;
                 let mut line = if chosen {
-                    vec![span("› ", Style::fg(PINK).bold())]
+                    vec![span("› ", Style::fg(GOLD).bold())]
                 } else {
                     vec![span("  ", Style::default())]
                 };
@@ -1134,7 +1133,7 @@ fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, 
             for (index, chat) in app.chats.iter().enumerate().skip(first).take(8) {
                 let chosen = index == app.pick;
                 let mut line = if chosen {
-                    vec![span("› ", Style::fg(PINK).bold())]
+                    vec![span("› ", Style::fg(GOLD).bold())]
                 } else {
                     vec![span("  ", Style::default())]
                 };

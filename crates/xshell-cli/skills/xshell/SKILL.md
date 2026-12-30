@@ -33,7 +33,9 @@ the `//command` rather than running shell commands for it.
 - `//limits`, `//limits NAME` — turn limits (`default`, `relaxed`, or one
   from the configuration).
 - `//new [NAME]` — a fresh chat. With sessions on it is a named session in
-  xshelld; with sessions off it starts the conversation over in place.
+  xshelld; without NAME it starts as `chat-N` and asks for a name. With
+  sessions off it starts the conversation over in place.
+- `//name NAME` — rename the current session (the first one is `default`).
 - `//sessions`, `//switch NAME`, `//resume`, `//stop`, `//detach`, `//close`
   — named sessions (need the session service, below).
 - `//connect user@host` — attach to xshelld on another machine over SSH.

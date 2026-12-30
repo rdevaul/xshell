@@ -62,7 +62,8 @@ control commands:
   //sessions        list named sessions on connected hosts
   //resume          resume the current session's agent turn or interactive process
   //stop            stop the current session's agent turn or interactive process
-  //new NAME        create and switch to a daemon-lifetime session
+  //new [NAME]      create and switch to a new session (asks for a name)
+  //name NAME       rename the current session
   //switch SESSION  switch locally or across connected hosts
   //detach          detach, preserving a persistent session, and exit
   //close           delete the current session and return to the previous one
@@ -116,6 +117,7 @@ control commands:
         | ControlCommand::Resume(_)
         | ControlCommand::Stop(_)
         | ControlCommand::New(_)
+        | ControlCommand::Name(_)
         | ControlCommand::Switch(_)
         | ControlCommand::Detach
         | ControlCommand::Close(_) => unreachable!("session command is handled by the REPL"),
