@@ -55,7 +55,6 @@ pub fn wanted(forced: bool) -> bool {
 const BACKGROUND: Rgb = Rgb(11, 11, 14);
 const GREY: Rgb = Rgb(144, 140, 135);
 const DIM: Rgb = Rgb(124, 120, 115);
-const KEY: Rgb = Rgb(215, 215, 215);
 /// One red for the screen's text, as on the chat's bottom row (#e10f32;
 /// xterm 160 in 256 colours).
 const CRIMSON: Rgb = Rgb(225, 15, 50);
@@ -481,7 +480,8 @@ fn keys(pairs: &[(&str, &str)]) -> Vec<(String, Style)> {
         if index > 0 {
             spans.push(span("   ", Style::default()));
         }
-        spans.push(span(*key, Style::fg(KEY)));
+        // The key names in the terminal's own colour.
+        spans.push(span(*key, Style::default()));
         spans.push(span(format!(" {what}"), Style::fg(GREY)));
     }
     spans
@@ -707,7 +707,7 @@ fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, 
         );
     }
     let online = app.online();
-    let mut title = vec![span("Welcome to ", Style::fg(Rgb(170, 166, 161)))];
+    let mut title = vec![span("Welcome to ", Style::default())];
     if online {
         title.extend(red_spans("xshell"));
     } else {
@@ -736,7 +736,7 @@ fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, 
             )]));
             lines.push(Line::Text(vec![span(
                 "Would you like to configure a model?",
-                Style::fg(Rgb(174, 170, 165)),
+                Style::default(),
             )]));
             lines.push(Line::Gap);
             let mut pairs = vec![("esc", "skip")];
