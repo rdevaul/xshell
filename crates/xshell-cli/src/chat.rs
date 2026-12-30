@@ -749,8 +749,9 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
     // Waiting for an approval: a still gold square where the dot sits,
     // under the prompt's `›`.
     // Waiting for an approval: "xshell" in gold, still.
+    // Waiting for an approval: a small game of pong in a dark box.
     let dot = if awaiting {
-        format!("\x1b[1m{}xshell{RESET}", gold())
+        pong_cells(seconds)
     } else {
         dot_cells(stage(working, seconds, ended), seconds, failed)
     };
@@ -910,6 +911,70 @@ fn dot_cells(stage: Stage, seconds: f32, failed: bool) -> String {
         }
     };
     cells.concat()
+}
+
+/// The loop the pong game repeats, in seconds.
+const PONG_LOOP: f32 = 12.0;
+
+/// Where the ball is at `seconds`, as 0–1 across and down. Several waves
+/// with whole numbers of cycles in `PONG_LOOP` make the path look
+/// irregular while still repeating exactly.
+fn pong_ball(seconds: f32) -> (f32, f32) {
+    let t = seconds.rem_euclid(PONG_LOOP) / PONG_LOOP * std::f32::consts::TAU;
+    // Across: seven trips each way, the speed drifting a little.
+    let phase = (7.0 * t + 0.35 * (2.0 * t).sin() + 0.2 * (5.0 * t).sin()) / std::f32::consts::TAU;
+    let across = {
+        let p = phase.rem_euclid(2.0);
+        if p < 1.0 { p } else { 2.0 - p }
+    };
+    // Down: waves of three, eleven and seventeen cycles.
+    let down =
+        0.5 + 0.3 * (3.0 * t + 0.7).sin() + 0.14 * (11.0 * t).sin() + 0.06 * (17.0 * t + 2.1).sin();
+    (across, down.clamp(0.0, 1.0))
+}
+
+/// While an approval waits: a ball bouncing between two solid grey
+/// paddles in a dark grey box, `DOT_CELLS` wide. The paddles are half
+/// blocks at either end; the ball is a braille dot in the cells between.
+fn pong_cells(seconds: f32) -> String {
+    const BOX: (u8, u8, u8) = (40, 40, 46);
+    const PADDLE: (u8, u8, u8) = (150, 150, 158);
+    const BALL: (u8, u8, u8) = (255, 135, 0);
+    let inner = DOT_CELLS - 2;
+    let (across, down) = pong_ball(seconds);
+    let ball_x = (across * (inner * 2 - 1) as f32).round() as usize;
+    let ball_y = (down * 3.0).round() as usize;
+    // The paddles follow the ball a moment late.
+    let (_, late) = pong_ball(seconds - 0.25);
+    let paddle = |right: bool| {
+        let glyph = match (late < 0.33, late > 0.67, right) {
+            (true, _, false) => '▘',
+            (_, true, false) => '▖',
+            (_, _, false) => '▌',
+            (true, _, true) => '▝',
+            (_, true, true) => '▗',
+            (_, _, true) => '▐',
+        };
+        format!("{}{}{glyph}{RESET}", rgb_bg(BOX), rgb_fg(PADDLE))
+    };
+    let mut out = paddle(false);
+    for cell in 0..inner {
+        if ball_x / 2 == cell {
+            let column = ball_x % 2;
+            let bit = match (column, ball_y) {
+                (0, 3) => 0x40,
+                (1, 3) => 0x80,
+                (0, row) => 1 << row,
+                (_, row) => 0x08 << row,
+            };
+            let ch = char::from_u32(0x2800 + bit).unwrap_or('⠂');
+            out.push_str(&format!("{}{}{ch}{RESET}", rgb_bg(BOX), rgb_fg(BALL)));
+        } else {
+            out.push_str(&format!("{} {RESET}", rgb_bg(BOX)));
+        }
+    }
+    out.push_str(&paddle(true));
+    out
 }
 
 fn to_rgb(colour: [f32; 3]) -> (u8, u8, u8) {
@@ -1436,6 +1501,22 @@ mod tests {
             dot_cells(Stage::Thinking, 2.6, false),
             "it turns"
         );
+    }
+
+    #[test]
+    fn pong_fills_the_box_and_loops() {
+        let plain = |text: String| -> String {
+            text.split('\x1b')
+                .map(|part| part.split_once('m').map_or(part, |(_, rest)| rest))
+                .collect()
+        };
+        for step in 0..120 {
+            let shown = plain(pong_cells(step as f32 * 0.1));
+            assert_eq!(shown.chars().count(), DOT_CELLS, "{shown:?}");
+        }
+        assert_eq!(pong_cells(1.3), pong_cells(1.3 + PONG_LOOP), "it loops");
+        let (left, right) = (pong_ball(0.0).0, pong_ball(PONG_LOOP / 14.0).0);
+        assert!((left - right).abs() > 0.5, "it crosses the box");
     }
 
     #[test]

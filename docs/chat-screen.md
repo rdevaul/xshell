@@ -56,7 +56,8 @@ tool approvals, interactive processes and sessions are as before. The code is
 - **While the model works**, "xshell" on the bottom row glitches, through a
   few glyphs, into a small colour-pixel galaxy as wide as the word, which turns
   until the reply lands; it then glitches back in 800 ms and leaves a gold echo
-  of glyphs. While an approval waits for an answer, "xshell" is gold and still,
+  of glyphs. While an approval waits for an answer, a small game of pong plays in a dark
+  grey box the same size (solid grey paddles, an orange ball, a 12-second loop),
   and the status reads `waiting`. The model name, status and time sit in fixed
   cells and never move; the model name gives way (ending in …) so the context
   gauge keeps its room. Tokens per second is averaged over the session, and the
