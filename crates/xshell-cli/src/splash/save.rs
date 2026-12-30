@@ -180,6 +180,28 @@ pub fn set_default(source: &str, name: &str) -> String {
     }
 }
 
+/// Make the saved profile `name` the default in the file at `config_path`,
+/// keeping the rest of the file as it is.
+pub fn make_default(config_path: &Path, name: &str) -> Result<()> {
+    let source = std::fs::read_to_string(config_path)
+        .with_context(|| format!("cannot read {}", config_path.display()))?;
+    let text = set_default(&source, name);
+    let directory = config_path
+        .parent()
+        .context("the configuration path has no directory")?;
+    let check = directory.join(format!(".config.check-{}.toml", std::process::id()));
+    write_private(&check, text.as_bytes(), 0o600)?;
+    let checked = XshellConfig::load(Some(&check));
+    let _ = std::fs::remove_file(&check);
+    if let Err(error) = checked {
+        bail!("the configuration would not load: {error:#}");
+    }
+    let mode = std::fs::metadata(config_path)
+        .map(|metadata| metadata.permissions().mode() & 0o777)
+        .unwrap_or(0o600);
+    write_private(config_path, text.as_bytes(), mode)
+}
+
 /// The profile table to append.
 pub fn table(
     name: &str,

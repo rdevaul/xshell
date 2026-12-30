@@ -433,7 +433,7 @@ async fn run() -> Result<()> {
         // The session, model and directory are in the header and model
         // bar; the prompt names only a session that is busy.
         let prompt = if activity.is_empty() {
-            chat::PROMPT.to_owned()
+            chat::prompt().to_owned()
         } else {
             format!("[{}{activity}] › ", session_label(&sessions))
         };

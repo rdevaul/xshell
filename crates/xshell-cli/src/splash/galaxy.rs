@@ -98,7 +98,7 @@ impl Galaxy {
             } else {
                 0.22 + 0.45 * rng.next().powi(2)
             };
-            let tint = (!field && !spur && r > 0.32 && rng.next() < 0.05).then(|| rng.next());
+            let tint = (!field && !spur && r > 0.32 && rng.next() < 0.02).then(|| rng.next());
             stars.push(Star {
                 x: r * theta.cos(),
                 y: r * theta.sin(),
@@ -186,7 +186,20 @@ impl Galaxy {
     }
 
     /// `W` × `H` pixels; `None` where the sky is dark.
+    #[cfg(test)]
     pub fn draw(&self) -> Vec<Px> {
+        self.draw_with_front().0
+    }
+
+    /// The pixels, and which of them are disc stars on the near side, in
+    /// front of the mark: the disc passes in front of the x and behind it.
+    pub fn draw_with_front(&self) -> (Vec<Px>, Vec<bool>) {
+        let mut front = vec![false; W * H];
+        let px = self.draw_pixels(&mut front);
+        (px, front)
+    }
+
+    fn draw_pixels(&self, front: &mut [bool]) -> Vec<Px> {
         let mut px = vec![None; W * H];
         let g = self.growth();
         if g <= 0.0 {
@@ -216,8 +229,11 @@ impl Galaxy {
             if shown <= 0.0 {
                 continue;
             }
-            let (x, y, _) = self.project(star.x, star.y, star.z, spin);
+            let (x, y, depth) = self.project(star.x, star.y, star.z, spin);
             let Some(at) = put(x, y) else { continue };
+            if !star.bulge && depth > 0.06 && star.brightness > 0.3 {
+                front[at] = true;
+            }
             let twinkle = if (i * 31 + self.frame * 7).is_multiple_of(29) {
                 0.55
             } else {

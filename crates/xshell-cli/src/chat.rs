@@ -17,7 +17,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// The prompt for agent input, in the transcript's margin.
-pub(crate) const PROMPT: &str = "  › ";
+pub(crate) const PROMPT: &str = "▌ › ";
+
+/// The prompt to show: the framed one in the chat screen, a plain `› `
+/// otherwise.
+pub(crate) fn prompt() -> &'static str {
+    if active() { PROMPT } else { "› " }
+}
 /// The transcript's left margin.
 pub(crate) const MARGIN: &str = "  ";
 
@@ -1148,7 +1154,12 @@ pub(crate) fn highlight_prompt(prompt: &str) -> Option<String> {
         return None;
     }
     let rest = prompt.strip_prefix(PROMPT)?;
-    Some(format!("{MARGIN}\x1b[1m{}›{RESET} {rest}", hot_red()))
+    // The white bar that marks inputs shows while typing too, so nothing
+    // moves when the input is entered.
+    Some(format!(
+        "\x1b[1m▌{RESET} \x1b[1m{}›{RESET} {rest}",
+        hot_red()
+    ))
 }
 
 #[cfg(test)]

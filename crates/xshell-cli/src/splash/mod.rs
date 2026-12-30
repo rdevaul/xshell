@@ -102,6 +102,19 @@ fn chosen_profile(config: &XshellConfig, name: Option<&str>) -> Option<Profile> 
                 .flatten()
         })?;
     let profile = config.models.get(&name)?;
+    Some(profile_from(name, profile))
+}
+
+/// Every model profile saved in the configuration.
+fn all_profiles(config: &XshellConfig) -> Vec<Profile> {
+    config
+        .models
+        .iter()
+        .map(|(name, profile)| profile_from(name.clone(), profile))
+        .collect()
+}
+
+fn profile_from(name: String, profile: &ModelProfile) -> Profile {
     let base_url = profile
         .base_url
         .clone()
@@ -110,14 +123,14 @@ fn chosen_profile(config: &XshellConfig, name: Option<&str>) -> Option<Profile> 
             "anthropic" => "https://api.anthropic.com".into(),
             _ => "https://api.openai.com/v1".into(),
         });
-    Some(Profile {
+    Profile {
         name,
         provider: profile.provider.as_str().into(),
         model: profile.model.clone(),
         base_url,
         context_tokens: profile.context_tokens,
         key: profile_key(profile),
-    })
+    }
 }
 
 /// Ports model servers listen on: Ollama, LM Studio, llama.cpp, vLLM,
@@ -242,9 +255,10 @@ pub fn run(config: Option<&Path>, profile: Option<&str>) -> Result<Outcome> {
         Err(_) => return Ok(Outcome::Start(None)),
     };
     let profile = chosen_profile(&loaded, profile);
+    let profiles = all_profiles(&loaded);
     let chats = saved_chats(&loaded);
     let handle = tokio::runtime::Handle::current();
-    tokio::task::block_in_place(|| show(&handle, &config_path, profile, chats))
+    tokio::task::block_in_place(|| show(&handle, &config_path, profile, profiles, chats))
 }
 
 /// The chats the session service holds, if it is enabled and running.
@@ -297,6 +311,7 @@ fn show(
     handle: &tokio::runtime::Handle,
     config_path: &Path,
     profile: Option<Profile>,
+    profiles: Vec<Profile>,
     chats: Vec<Chat>,
 ) -> Result<Outcome> {
     let mut terminal = RawTerminal::enter()?;
@@ -317,11 +332,12 @@ fn show(
     let mut galaxy = galaxy::Galaxy::new(still);
     let (events, inbox) = mpsc::channel::<Event>();
     let (mut app, first) = App::new(profile, chats);
+    app.profiles = profiles;
     let mut pending = vec![first];
     let mut last = Instant::now();
     let mut size = (0, 0);
     loop {
-        for action in pending.drain(..) {
+        for action in std::mem::take(&mut pending) {
             match action {
                 Action::None => {}
                 // With saved chats, ⏎ starts a new one rather than the
@@ -332,6 +348,17 @@ fn show(
                     ));
                 }
                 Action::Resume(name) => return Ok(Outcome::Start(Some(name))),
+                Action::UseProfile(chosen) => {
+                    let note = match save::make_default(config_path, &chosen.name) {
+                        Ok(()) => format!("Now using {} · the default in your config", chosen.name),
+                        Err(error) => format!(
+                            "Using {} for now · could not make it the default: {}",
+                            chosen.name,
+                            probe::one_line(&format!("{error:#}"), 60)
+                        ),
+                    };
+                    pending.push(app.using(chosen, note));
+                }
                 Action::Quit => return Ok(Outcome::Quit),
                 Action::Check(profile) => {
                     let events = events.clone();
@@ -694,18 +721,70 @@ fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, 
             if !app.chats.is_empty() {
                 pairs.push(("r", "resume"));
             }
+            if !app.profiles.is_empty() {
+                pairs.push(("m", "models"));
+            }
             pairs.push(("⏎", "configure"));
             lines.push(Line::Text(keys(&pairs)));
         }
         View::Connected => {
             lines.extend(status_lines(app));
             lines.push(Line::Gap);
-            let mut pairs = vec![("ctrl-c", "quit"), ("c", "recheck"), ("a", "add model")];
+            let mut pairs = vec![("ctrl-c", "quit"), ("c", "recheck")];
+            if app.profiles.len() > 1 {
+                pairs.push(("m", "models"));
+            }
+            pairs.push(("a", "add model"));
             if !app.chats.is_empty() {
                 pairs.push(("r", "resume"));
             }
             pairs.push(("⏎", "new chat"));
             lines.push(Line::Text(keys(&pairs)));
+        }
+        View::Models => {
+            lines.push(Line::Text(vec![span(
+                "Saved models",
+                Style::fg(WHITE).bold(),
+            )]));
+            lines.push(Line::Gap);
+            let mut block = Vec::new();
+            let first = app.model_pick.saturating_sub(7);
+            let current = app.profile.as_ref().map(|profile| profile.name.as_str());
+            for (index, saved) in app.profiles.iter().enumerate().skip(first).take(8) {
+                let chosen = index == app.model_pick;
+                let mut line = if chosen {
+                    vec![span("› ", Style::fg(PINK).bold())]
+                } else {
+                    vec![span("  ", Style::default())]
+                };
+                line.push(span(
+                    format!("{:<14}", probe::one_line(&saved.name, 14)),
+                    if chosen {
+                        Style::fg(WHITE).bold()
+                    } else {
+                        Style::fg(TEXT)
+                    },
+                ));
+                line.push(span(
+                    format!(
+                        "  {:<30}  {}",
+                        probe::one_line(&saved.model, 30),
+                        probe::one_line(endpoint::host(&saved.base_url), 22)
+                    ),
+                    Style::fg(GREY),
+                ));
+                if Some(saved.name.as_str()) == current {
+                    line.push(span("  · in use", Style::fg(DIM).italic()));
+                }
+                block.push(line);
+            }
+            lines.push(Line::Block(block));
+            lines.push(Line::Gap);
+            lines.push(Line::Text(keys(&[
+                ("esc", "back"),
+                ("↑↓", "choose"),
+                ("⏎", "use"),
+            ])));
         }
         View::Resume => {
             lines.push(Line::Text(vec![span(
@@ -819,11 +898,15 @@ fn draw_art(frame: &mut Frame, top: isize, mark: &mut Mark, galaxy: &galaxy::Gal
     let wide = frame.width >= galaxy::W;
     let art_width = if wide { galaxy::W } else { logo::W };
     let mark_x = if wide { (galaxy::W - logo::W) / 2 } else { 0 };
-    let mut px: Vec<Px> = if wide && galaxy.visible() {
-        galaxy.draw()
+    let (mut px, front): (Vec<Px>, Vec<bool>) = if wide && galaxy.visible() {
+        galaxy.draw_with_front()
     } else {
-        vec![None; art_width * logo::H]
+        (
+            vec![None; art_width * logo::H],
+            vec![false; art_width * logo::H],
+        )
     };
+    let galaxy_px = px.clone();
     // A soft drop shadow down and right of the mark, in two steps: darker
     // gold over the galaxy, near-black over bare sky, the outer step fainter.
     // Only the letter casts it, not the static around it.
@@ -870,7 +953,7 @@ fn draw_art(frame: &mut Frame, top: isize, mark: &mut Mark, galaxy: &galaxy::Gal
                     continue;
                 }
                 let roll = logo::hash(x as i32 * 7 + 3, y as i32 * 11 + 5, frame);
-                if roll % 1000 < 60 {
+                if roll % 1000 < 35 {
                     let hue = ((roll >> 10) % 360) as f32 / 360.0 + mark.now() / 10.0;
                     px[sy * art_width + ax] = Some(rainbow(hue));
                 }
@@ -882,6 +965,12 @@ fn draw_art(frame: &mut Frame, top: isize, mark: &mut Mark, galaxy: &galaxy::Gal
             if let Some(p) = drawn.px[y * logo::W + x] {
                 px[y * art_width + mark_x + x] = Some(p);
             }
+        }
+    }
+    // The near side of the disc passes in front of the x.
+    for (at, near) in front.iter().enumerate() {
+        if *near && let Some(star) = galaxy_px[at] {
+            px[at] = Some(star);
         }
     }
     let left = (frame.width as isize - art_width as isize) / 2;
@@ -1009,6 +1098,7 @@ mod tests {
                 View::Connected,
                 View::AddModel,
                 View::Resume,
+                View::Models,
             ] {
                 app.view = view;
                 for (w, h) in [

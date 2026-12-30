@@ -45,6 +45,8 @@ pub enum View {
     AddModel,
     /// Choosing a saved chat to resume.
     Resume,
+    /// Choosing one of the saved model profiles.
+    Models,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +91,8 @@ pub enum Action {
     Start,
     /// Leave the welcome screen and resume this saved chat.
     Resume(String),
+    /// Make this saved profile the default and check it.
+    UseProfile(Profile),
     /// Leave xshell.
     Quit,
     /// Check the profile's server.
@@ -120,6 +124,10 @@ pub struct App {
     pub chats: Vec<Chat>,
     /// The chat chosen on the resume list.
     pub pick: usize,
+    /// The model profiles saved in the configuration.
+    pub profiles: Vec<Profile>,
+    /// The profile chosen on the models list.
+    pub model_pick: usize,
     back_to: View,
 }
 
@@ -142,6 +150,8 @@ impl App {
                 saved: None,
                 chats,
                 pick: 0,
+                profiles: Vec::new(),
+                model_pick: 0,
                 back_to: view,
             },
             action,
@@ -207,6 +217,29 @@ impl App {
         }
     }
 
+    fn open_models(&mut self) -> Action {
+        if !self.profiles.is_empty() {
+            self.back_to = self.view;
+            self.view = View::Models;
+            let current = self.profile.as_ref().map(|profile| profile.name.as_str());
+            self.model_pick = self
+                .profiles
+                .iter()
+                .position(|profile| Some(profile.name.as_str()) == current)
+                .unwrap_or(0);
+        }
+        Action::None
+    }
+
+    /// The chosen profile is now the one in use.
+    pub fn using(&mut self, profile: Profile, note: String) -> Action {
+        self.profile = Some(profile.clone());
+        self.status = Status::Checking;
+        self.saved = Some(note);
+        self.view = View::Connected;
+        Action::Check(profile)
+    }
+
     fn open_resume(&mut self) -> Action {
         if !self.chats.is_empty() {
             self.back_to = self.view;
@@ -226,6 +259,29 @@ impl App {
                 Key::Esc => Action::Start,
                 Key::CtrlD => Action::Quit,
                 Key::Char('r') => self.open_resume(),
+                Key::Char('m') => self.open_models(),
+                _ => Action::None,
+            },
+            View::Models => match key {
+                Key::Esc => {
+                    self.view = self.back_to;
+                    Action::None
+                }
+                Key::Up | Key::BackTab => {
+                    self.model_pick = self.model_pick.saturating_sub(1);
+                    Action::None
+                }
+                Key::Down | Key::Tab => {
+                    self.model_pick =
+                        (self.model_pick + 1).min(self.profiles.len().saturating_sub(1));
+                    Action::None
+                }
+                Key::Enter => self
+                    .profiles
+                    .get(self.model_pick)
+                    .cloned()
+                    .map_or(Action::None, Action::UseProfile),
+                Key::CtrlD => Action::Quit,
                 _ => Action::None,
             },
             View::Resume => match key {
@@ -252,6 +308,7 @@ impl App {
                 Key::Enter | Key::Esc => Action::Start,
                 Key::CtrlD | Key::Char('q') => Action::Quit,
                 Key::Char('r') => self.open_resume(),
+                Key::Char('m') => self.open_models(),
                 Key::Char('c') => match &self.profile {
                     Some(profile) => {
                         self.status = Status::Checking;
@@ -679,5 +736,29 @@ mod tests {
         assert_eq!(app.form.scan, Scan::Done(Vec::new()));
         assert_eq!(app.form.endpoint, "x");
         assert_eq!(app.field, Field::Endpoint);
+    }
+
+    #[test]
+    fn m_lists_saved_models_and_switches_to_one() {
+        let other = Profile {
+            name: "old".into(),
+            model: "older-model".into(),
+            ..profile()
+        };
+        let (mut app, _) = App::new(Some(profile()), Vec::new());
+        assert_eq!(app.key(Key::Char('m')), Action::None);
+        assert_eq!(app.view, View::Connected, "nothing saved, nothing listed");
+        app.profiles = vec![profile(), other.clone()];
+        app.key(Key::Char('m'));
+        assert_eq!(app.view, View::Models);
+        assert_eq!(app.model_pick, 0, "starts on the one in use");
+        app.key(Key::Down);
+        assert_eq!(app.key(Key::Enter), Action::UseProfile(other.clone()));
+        assert_eq!(
+            app.using(other.clone(), "now".into()),
+            Action::Check(other.clone())
+        );
+        assert_eq!(app.view, View::Connected);
+        assert_eq!(app.profile, Some(other));
     }
 }

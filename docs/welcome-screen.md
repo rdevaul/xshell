@@ -30,7 +30,9 @@ The code is in `crates/xshell-cli/src/splash/`.
    takes. The mark stays black and white until the server answers, and only
    then takes colour; it goes back to black and white if the server stops
    answering. `⏎` or `esc` start a new chat, `r` resumes a saved one, `c`
-   checks the server again, `a` adds a model, `ctrl-c` quits xshell.
+   checks the server again, `m` lists the model profiles saved in the
+   configuration (⏎ makes the chosen one the default and checks it), `a` adds
+   a model, `ctrl-c` quits xshell.
 3. **Resume:** with the session service running (`session_fabric.enabled`
    and `xshelld`), `r` lists its saved chats, newest first, with their model,
    working directory and when they were last used. `↑` `↓` choose, `⏎`
