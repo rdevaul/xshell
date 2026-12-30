@@ -67,6 +67,7 @@ const GRADIENT: [Rgb; 6] = [
 enum Event {
     Checked(String, Status),
     Discovered(Result<probe::Discovery, (String, bool)>),
+    Scanned(Vec<probe::Discovery>),
     Finished(Result<(Profile, String, Status), (String, bool)>),
 }
 
@@ -115,6 +116,38 @@ fn chosen_profile(config: &XshellConfig, name: Option<&str>) -> Option<Profile> 
         context_tokens: profile.context_tokens,
         key: profile_key(profile),
     })
+}
+
+/// Ports model servers listen on: Ollama, LM Studio, llama.cpp, vLLM,
+/// SGLang, then ports custom OpenAI-compatible runners often use.
+const SCAN_PORTS: &[u16] = &[
+    11434, 1234, 8080, 8000, 30000, 8001, 8002, 8081, 8888, 5000, 5001, 7860, 9000, 4000,
+];
+
+/// The model servers on this machine, in `SCAN_PORTS` order.
+async fn scan_here() -> Vec<probe::Discovery> {
+    let client = probe::client();
+    let mut tasks = tokio::task::JoinSet::new();
+    for (order, port) in SCAN_PORTS.iter().enumerate() {
+        let client = client.clone();
+        let root = format!("http://127.0.0.1:{port}");
+        tasks.spawn(async move {
+            let found = tokio::time::timeout(
+                Duration::from_secs(5),
+                probe::discover(&client, &[root], None),
+            )
+            .await;
+            (order, found)
+        });
+    }
+    let mut servers = Vec::new();
+    while let Some(Ok((order, found))) = tasks.join_next().await {
+        if let Ok(Ok(found)) = found {
+            servers.push((order, found));
+        }
+    }
+    servers.sort_by_key(|(order, _)| *order);
+    servers.into_iter().map(|(_, found)| found).collect()
 }
 
 async fn check(profile: Profile) -> Status {
@@ -306,6 +339,12 @@ fn show(
                         let _ = events.send(Event::Checked(name, status));
                     });
                 }
+                Action::Scan => {
+                    let events = events.clone();
+                    handle.spawn(async move {
+                        let _ = events.send(Event::Scanned(scan_here().await));
+                    });
+                }
                 Action::Discover { endpoint, key } => {
                     let events = events.clone();
                     handle.spawn(async move {
@@ -332,6 +371,7 @@ fn show(
             match event {
                 Event::Checked(name, status) => app.checked(&name, status),
                 Event::Discovered(result) => app.discovered(result),
+                Event::Scanned(servers) => app.scanned(servers),
                 Event::Finished(result) => app.finished(result),
             }
         }
@@ -531,13 +571,63 @@ fn form_lines(app: &App) -> Vec<Line> {
             line.push(span(format!("{gap}{hint}"), Style::fg(DIM).italic()));
         }
         block.push(line);
+        // The model list, under the model while it is chosen.
+        if field == Field::Model
+            && focused
+            && let Some(found) = &form.found
+            && found.models.len() > 1
+        {
+            const SHOWN: usize = 6;
+            let first = form.choice.saturating_sub(SHOWN - 1);
+            for (index, model) in found.models.iter().enumerate().skip(first).take(SHOWN) {
+                let chosen = index == form.choice;
+                block.push(vec![
+                    span("            ", Style::default()),
+                    if chosen {
+                        span(format!("▸ {model}"), Style::fg(WHITE).bold())
+                    } else {
+                        span(format!("  {model}"), Style::fg(GREY))
+                    },
+                ]);
+            }
+            let more = found.models.len().saturating_sub(first + SHOWN);
+            if more > 0 {
+                block.push(vec![span(
+                    format!("              … {more} more"),
+                    Style::fg(DIM).italic(),
+                )]);
+            }
+        }
     }
     block.push(Vec::new());
-    let note = match (&form.busy, &form.note) {
-        (Some(busy), _) => span(busy.clone(), Style::fg(AMBER)),
-        (None, Some((note, true))) => span(note.clone(), Style::fg(RED)),
-        (None, Some((note, false))) => span(note.clone(), Style::fg(GREY)),
-        (None, None) => span("", Style::default()),
+    let scan_note = match &form.scan {
+        app::Scan::Scanning if form.endpoint.is_empty() => Some(span(
+            "Looking for model servers on this machine…",
+            Style::fg(GREY).italic(),
+        )),
+        app::Scan::Done(servers)
+            if servers.is_empty() && form.found.is_none() && form.note.is_none() =>
+        {
+            block.push(vec![
+                span("  ", Style::default()),
+                span(
+                    "No inference server found on this machine · type an address",
+                    Style::fg(AMBER),
+                ),
+            ]);
+            Some(span(
+                "Looked for Ollama, LM Studio, llama.cpp, vLLM, SGLang and OpenAI-compatible runners",
+                Style::fg(GREY).italic(),
+            ))
+        }
+        _ => None,
+    };
+    let note = match (&form.busy, &form.note, scan_note) {
+        (Some(busy), _, _) => span(busy.clone(), Style::fg(AMBER)),
+        (None, None, Some(scan)) => scan,
+        (None, Some((note, true)), _) => span(note.clone(), Style::fg(RED)),
+        (None, Some((note, false)), _) => span(note.clone(), Style::fg(GREY)),
+        (None, None, None) => span("", Style::default()),
     };
     block.push(vec![span("  ", Style::default()), note]);
     vec![Line::Block(block)]

@@ -35,7 +35,14 @@ The code is in `crates/xshell-cli/src/splash/`.
    starts a new chat (`chat-1`, `chat-2`, …) rather than the service's default
    session. Without the service there are no saved chats and `r` is not
    offered.
-4. **Add model:** endpoint, model and key on one screen.
+4. **Add model:** endpoint, model and key on one screen. As it opens, it
+   looks for model servers on this machine: Ollama (11434), LM Studio (1234),
+   llama.cpp (8080), vLLM (8000), SGLang (30000), and any OpenAI-compatible
+   runner on 8001, 8002, 8081, 8888, 5000, 5001, 7860, 9000 or 4000. The first
+   one found fills in the endpoint and model, and its models are listed under
+   the model to choose with `↑` `↓`; `tab` on *Endpoint* goes through the
+   other servers found. When none answers, it says so and the address is
+   typed instead.
    - `⏎` on *Endpoint* looks for a server there (see
      [model discovery](model-discovery.md)) and fills in its first model.
    - `tab` and `shift-tab` on *Model* go through the models the server lists;

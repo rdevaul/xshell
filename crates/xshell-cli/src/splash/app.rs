@@ -63,6 +63,22 @@ pub struct Form {
     pub choice: usize,
     pub busy: Option<String>,
     pub note: Option<(String, bool)>,
+    /// Model servers found on this machine when the form opened.
+    pub scan: Scan,
+    /// Which of them fills the form.
+    pub server: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Scan {
+    #[default]
+    Scanning,
+    Done(Vec<Discovery>),
+}
+
+/// An address as the form shows it: without `http://`.
+pub fn shown_root(root: &str) -> String {
+    root.strip_prefix("http://").unwrap_or(root).to_owned()
 }
 
 /// What the caller should do after a key.
@@ -77,6 +93,8 @@ pub enum Action {
     Quit,
     /// Check the profile's server.
     Check(Profile),
+    /// Look for model servers on this machine.
+    Scan,
     /// Look for a server at the endpoint.
     Discover {
         endpoint: String,
@@ -134,11 +152,59 @@ impl App {
         self.view == View::Connected && matches!(self.status, Status::Online { missing: false, .. })
     }
 
-    pub fn open_form(&mut self) {
+    pub fn open_form(&mut self) -> Action {
         self.back_to = self.view;
         self.view = View::AddModel;
         self.field = Field::Endpoint;
         self.form = Form::default();
+        Action::Scan
+    }
+
+    /// Fill the form from server `index` of those found.
+    fn use_server(&mut self, index: usize) {
+        let Scan::Done(servers) = &self.form.scan else {
+            return;
+        };
+        let Some(server) = servers.get(index).cloned() else {
+            return;
+        };
+        let others = servers.len() - 1;
+        let count = server.models.len();
+        self.form.server = index;
+        self.form.endpoint = shown_root(&server.root);
+        self.form.model = server.models.first().cloned().unwrap_or_default();
+        self.form.choice = 0;
+        let mut note = format!(
+            "Found {} on this machine · {count} model{}",
+            server.kind.label(),
+            if count == 1 { "" } else { "s" }
+        );
+        if others > 0 {
+            note.push_str(&format!(
+                " · {others} more server{} (tab on Endpoint)",
+                if others == 1 { "" } else { "s" }
+            ));
+        }
+        self.form.note = Some((note, false));
+        self.form.found = Some(server);
+        self.field = Field::Model;
+    }
+
+    /// The scan of this machine finished.
+    pub fn scanned(&mut self, servers: Vec<Discovery>) {
+        if self.view != View::AddModel || self.form.scan != Scan::Scanning {
+            return;
+        }
+        let found = !servers.is_empty();
+        self.form.scan = Scan::Done(servers);
+        // Fill the form only if nothing has been typed yet.
+        if found
+            && self.form.endpoint.is_empty()
+            && self.form.found.is_none()
+            && self.form.busy.is_none()
+        {
+            self.use_server(0);
+        }
     }
 
     fn open_resume(&mut self) -> Action {
@@ -156,10 +222,7 @@ impl App {
         }
         match self.view {
             View::Unconnected => match key {
-                Key::Enter => {
-                    self.open_form();
-                    Action::None
-                }
+                Key::Enter => self.open_form(),
                 Key::Esc => Action::Start,
                 Key::CtrlD => Action::Quit,
                 Key::Char('r') => self.open_resume(),
@@ -196,10 +259,7 @@ impl App {
                     }
                     None => Action::None,
                 },
-                Key::Char('a') => {
-                    self.open_form();
-                    Action::None
-                }
+                Key::Char('a') => self.open_form(),
                 _ => Action::None,
             },
             View::AddModel => self.form_key(key),
@@ -232,6 +292,49 @@ impl App {
         match key {
             Key::Esc => {
                 self.view = self.back_to;
+                Action::None
+            }
+            // The model list: ↑ ↓ choose, ↑ past the first goes back up.
+            Key::Up | Key::Down
+                if self.field == Field::Model
+                    && self
+                        .form
+                        .found
+                        .as_ref()
+                        .is_some_and(|found| found.models.len() > 1)
+                    && !(key == Key::Up && self.form.choice == 0) =>
+            {
+                let count = self
+                    .form
+                    .found
+                    .as_ref()
+                    .map_or(0, |found| found.models.len());
+                self.form.choice = if key == Key::Up {
+                    self.form.choice - 1
+                } else {
+                    (self.form.choice + 1).min(count - 1)
+                };
+                if let Some(found) = &self.form.found {
+                    self.form.model = found.models[self.form.choice].clone();
+                }
+                Action::None
+            }
+            // Tab on the endpoint goes through the servers found here.
+            Key::Tab | Key::BackTab
+                if self.field == Field::Endpoint
+                    && matches!(&self.form.scan, Scan::Done(servers) if servers.len() > 1) =>
+            {
+                let count = match &self.form.scan {
+                    Scan::Done(servers) => servers.len(),
+                    Scan::Scanning => 1,
+                };
+                let next = if key == Key::Tab {
+                    (self.form.server + 1) % count
+                } else {
+                    (self.form.server + count - 1) % count
+                };
+                self.use_server(next);
+                self.field = Field::Endpoint;
                 Action::None
             }
             Key::Up | Key::BackTab if key == Key::Up || self.field != Field::Model => {
@@ -443,7 +546,7 @@ mod tests {
         assert_eq!(action, Action::None);
         assert_eq!(app.view, View::Unconnected);
         assert_eq!(app.key(Key::Esc), Action::Start);
-        app.key(Key::Enter);
+        assert_eq!(app.key(Key::Enter), Action::Scan);
         assert_eq!(app.view, View::AddModel);
         assert_eq!(app.key(Key::Esc), Action::None);
         assert_eq!(app.view, View::Unconnected);
@@ -541,5 +644,40 @@ mod tests {
         app.key(Key::Esc);
         assert_eq!(app.view, View::Connected);
         assert_eq!(app.key(Key::Enter), Action::Start);
+    }
+
+    #[test]
+    fn servers_found_here_fill_the_form_with_a_model_list() {
+        let (mut app, _) = App::new(None, Vec::new());
+        app.key(Key::Enter);
+        let mut second = found();
+        second.root = "http://127.0.0.1:8000/v1".into();
+        second.kind = ServerKind::Vllm;
+        app.scanned(vec![found(), second]);
+        assert_eq!(app.field, Field::Model);
+        assert_eq!(app.form.endpoint, "h:11434");
+        assert!(app.form.note.as_ref().unwrap().0.contains("1 more server"));
+        app.key(Key::Down);
+        app.key(Key::Down);
+        assert_eq!(app.form.model, "c");
+        app.key(Key::Up);
+        app.key(Key::Up);
+        assert_eq!(app.form.model, "a");
+        app.key(Key::Up);
+        assert_eq!(app.field, Field::Endpoint, "up past the list");
+        app.key(Key::Tab);
+        assert_eq!(app.form.endpoint, "127.0.0.1:8000/v1");
+        assert_eq!(app.form.found.as_ref().unwrap().kind, ServerKind::Vllm);
+    }
+
+    #[test]
+    fn nothing_found_leaves_the_form_empty() {
+        let (mut app, _) = App::new(None, Vec::new());
+        app.key(Key::Enter);
+        app.key(Key::Char('x'));
+        app.scanned(Vec::new());
+        assert_eq!(app.form.scan, Scan::Done(Vec::new()));
+        assert_eq!(app.form.endpoint, "x");
+        assert_eq!(app.field, Field::Endpoint);
     }
 }
