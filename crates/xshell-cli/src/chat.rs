@@ -214,10 +214,10 @@ pub(crate) fn enter(session: &str, cwd: &str, model: &str, window: Option<usize>
 }
 
 /// Redraw the frame when the window changes size. The terminal reflows
-/// what is on screen, bars included, so once the size has settled the
-/// screen is pushed up into the scrollback (nothing is lost) and the bars
-/// and scroll region are drawn again for the new size; the line editor
-/// redraws the line being typed on its own.
+/// what is on screen, bars included, so once the size has settled (font
+/// zoom sends several sizes in a row) the bars and scroll region are drawn
+/// again for the new size; the line editor redraws the line being typed on
+/// its own.
 fn watch_size() {
     std::thread::spawn(|| {
         let mut drawn = size();
@@ -232,54 +232,48 @@ fn watch_size() {
             if size() != now || !active() {
                 continue;
             }
-            redraw_after_resize(drawn, now);
+            redraw_after_resize(now.0, now.1);
             drawn = now;
         }
     });
 }
 
-/// After a resize the terminal has reflowed the screen: the transcript and
-/// the line being typed stay where it put them. The old bar's rows (wrapped
-/// onto more rows if the window narrowed) sit at the bottom, or where they
-/// were if the window grew taller. Those rows are cleared, and the scroll
-/// region and the bar drawn for the new size; the cursor goes back where it
-/// was.
-fn redraw_after_resize((old_columns, old_rows): (usize, usize), (columns, rows): (usize, usize)) {
+/// After a resize (a drag, or font zoom with cmd +/-) the terminal has
+/// reflowed the screen, and nobody can say where the old bars ended up:
+/// wrapped onto more rows, pushed up, or left behind. They are always below
+/// the cursor, though, since the transcript and the line being typed sit
+/// above them. So: make room for the bars under the cursor (index down five
+/// rows, which scrolls only when it must, then back up), clear everything
+/// below the cursor, and draw the scroll region and the bars for the new
+/// size. The transcript above stays where the terminal put it, and the
+/// cursor goes back where it was.
+fn redraw_after_resize(columns: usize, rows: usize) {
     if rows < 8 {
         return;
     }
-    // The blank row, the rule and the bar, each wrapped onto more rows if
-    // the window narrowed.
-    let per_line = old_columns
-        .saturating_sub(1)
-        .div_ceil(columns.max(1))
-        .max(1);
-    let stale = (2 + 3 * per_line).min(rows - 1);
-    // The terminal has one saved-cursor slot: save once here, draw without
-    // saving again, restore at the end, so the line being typed stays put.
-    let mut out = String::from("\x1b7\x1b[0m\x1b[r");
-    for row in rows + 1 - stale..=rows {
-        out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
-    }
-    // A window made taller keeps the old bars where they were.
-    if rows > old_rows && old_rows >= 8 {
-        for row in old_rows - 4..=old_rows {
-            if row < rows - 4 {
-                out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
-            }
-        }
-    }
-    out.push_str(&format!("\x1b[1;{}r", rows - 5));
+    // The terminal has one saved-cursor slot: each save is restored before
+    // the next.
+    let mut out = String::from("\x1b[?25l\x1b[0m\x1b7\x1b[r\x1b8");
+    out.push_str(&"\x1bD".repeat(BAR_ROWS));
+    out.push_str(&format!("\x1b[{BAR_ROWS}A\x1b7\x1b[1E\x1b[J"));
+    out.push_str(&format!("\x1b[1;{}r", rows - BAR_ROWS));
     out.push_str(&bars_body(columns, rows));
-    out.push_str("\x1b8");
+    out.push_str("\x1b8\x1b[?25h");
     write_now(&out);
+    if let Ok(mut last) = LAST_BAR.lock() {
+        last.clear();
+    }
 }
+
+/// The rows under the scroll region: two blank rows, the session row, the
+/// rule and the model bar.
+const BAR_ROWS: usize = 5;
 
 /// Draw the bars again after a full-screen program has had the terminal.
 pub(crate) fn repaint() {
     if active() {
-        let now = size();
-        redraw_after_resize(now, now);
+        let (columns, rows) = size();
+        redraw_after_resize(columns, rows);
     }
 }
 
