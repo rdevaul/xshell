@@ -358,6 +358,11 @@ async fn run() -> Result<()> {
     let mut editor = Editor::<XshellHelper, DefaultHistory>::new()
         .context("could not initialize terminal input")?;
     let controller_actions = bind_controller_keys(&mut editor, pty_escape);
+    // Ctrl-D leaves xshell even with text on the line (unless it is the
+    // escape prefix).
+    if pty_escape != 0x04 {
+        completion::bind_quit_key(&mut editor);
+    }
     editor.set_helper(Some(XshellHelper::new(cwd.clone(), model_profiles)));
     refresh_session_completions(&mut sessions, &mut editor);
     refresh_shell_completions(&sessions, &mut editor);
@@ -451,6 +456,7 @@ async fn run() -> Result<()> {
                 chat::echo_input(&line, &prompt);
                 line
             }
+            Err(ReadlineError::Interrupted) if completion::take_quit() => break "eof",
             Err(ReadlineError::Interrupted) => {
                 if let Some(action) = controller_actions.take() {
                     match action {

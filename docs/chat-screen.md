@@ -27,15 +27,15 @@ tool approvals, interactive processes and sessions are as before. The code is
   session, set with OSC 11 and put back (OSC 111) on exit;
   `XSHELL_WELCOME_BACKGROUND=terminal` keeps the terminal's own. Text keeps the
   terminal's own colour, so its theme and effects apply.
-- **Header**, at the top of the transcript when the chat starts: "xshell" in
-  the brand gradient, the session and working directory, the classification
-  on the right, and a rule. It scrolls away with the transcript: the
-  transcript's scroll region starts at the top row, because lines scrolled
-  off a region that starts lower are dropped instead of kept in the
-  terminal's scrollback. Everything stays in the scrollback, so the mouse
-  wheel reads back while a reply is still streaming. The same facts (xshell,
-  session, directory, model) go in the window title, which is always in view;
-  the previous title is restored on exit.
+- **Bottom rows**, pinned: a blank row, the model bar, a rule, then the header
+  ("xshell" in the brand gradient, the session and working directory, the
+  classification on the right). The transcript scrolls above them in a region
+  that starts at the top row, so everything stays in the terminal's scrollback
+  and the mouse wheel reads back while a reply streams (a region starting lower
+  would drop the lines that scroll off it).
+- **Window title**: `xshell · session · directory · model`, with `· thinking`
+  or `· waiting` while a turn runs, kept current and only sent when it
+  changes; the previous title is restored on exit. Useful with tabs.
 - **Transcript**, scrolling between the bars. The two left columns are a
   keep-out margin: nothing is written there except the white bar that marks
   your inputs, and anything that wraps (tool lines, results, approval prompts,
@@ -78,7 +78,8 @@ every prompt, so a full-screen program run through the PTY (`vim`, `less`,
 `top`) that resets the scroll region leaves the frame whole by the next
 prompt.
 
-**Ctrl-C during a turn** cancels the turn (it stops at its next safe point)
+**Ctrl-D** leaves xshell, with or without text on the line (unless it is
+the PTY escape prefix). **Ctrl-C during a turn** cancels the turn (it stops at its next safe point)
 and the prompt comes back; it no longer ends xshell with the terminal still
 in the frame's colours.
 

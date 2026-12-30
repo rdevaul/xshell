@@ -223,7 +223,6 @@ pub(crate) fn enter(session: &str, cwd: &str, model: &str, window: Option<usize>
     out.push_str("\x1b[22;0t");
     out.push_str(&title_text());
     out.push_str("\x1b[0m\x1b[2J\x1b[H");
-    out.push_str(&header_text(size().0));
     out.push_str(&frame_text());
     write_now(&out);
     watch_size();
@@ -261,7 +260,7 @@ fn watch_size() {
 /// rows are cleared, and the scroll region and the bar drawn for the new
 /// size; the cursor goes back where it was.
 fn redraw_after_resize((old_columns, _): (usize, usize), (columns, rows): (usize, usize)) {
-    if rows < 6 {
+    if rows < 7 {
         return;
     }
     // The blank row, the rule and the bar, each wrapped onto more rows if
@@ -270,12 +269,12 @@ fn redraw_after_resize((old_columns, _): (usize, usize), (columns, rows): (usize
         .saturating_sub(1)
         .div_ceil(columns.max(1))
         .max(1);
-    let stale = (1 + 2 * per_line).min(rows - 1);
+    let stale = (1 + 3 * per_line).min(rows - 1);
     let mut out = String::from("\x1b7\x1b[0m\x1b[r");
     for row in rows + 1 - stale..=rows {
         out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
     }
-    out.push_str(&format!("\x1b[1;{}r", rows - 3));
+    out.push_str(&format!("\x1b[1;{}r", rows - 4));
     out.push_str(&bars_text(columns, rows));
     out.push_str("\x1b8");
     write_now(&out);
@@ -302,15 +301,15 @@ fn write_now(text: &str) {
 /// transcript.
 fn frame_text() -> String {
     let (columns, rows) = size();
-    if rows < 6 {
+    if rows < 7 {
         return String::new();
     }
     // The transcript region starts at the top row: lines scrolled off a
     // region that starts lower are dropped, not kept in the scrollback.
     // A blank row between the transcript and the bar pads the input.
-    let mut out = format!("\x1b[1;{}r", rows - 3);
+    let mut out = format!("\x1b[1;{}r", rows - 4);
     out.push_str(&bars_text(columns, rows));
-    out.push_str(&format!("\x1b[{};1H", rows - 3));
+    out.push_str(&format!("\x1b[{};1H", rows - 4));
     out
 }
 
@@ -322,28 +321,43 @@ fn title_text() -> String {
         .and_then(|bars| bars.clone())
         .unwrap_or_default();
     let clean = |text: &str| -> String { text.chars().filter(|ch| !ch.is_control()).collect() };
+    let state = if AWAITING.load(Ordering::Relaxed) {
+        " · waiting"
+    } else if WORKING.load(Ordering::Relaxed) {
+        " · thinking"
+    } else {
+        ""
+    };
     format!(
-        "\x1b]2;xshell · {} · {} · {}\x1b\\",
+        "\x1b]2;xshell · {} · {} · {}{state}\x1b\\",
         clean(&bars.session),
         clean(&bars.cwd),
         clean(&bars.model)
     )
 }
 
-/// The header: "xshell", where the chat is, the classification on the
-/// right, and a rule. Printed once at the top of the transcript, where it
-/// scrolls away like the rest, so the transcript keeps its scrollback.
-fn header_text(columns: usize) -> String {
+/// The title last set, so it is only sent again when it changes.
+static TITLE: Mutex<String> = Mutex::new(String::new());
+
+/// Set the window title if what it says has changed.
+fn set_title() {
+    let title = title_text();
+    if let Ok(mut last) = TITLE.lock()
+        && *last != title
+    {
+        write_now(&title);
+        *last = title;
+    }
+}
+
+/// The header row: "xshell", where the chat is, and the classification on
+/// the right. Pinned on the bottom row, under the model bar.
+fn header_line(columns: usize) -> String {
     let bars = BARS
         .lock()
         .ok()
         .and_then(|bars| bars.clone())
         .unwrap_or_default();
-    let rule = format!(
-        "{}{}{RESET}",
-        rule_colour(),
-        "─".repeat(columns.saturating_sub(1))
-    );
     let place = format!("{}  {}", bars.session, bars.cwd);
     let label = "Unclassified";
     let used = MARGIN.len() + 6 + 3 + place.chars().count();
@@ -362,11 +376,11 @@ fn header_text(columns: usize) -> String {
             fg(166, 166, 166, 248)
         )
     };
-    format!("{}\n{rule}\n\n", clip(&header, columns))
+    clip(&header, columns)
 }
 
-/// The model bar on the bottom three rows: a blank row, a rule, then the
-/// bar.
+/// The bottom four rows: a blank row, the model bar, a rule, and the
+/// header.
 fn bars_text(columns: usize, rows: usize) -> String {
     let bars = BARS
         .lock()
@@ -375,11 +389,13 @@ fn bars_text(columns: usize, rows: usize) -> String {
         .unwrap_or_default();
     let rule = format!("{}{}{RESET}", rule_colour(), "─".repeat(columns));
     format!(
-        "\x1b7\x1b[{};1H\x1b[2K\x1b[{};1H\x1b[2K{}\x1b[{rows};1H{}\x1b[K\x1b8",
+        "\x1b7\x1b[{};1H\x1b[2K\x1b[{};1H{}\x1b[K\x1b[{};1H\x1b[2K{}\x1b[{rows};1H{}\x1b[K\x1b8",
+        rows - 3,
         rows - 2,
+        clip(&model_bar_line(&bars, columns), columns),
         rows - 1,
         clip(&rule, columns),
-        clip(&model_bar_line(&bars, columns), columns),
+        header_line(columns),
     )
 }
 
@@ -394,8 +410,8 @@ pub(crate) fn before_prompt(first: bool) {
         return;
     }
     AT_LINE_START.store(true, Ordering::Relaxed);
+    set_title();
     let mut out = String::from(RESET);
-    out.push_str(&title_text());
     out.push_str(&frame_text());
     // One blank row before the next input; a reply already ends with one,
     // so it gets two.
@@ -548,7 +564,7 @@ fn closing() -> bool {
 
 fn redraw_model_bar() {
     let (columns, rows) = size();
-    if rows < 6 {
+    if rows < 7 {
         return;
     }
     let bars = BARS
@@ -558,9 +574,11 @@ fn redraw_model_bar() {
         .unwrap_or_default();
     write_now(&format!(
         // Overwritten in place, then the rest of the row cleared: no flicker.
-        "\x1b7\x1b[{rows};1H{}\x1b[K\x1b8",
+        "\x1b7\x1b[{};1H{}\x1b[K\x1b8",
+        rows - 2,
         clip(&model_bar_line(&bars, columns), columns)
     ));
+    set_title();
 }
 
 /// A model response reported its token counts.

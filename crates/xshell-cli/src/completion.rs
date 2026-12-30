@@ -506,6 +506,43 @@ fn profile_candidates(prefix: &str, profiles: &[String], replacement_prefix: &st
         .collect()
 }
 
+/// Set when Ctrl-D is pressed with text on the line.
+static QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether Ctrl-D asked to leave; clears the request.
+pub(crate) fn take_quit() -> bool {
+    QUIT.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Ctrl-D: on an empty line the editor ends input as always; with text on
+/// the line it would delete a character, so instead it asks to leave.
+struct QuitKey;
+
+impl rustyline::ConditionalEventHandler for QuitKey {
+    fn handle(
+        &self,
+        _event: &rustyline::Event,
+        _count: rustyline::RepeatCount,
+        _positive: bool,
+        context: &rustyline::EventContext,
+    ) -> Option<rustyline::Cmd> {
+        if context.line().is_empty() {
+            return None;
+        }
+        QUIT.store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(rustyline::Cmd::Interrupt)
+    }
+}
+
+pub(crate) fn bind_quit_key(
+    editor: &mut rustyline::Editor<XshellHelper, rustyline::history::DefaultHistory>,
+) {
+    editor.bind_sequence(
+        rustyline::KeyEvent::ctrl('D'),
+        rustyline::EventHandler::Conditional(Box::new(QuitKey)),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
