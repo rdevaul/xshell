@@ -391,15 +391,10 @@ impl Mark {
                     if lit[y * W + x] {
                         continue;
                     }
-                    let near = (y.saturating_sub(2)..(y + 3).min(H))
-                        .any(|yy| (x.saturating_sub(2)..(x + 3).min(W)).any(|xx| lit[yy * W + xx]));
+                    // Even over the whole mark, not denser near the letter:
+                    // static that follows the turning letter reads as trails.
                     let n = hash(x as i32, y as i32, frame);
-                    let threshold = match (near, colour < 0.5) {
-                        (true, true) => 85,
-                        (true, false) => 55,
-                        (false, true) => 24,
-                        (false, false) => 11,
-                    };
+                    let threshold = if colour < 0.5 { 40 } else { 20 };
                     if n % 1000 >= threshold {
                         continue;
                     }

@@ -1018,7 +1018,9 @@ pub(crate) fn approval_prompt(summary: &str, why: &str, answers: &str) -> String
         return format!("Approve `{summary}`{why}? {answers} ");
     }
     let columns = size().0;
-    let mut prompt = hang(
+    // A blank row between the request and the question.
+    let mut prompt = String::from("\n");
+    prompt += &hang(
         &format!(
             "{MARGIN}\x1b[1m{}Approve{RESET} `{summary}`{why}? \x1b[1m{}{answers}{RESET} ",
             gold(),
@@ -1082,10 +1084,10 @@ fn visible_width(text: &str) -> usize {
     width
 }
 
-/// An approval was answered: a blank row under it.
+/// An approval was answered: two blank rows under it.
 pub(crate) fn after_approval() {
     if active() {
-        write_now("\n");
+        write_now("\n\n");
     }
 }
 

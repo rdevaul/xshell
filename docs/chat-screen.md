@@ -44,7 +44,8 @@ tool approvals, interactive processes and sessions are as before. The code is
   `$` turns gold in its place as it is typed. Replies are plain text in the
   terminal's own colour, with the Markdown renderer's colours removed (bold
   and italic stay), wrapped inside the margin. Tool requests and results are
-  one grey, the command's `$` in gold. Approval prompts sit in the margin, with
+  one grey, the command's `$` in gold. A blank row separates a tool request from its approval prompt, and two
+  follow the answer. Approval prompts sit in the margin, with
   "Approve" and the answers (`[y/N/q]`) in the galaxy's gold (xterm 214), and
   the answer is typed inside the margin.
 - **Model bar**, on the bottom two rows: a rule, then the model dot, directly
