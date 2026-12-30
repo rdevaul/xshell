@@ -247,6 +247,7 @@ const BRAND_256: &[(Rgb, u8)] = &[
     (Rgb(255, 0, 95), 197),  // hot red
     (Rgb(255, 0, 60), 197),  // red
     (Rgb(210, 18, 46), 160), // deep red
+    (Rgb(225, 15, 50), 160), // xshell red
     (Rgb(235, 30, 55), 196), // prompt red
     (Rgb(235, 0, 95), 161),  // gradient
     (Rgb(215, 0, 95), 161),  // crimson

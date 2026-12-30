@@ -93,7 +93,7 @@ fn tool_gold() -> String {
     gold()
 }
 fn hot_red() -> String {
-    fg(235, 30, 55, 196)
+    fg(225, 15, 50, 160)
 }
 
 fn size() -> (usize, usize) {
@@ -880,9 +880,8 @@ fn letter(index: usize, failed: bool) -> String {
     if failed {
         return format!("\x1b[1m{}{ch}{RESET}", white());
     }
-    // One deep red for every letter (xterm 160): lighter reds read salmon,
-    // and any blue in them reads pink.
-    format!("\x1b[1m{}{ch}{RESET}", fg(210, 18, 46, 160))
+    // One red for every letter (#e10f32; xterm 160 in 256 colours).
+    format!("\x1b[1m{}{ch}{RESET}", fg(225, 15, 50, 160))
 }
 
 /// A glitch glyph in the galaxy's gold.
@@ -1129,7 +1128,7 @@ fn brand(t: f32) -> [f32; 3] {
     const STOPS: [[f32; 3]; 5] = [
         [255.0, 30.0, 55.0],
         [255.0, 0.0, 60.0],
-        [210.0, 18.0, 46.0],
+        [225.0, 15.0, 50.0],
         [255.0, 135.0, 0.0],
         [255.0, 30.0, 55.0],
     ];
