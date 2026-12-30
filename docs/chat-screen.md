@@ -15,7 +15,7 @@ tool approvals, interactive processes and sessions are as before. The code is
   ollama  4127 rich  3u  IPv4  TCP *:11434 (LISTEN)
   Ollama (pid 4127) is listening on 11434.
 
-  › $git status --short
+  $git status --short
    M crates/xshell-cli/src/main.rs
 
   › ▌
