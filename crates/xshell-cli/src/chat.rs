@@ -86,7 +86,7 @@ fn tool_gold() -> String {
     gold()
 }
 fn hot_red() -> String {
-    fg(225, 15, 50, 160)
+    fg(225, 15, 50, 197)
 }
 
 fn size() -> (usize, usize) {

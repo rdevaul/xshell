@@ -240,17 +240,17 @@ pub fn sgr(style: &Style, depth: Depth) -> String {
 /// Brand colours with hand-picked 256-colour entries, closer to the eye
 /// than the nearest cube colour.
 const BRAND_256: &[(Rgb, u8)] = &[
-    (Rgb(255, 30, 55), 196), // red: a true red, not salmon 203
-    (Rgb(255, 59, 78), 196),
+    (Rgb(255, 30, 55), 197), // red
+    (Rgb(255, 59, 78), 197),
     (Rgb(255, 40, 84), 197), // gradient
     (Rgb(255, 20, 90), 197), // gradient
     (Rgb(255, 0, 95), 197),  // hot red
     (Rgb(255, 0, 60), 197),  // red
-    (Rgb(210, 18, 46), 160), // deep red
-    (Rgb(225, 15, 50), 160), // xshell red
-    (Rgb(235, 30, 55), 196), // prompt red
+    (Rgb(210, 18, 46), 197), // deep red
+    (Rgb(225, 15, 50), 197), // xshell red
+    (Rgb(235, 30, 55), 197), // prompt red
     (Rgb(235, 0, 95), 161),  // gradient
-    (Rgb(215, 0, 95), 161),  // crimson
+    (Rgb(215, 0, 95), 197),  // crimson
     (Rgb(255, 135, 0), 208), // orange
     (Rgb(255, 175, 0), 214), // gold
     (Rgb(80, 220, 140), 78), // online green
@@ -261,6 +261,11 @@ const BRAND_256: &[(Rgb, u8)] = &[
 pub fn to_256(rgb: Rgb) -> u8 {
     if let Some((_, index)) = BRAND_256.iter().find(|(brand, _)| *brand == rgb) {
         return *index;
+    }
+    // xshell's reds (the text, its gradient, the prompt, the mark) all fall
+    // back to one deep pink, xterm 197.
+    if rgb.0 >= 190 && rgb.1 <= 70 && rgb.2 <= 100 && rgb.0 > rgb.2 + 100 {
+        return 197;
     }
     // A coloured source keeps its hue: the grey ramp is not a candidate, and
     // a difference in hue counts for more than one in brightness. Plain
@@ -374,10 +379,11 @@ mod tests {
 
     #[test]
     fn brand_and_grey_colours_map_to_their_chosen_entries() {
-        assert_eq!(to_256(Rgb(255, 30, 55)), 196);
+        assert_eq!(to_256(Rgb(255, 30, 55)), 197);
         assert_eq!(to_256(Rgb(255, 0, 95)), 197);
-        assert_eq!(to_256(Rgb(215, 0, 95)), 161);
-        assert_eq!(to_256(Rgb(210, 18, 46)), 160);
+        assert_eq!(to_256(Rgb(215, 0, 95)), 197);
+        assert_eq!(to_256(Rgb(210, 18, 46)), 197);
+        assert_eq!(to_256(Rgb(238, 52, 30)), 197, "the gradient's orange end");
         assert_eq!(to_256(Rgb(255, 175, 0)), 214);
         assert_eq!(to_256(Rgb(255, 135, 0)), 208);
         assert_eq!(to_256(Rgb(128, 128, 128)), 244);
