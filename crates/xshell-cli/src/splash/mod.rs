@@ -46,8 +46,6 @@ pub fn wanted(forced: bool) -> bool {
 }
 
 const BACKGROUND: Rgb = Rgb(11, 11, 14);
-const WHITE: Rgb = Rgb(235, 235, 235);
-const TEXT: Rgb = Rgb(216, 216, 216);
 const GREY: Rgb = Rgb(140, 140, 140);
 const DIM: Rgb = Rgb(120, 120, 120);
 const KEY: Rgb = Rgb(215, 215, 215);
@@ -547,7 +545,7 @@ fn form_lines(app: &App) -> Vec<Line> {
         let mut line = if focused {
             vec![
                 span("› ", Style::fg(PINK).bold()),
-                span(format!("{label:<10}"), Style::fg(TEXT)),
+                span(format!("{label:<10}"), Style::default()),
             ]
         } else {
             vec![
@@ -562,7 +560,11 @@ fn form_lines(app: &App) -> Vec<Line> {
         };
         line.push(span(
             value.clone(),
-            Style::fg(if focused { WHITE } else { Rgb(185, 185, 185) }),
+            if focused {
+                Style::default()
+            } else {
+                Style::fg(Rgb(185, 185, 185))
+            },
         ));
         if focused {
             line.push(span(
@@ -612,7 +614,7 @@ fn form_lines(app: &App) -> Vec<Line> {
                 block.push(vec![
                     span("            ", Style::default()),
                     if chosen {
-                        span(format!("▸ {model}"), Style::fg(WHITE).bold())
+                        span(format!("▸ {model}"), Style::default())
                     } else {
                         span(format!("  {model}"), Style::fg(GREY))
                     },
@@ -681,7 +683,7 @@ fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, 
     if online {
         title.push(span("xshell", Style::fg(CRIMSON).bold()));
     } else {
-        title.push(span("xshell", Style::fg(WHITE).bold()));
+        title.push(span("xshell", Style::default()));
     }
     let mut lines = vec![
         Line::Text(title),
@@ -702,7 +704,7 @@ fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, 
         View::Unconnected => {
             lines.push(Line::Text(vec![span(
                 "No model configured.",
-                Style::fg(WHITE).bold(),
+                Style::default(),
             )]));
             lines.push(Line::Text(vec![span(
                 "Would you like to configure a model?",
@@ -734,10 +736,7 @@ fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, 
             lines.push(Line::Text(keys(&pairs)));
         }
         View::Models => {
-            lines.push(Line::Text(vec![span(
-                "Saved models",
-                Style::fg(WHITE).bold(),
-            )]));
+            lines.push(Line::Text(vec![span("Saved models", Style::default())]));
             lines.push(Line::Gap);
             let mut block = Vec::new();
             let first = app.model_pick.saturating_sub(7);
@@ -752,9 +751,9 @@ fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, 
                 line.push(span(
                     format!("{:<14}", probe::one_line(&saved.name, 14)),
                     if chosen {
-                        Style::fg(WHITE).bold()
+                        Style::default()
                     } else {
-                        Style::fg(TEXT)
+                        Style::fg(Rgb(160, 160, 166))
                     },
                 ));
                 line.push(span(
@@ -779,10 +778,7 @@ fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, 
             ])));
         }
         View::Resume => {
-            lines.push(Line::Text(vec![span(
-                "Resume a chat",
-                Style::fg(WHITE).bold(),
-            )]));
+            lines.push(Line::Text(vec![span("Resume a chat", Style::default())]));
             lines.push(Line::Gap);
             let mut block = Vec::new();
             // Keep the chosen chat in a window of eight.
@@ -798,9 +794,9 @@ fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, 
                 line.push(span(
                     name,
                     if chosen {
-                        Style::fg(WHITE).bold()
+                        Style::default()
                     } else {
-                        Style::fg(TEXT)
+                        Style::fg(Rgb(160, 160, 166))
                     },
                 ));
                 line.push(span(
