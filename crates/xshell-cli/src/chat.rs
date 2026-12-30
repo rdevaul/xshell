@@ -288,9 +288,10 @@ fn frame_text() -> String {
     }
     // The transcript region starts at the top row: lines scrolled off a
     // region that starts lower are dropped, not kept in the scrollback.
-    let mut out = format!("\x1b[1;{}r", rows - 2);
+    // A blank row between the transcript and the bar pads the input.
+    let mut out = format!("\x1b[1;{}r", rows - 3);
     out.push_str(&bars_text(columns, rows));
-    out.push_str(&format!("\x1b[{};1H", rows - 2));
+    out.push_str(&format!("\x1b[{};1H", rows - 3));
     out
 }
 
@@ -329,7 +330,8 @@ fn header_text(columns: usize) -> String {
     format!("{}\n{rule}\n\n", clip(&header, columns))
 }
 
-/// The model bar on the bottom two rows: a rule, then the bar.
+/// The model bar on the bottom three rows: a blank row, a rule, then the
+/// bar.
 fn bars_text(columns: usize, rows: usize) -> String {
     let bars = BARS
         .lock()
@@ -338,7 +340,8 @@ fn bars_text(columns: usize, rows: usize) -> String {
         .unwrap_or_default();
     let rule = format!("{}{}{RESET}", rule_colour(), "─".repeat(columns));
     format!(
-        "\x1b7\x1b[{};1H\x1b[2K{}\x1b[{rows};1H{}\x1b[K\x1b8",
+        "\x1b7\x1b[{};1H\x1b[2K\x1b[{};1H\x1b[2K{}\x1b[{rows};1H{}\x1b[K\x1b8",
+        rows - 2,
         rows - 1,
         clip(&rule, columns),
         clip(&model_bar_line(&bars, columns), columns),
@@ -361,7 +364,10 @@ pub(crate) fn before_prompt(first: bool) {
     }
     let mut out = String::from(RESET);
     out.push_str(&frame_text());
-    if !first && !SPACED.swap(false, Ordering::Relaxed) {
+    // One blank row before the next input; a reply already ends with one,
+    // so it gets two.
+    SPACED.store(false, Ordering::Relaxed);
+    if !first {
         out.push('\n');
     }
     write_now(&out);
@@ -1074,6 +1080,13 @@ fn visible_width(text: &str) -> usize {
         width += 1;
     }
     width
+}
+
+/// An approval was answered: a blank row under it.
+pub(crate) fn after_approval() {
+    if active() {
+        write_now("\n");
+    }
 }
 
 /// A tool result, as the design shows it: a dim label and grey output.

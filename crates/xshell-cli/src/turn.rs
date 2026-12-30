@@ -452,6 +452,7 @@ fn confirm_daemon_tool(
                         ApprovalDecision::AbortTurn => "turn aborted",
                     }
                 );
+                crate::chat::after_approval();
                 return Ok(ApprovalPromptOutcome::Decision(decision));
             }
             KeyOutcome::Reprompt | KeyOutcome::Pending => {
@@ -992,6 +993,7 @@ pub(crate) fn confirm_tool(call: &ToolCall, reason: GateReason) -> Result<Approv
             return Ok(ApprovalDecision::AbortTurn);
         }
         if let Some(decision) = parse_approval_response(&answer) {
+            crate::chat::after_approval();
             return Ok(decision);
         }
         eprintln!("Please answer y (approve), n (deny), or q (abort turn).");

@@ -273,8 +273,9 @@ impl Mark {
         }
         self.now += dt;
         self.spin += (1.0 - self.spin) * (dt * 2.5).min(1.0);
-        self.angle =
-            (self.angle + dt * std::f32::consts::TAU / TURN * self.spin) % std::f32::consts::TAU;
+        // Turns the same way as the galaxy.
+        self.angle = (self.angle - dt * std::f32::consts::TAU / TURN * self.spin)
+            .rem_euclid(std::f32::consts::TAU);
         self.tick_glitch();
     }
 
