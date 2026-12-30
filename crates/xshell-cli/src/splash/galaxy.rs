@@ -4,7 +4,7 @@
 //! and M110. It grows from the core outward and turns once every two
 //! minutes.
 
-use super::logo::{Px, Rng, lerp, palette};
+use super::logo::{Px, Rng, hash, lerp, palette};
 use std::f32::consts::TAU;
 
 /// Pixels across and down, as for the mark.
@@ -24,34 +24,14 @@ struct Star {
     brightness: f32,
     bulge: bool,
     tint: Option<f32>,
-    /// The star's own colour, before brightness.
-    shade: [f32; 3],
 }
 
-/// Orange (xterm 208), gold (214), a duller gold (136), grey and white:
-/// the disc mixes them so it reads as many stars, not one wash, and the
-/// core glows white.
+/// Orange (xterm 208) in the arms, gold (214) in the bulge.
 const ORANGE: [f32; 3] = [255.0, 135.0, 0.0];
 const GOLD: [f32; 3] = [255.0, 175.0, 0.0];
-const DULL_GOLD: [f32; 3] = [175.0, 135.0, 0.0];
-const GREY: [f32; 3] = [150.0, 148.0, 144.0];
-const WHITE: [f32; 3] = [238.0, 238.0, 242.0];
-/// The core's glow: a warm white.
-const CORE: [f32; 3] = [255.0, 238.0, 205.0];
-
-fn shade(roll: f32, field: bool) -> [f32; 3] {
-    match (field, roll) {
-        (true, r) if r < 0.35 => GREY,
-        (true, r) if r < 0.6 => WHITE,
-        (true, r) if r < 0.85 => DULL_GOLD,
-        (true, _) => ORANGE,
-        (false, r) if r < 0.18 => WHITE,
-        (false, r) if r < 0.34 => GREY,
-        (false, r) if r < 0.56 => DULL_GOLD,
-        (false, r) if r < 0.76 => ORANGE,
-        (false, _) => GOLD,
-    }
-}
+/// The glow behind the core: mostly dim white, a few duller gold (136).
+const GLOW_WHITE: [f32; 3] = [236.0, 234.0, 228.0];
+const GLOW_GOLD: [f32; 3] = [175.0, 135.0, 0.0];
 
 struct Companion {
     x: f32,
@@ -92,7 +72,6 @@ impl Galaxy {
                 brightness: 0.4 + 0.35 * rng.next(),
                 bulge: true,
                 tint: None,
-                shade: if rng.next() < 0.55 { WHITE } else { GOLD },
             });
         }
         let pitch = 11.0f32.to_radians();
@@ -120,7 +99,6 @@ impl Galaxy {
                 0.22 + 0.45 * rng.next().powi(2)
             };
             let tint = (!field && !spur && r > 0.32 && rng.next() < 0.05).then(|| rng.next());
-            let shade = shade(rng.next(), field || spur);
             stars.push(Star {
                 x: r * theta.cos(),
                 y: r * theta.sin(),
@@ -129,7 +107,6 @@ impl Galaxy {
                 brightness,
                 bulge: false,
                 tint,
-                shade,
             });
         }
         let mut companions = Vec::new();
@@ -224,8 +201,8 @@ impl Galaxy {
         let mut light = vec![0.0f32; n];
         let mut warm = vec![0.0f32; n];
         let mut absorb = vec![0.0f32; n];
-        // Each pixel's colour, weighted by the light each star adds.
-        let mut colour_sum = vec![[0.0f32; 3]; n];
+        // How strongly the core glows at each pixel.
+        let mut glow = vec![0.0f32; n];
         let mut tint: Vec<Option<f32>> = vec![None; n];
         let radius = W as f32 * 0.5 * 0.9;
         let (cx, cy) = (W as f32 / 2.0, H as f32 / 2.0);
@@ -248,9 +225,6 @@ impl Galaxy {
             };
             let l = shown * star.brightness * twinkle;
             light[at] += l;
-            for (sum, channel) in colour_sum[at].iter_mut().zip(star.shade) {
-                *sum += channel * l;
-            }
             if star.bulge {
                 warm[at] += l;
             }
@@ -285,6 +259,8 @@ impl Galaxy {
                     light[y * W + x] += add;
                     warm[y * W + x] += add;
                 }
+                // A wider, fainter halo for the background glow.
+                glow[y * W + x] = bulge * (-q / 4.0).exp();
             }
         }
         for k in 0..260 {
@@ -306,6 +282,26 @@ impl Galaxy {
             let l = light[i].min(1.0) * (1.0 - absorb[i]) * LEVEL * edge;
             // Dim stars are dropped, so the disc reads as stars, not a haze.
             if l < 0.1 {
+                // The background glow: scattered dim pixels around the core,
+                // dense at the middle and thinning outward, mostly white with
+                // a few duller gold. They hold still, with a slow twinkle.
+                let strength = glow[i] * (1.0 - absorb[i] * 0.5);
+                let roll = (hash(x as i32, y as i32, 77) % 1000) as f32 / 1000.0;
+                if strength > 0.05 && roll < (strength * 1.15).min(0.9) {
+                    let twinkle =
+                        if hash(x as i32, y as i32, (self.now * 1.5) as i32).is_multiple_of(9) {
+                            0.7
+                        } else {
+                            1.0
+                        };
+                    let shade = if hash(x as i32, y as i32, 31) % 100 < 18 {
+                        GLOW_GOLD
+                    } else {
+                        GLOW_WHITE
+                    };
+                    let level = (0.28 + 0.62 * strength) * twinkle;
+                    px[i] = Some(shade.map(|channel| channel * level));
+                }
                 continue;
             }
             let w = if light[i] > 0.0 {
@@ -319,19 +315,9 @@ impl Galaxy {
                     [0.0; 3],
                     1.0 - (l * 1.6).min(1.0),
                 ),
-                // The stars' own mix of orange, golds, grey and white,
-                // toward a warm white where the core glows. Brightness scales it
-                // without washing it out.
-                _ => {
-                    let stars = colour_sum[i].map(|sum| sum / light[i].max(1e-3));
-                    let own = if stars.iter().sum::<f32>() > 0.0 {
-                        stars
-                    } else {
-                        GOLD
-                    };
-                    lerp(own, CORE, w)
-                        .map(|channel| (channel * (0.3 + 0.7 * l.min(1.0))).min(255.0))
-                }
+                // Gold: orange in the arms, gold in the bulge. Brightness
+                // scales it without washing it out.
+                _ => lerp(ORANGE, GOLD, w).map(|channel| channel * (0.3 + 0.7 * l.min(1.0))),
             };
             px[i] = Some(colour);
         }
