@@ -1,0 +1,150 @@
+# The welcome screen
+
+When xshell starts with a terminal on both standard input and output, it opens
+a welcome screen before the shell. The screen shows the mark, the model xshell
+will use and whether it answers, and offers a one-screen way to add a model.
+It replaces copying `config.example.toml` and exporting key variables as the
+way to get a first model working.
+
+The code is in `crates/xshell-cli/src/splash/`.
+
+## States
+
+1. **Unconnected:** no model profile. `esc` starts the shell anyway; `⏎` opens
+   *Add model*.
+2. **Connected:** the profile to use is the one `--profile` names, else
+   `default_model`, else the only profile there is. Its server is checked on
+   every launch:
+
+   ```text
+   ● qwen3:8b  ·  gpu-box (Ollama)
+   Online · 18 ms · 40K context of 128K · thinking · tools
+   http://100.101.7.3:11434
+   ```
+
+   The window shown first is the one xshell will use (`context_tokens`, else
+   what the server runs the model with); the second is the most the model
+   takes. The mark stays black and white until the server answers, and only
+   then takes colour; it goes back to black and white if the server stops
+   answering. `⏎` or `esc` start a new chat, `r` resumes a saved one, `c`
+   checks the server again, `a` adds a model, `ctrl-c` quits xshell.
+3. **Resume:** with the session service running (`session_fabric.enabled`
+   and `xshelld`), `r` lists its saved chats, newest first, with their model,
+   working directory and when they were last used. `↑` `↓` choose, `⏎`
+   resumes, `esc` goes back. With saved chats, `⏎` on the welcome screen
+   starts a new chat (`chat-1`, `chat-2`, …) rather than the service's default
+   session. Without the service there are no saved chats and `r` is not
+   offered.
+4. **Add model:** endpoint, model and key on one screen.
+   - `⏎` on *Endpoint* looks for a server there (see
+     [model discovery](model-discovery.md)) and fills in its first model.
+   - `tab` and `shift-tab` on *Model* go through the models the server lists;
+     any other name can be typed.
+   - `⏎` on *API key* reads what the server reports about the model, sends it
+     the smallest request it answers, saves the profile, makes it the default,
+     and returns to *Connected* with "Model successfully loaded".
+   - `↑` `↓` move between fields, `ctrl-u` clears one, `esc` goes back.
+
+The welcome screen is skipped when `--provider`, `--model` or `--base-url`
+already says which model to use, when either end is not a terminal, and when a
+subcommand runs (`xshell run` and the others).
+
+## What is saved
+
+The profile goes in the configuration file (`--config`, `XSHELL_CONFIG`, or
+`~/.config/xshell/config.toml`), appended under a comment; the rest of the file
+is kept as it is. `default_model` is set to it. Each value read from the server
+has a comment saying where it came from:
+
+```toml
+# Added by the xshell welcome screen: Ollama at http://100.101.7.3:11434.
+[models.gpu-box]
+provider = "ollama"
+model = "qwen3:8b"
+base_url = "http://100.101.7.3:11434"
+# The window the server runs the model with, from Ollama /api/ps (the model takes up to 131072).
+context_tokens = 40960
+# An eighth of the window, held back for the reply.
+reserve_output_tokens = 5120
+# Images, from Ollama /api/show capabilities.
+vision = false
+```
+
+The profile is named after the machine (`gpu-box`), or after the server when it
+runs on this machine (`ollama`, `lmstudio`) or is a known service
+(`openrouter`, `openai`, `anthropic`). A taken name gets `-2`, `-3`, … Saving a
+model that already has a profile only makes that profile the default.
+
+A key is written to `~/.config/xshell/keys/<profile>.key` with mode 0600 and
+read through `api_key_command`; it is never written to the configuration file.
+The new file is checked by loading it as xshell will before it replaces the old
+one.
+
+## The mark
+
+A chancery-italic lowercase x, after the first italic type (Venice, about
+1500): a heavy stroke that swells and tapers to an entry hook and exit flick,
+and a hairline with ball terminals. It is drawn in half-block pixels (28 × 24,
+so 28 columns by 12 rows), turns once every 14 seconds, and is 4 × 4
+ordered-dithered into seven levels per channel with faint scanlines. Static
+flickers around it, denser while it is grey, with a glitch burst every 2–5
+seconds.
+
+When the model answers, colour takes over behind a ragged, red/blue-split edge
+that pans across in 1.6 seconds, and pans back out if the model stops
+answering. The palette loops red → pink → purple → orange, drifting once every
+24 seconds. A golden spiral galaxy after Andromeda (M31) grows in behind the
+mark from the core outward, in true 3D: a thin disc of stars on two tightly
+wound arms tilted 65° from face-on, a fat bulge, a dust lane on the near side,
+and the companions M32 and M110. It turns once every two minutes.
+
+The screen draws at 20 frames a second and writes only the cells that changed:
+about half a percent of a core. It redraws whole after a resize and draws at
+any size down to 1 × 1, dropping the mark, then the version lines, when the
+terminal is too short.
+
+## Colour
+
+The screen looks the same in every terminal theme:
+
+- **No theme colours.** Colours are written as 24-bit SGR or as entries 16–255
+  of the 256-colour table, never as the 16 colours a theme may remap. A test
+  enforces it.
+- **Its own background.** It paints its own near-black background, so a light
+  or coloured theme cannot wash it out. `XSHELL_WELCOME_BACKGROUND=terminal`
+  keeps the theme's background instead.
+- **Depth**, decided in this order:
+  1. `XSHELL_COLOR_DEPTH=truecolor|256|none`;
+  2. `NO_COLOR` (none), `TERM=dumb` (none);
+  3. the environment: `COLORTERM=truecolor|24bit`, a `TERM` such as
+     `xterm-ghostty`, `xterm-kitty` or `*-direct`, `TERM_PROGRAM` (iTerm2,
+     WezTerm, Ghostty, VS Code and others; Apple Terminal gets 256),
+     `VTE_VERSION` ≥ 3600 (GNOME Terminal, Ptyxis), `KITTY_WINDOW_ID`,
+     `WT_SESSION`;
+  4. asking the terminal, for one that says nothing (over ssh, for example):
+     xshell sets a 24-bit background, asks for it back with DECRQSS, and ends
+     with DA1, which every terminal answers. The reply is waited for at most
+     150 ms and never reaches the key decoder. Without a 24-bit answer, 256
+     colours are used.
+- **256 colours** (Termius, Apple Terminal): brand colours map to hand-picked
+  entries (red 203, pink 205, purple 135, orange 209), greys to the 232–255
+  ramp, and the rest to the nearest cube colour.
+- **Theme.** The same query reads the terminal's background colour (OSC 11),
+  for the chat screen to tell light themes from dark.
+
+## Settings
+
+| Variable | Effect |
+|---|---|
+| `XSHELL_NO_WELCOME=1` | Skip the welcome screen. `xshell setup` still opens it. |
+| `XSHELL_REDUCED_MOTION=1` | A still mark and galaxy, no static or glitches. |
+| `XSHELL_COLOR_DEPTH` | `truecolor`, `256` or `none`, over what is detected. |
+| `XSHELL_WELCOME_BACKGROUND=terminal` | Keep the theme's background. |
+
+## In the chat
+
+The first ten sessions print `xshell — //help for commands; //quit or Ctrl-D to
+exit` at the top of the chat, then stop. The count is kept in
+`help-hint-count` in xshell's state directory (`$XDG_STATE_HOME/xshell`, else
+`~/Library/Application Support/xshell` on macOS and `~/.local/state/xshell`
+elsewhere); delete it to see the hint again.

@@ -1448,6 +1448,7 @@ fn adapter_config(model: &ModelBinding, routes: &CredentialRoutes) -> AdapterCon
         api_key_command: routes.command(model),
         vision: model.vision,
         max_images: model.max_images,
+        context_tokens: model.context_tokens,
         anthropic: model.anthropic.clone(),
         openai: model.openai.clone(),
     }

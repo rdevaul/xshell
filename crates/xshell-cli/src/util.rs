@@ -49,3 +49,58 @@ mod tests {
         assert_eq!(shown(&error), "request failed: rejected: body");
     }
 }
+
+/// How many sessions show the `//help` hint at the top of the chat.
+const HELP_HINT_SESSIONS: u32 = 10;
+
+fn help_hint_file() -> Option<std::path::PathBuf> {
+    let state = match std::env::var_os("XDG_STATE_HOME") {
+        Some(directory) => std::path::PathBuf::from(directory).join("xshell"),
+        None => {
+            let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+            if cfg!(target_os = "macos") {
+                home.join("Library/Application Support/xshell")
+            } else {
+                home.join(".local/state/xshell")
+            }
+        }
+    };
+    Some(state.join("help-hint-count"))
+}
+
+/// Whether this session shows the `//help` hint, counting it if so. The
+/// hint shows for the first few sessions, then stays hidden.
+pub(crate) fn take_help_hint() -> bool {
+    let Some(path) = help_hint_file() else {
+        return true;
+    };
+    take_help_hint_at(&path, HELP_HINT_SESSIONS)
+}
+
+pub(crate) fn take_help_hint_at(path: &std::path::Path, sessions: u32) -> bool {
+    let shown: u32 = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0);
+    if shown >= sessions {
+        return false;
+    }
+    if let Some(directory) = path.parent() {
+        let _ = std::fs::create_dir_all(directory);
+    }
+    let _ = std::fs::write(path, (shown + 1).to_string());
+    true
+}
+
+#[cfg(test)]
+mod help_hint_tests {
+    #[test]
+    fn the_help_hint_hides_after_its_sessions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/help-hint-count");
+        let shown = (0..5)
+            .filter(|_| super::take_help_hint_at(&path, 3))
+            .count();
+        assert_eq!(shown, 3);
+    }
+}

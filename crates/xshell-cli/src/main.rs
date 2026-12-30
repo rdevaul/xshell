@@ -11,6 +11,7 @@ mod pty_ui;
 mod session;
 mod sessions_ui;
 mod skills;
+mod splash;
 mod tools;
 mod turn;
 mod util;
@@ -143,6 +144,9 @@ enum Command {
     /// Install, list, check and remove the session host's signed skills
     /// (see docs/signed-skills.md).
     Skills(skills::SkillsArgs),
+    /// Open the welcome screen to check the model or add one, then start
+    /// the shell (see docs/welcome-screen.md).
+    Setup,
 }
 
 #[tokio::main]
@@ -188,6 +192,20 @@ async fn run() -> Result<()> {
             tokio::task::spawn_blocking(move || skills::run(config.as_deref(), skills)).await??;
         std::process::exit(code);
     }
+    // The welcome screen, before anything else is set up. It is skipped
+    // when the command line already names the model to use.
+    let setup = matches!(args.command, Some(Command::Setup));
+    if setup {
+        args.command = None;
+    }
+    let chose_model = args.provider.is_some() || args.model.is_some() || args.base_url.is_some();
+    if args.command.is_none() && (setup || !chose_model) && splash::wanted(setup) {
+        match splash::run(args.config.as_deref(), args.profile.as_deref())? {
+            splash::Outcome::Quit => return Ok(()),
+            splash::Outcome::Start(Some(session)) => args.session = Some(session),
+            splash::Outcome::Start(None) => {}
+        }
+    }
     if let Some(command) = args.command.take() {
         let interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         headless::watch_signals(std::sync::Arc::clone(&interrupted));
@@ -222,6 +240,7 @@ async fn run() -> Result<()> {
                 headless::job(headless::JobCommand::Cancel, shared, job, interrupted)
             }
             Command::Skills(_) => unreachable!("skills commands are run above"),
+            Command::Setup => unreachable!("setup is run above"),
         })
         .await?;
         std::process::exit(code);
@@ -337,7 +356,10 @@ async fn run() -> Result<()> {
     refresh_session_completions(&mut sessions, &mut editor);
     refresh_shell_completions(&sessions, &mut editor);
 
-    println!("xshell local prototype — //help for commands; //quit or Ctrl-D to exit");
+    // The first few sessions say how to get help and how to leave.
+    if take_help_hint() {
+        println!("xshell — //help for commands; //quit or Ctrl-D to exit");
+    }
     if config_path.exists() {
         println!("config: {}", config_path.display());
     }

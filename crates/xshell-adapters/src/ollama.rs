@@ -15,6 +15,10 @@ pub struct OllamaAdapter {
     model: String,
     vision: bool,
     max_images: Option<usize>,
+    /// The context window to run the model with, sent as `options.num_ctx`.
+    /// Without it Ollama uses its own default (often 4K tokens) and cuts
+    /// longer prompts without saying so.
+    context_tokens: Option<usize>,
     /// Set when the last response failed after it began. Ollama reports no
     /// token counts, so this only says that a response went uncounted.
     failed: Option<FailedResponse>,
@@ -28,6 +32,7 @@ impl OllamaAdapter {
             model: model.into(),
             vision: false,
             max_images: None,
+            context_tokens: None,
             failed: None,
         }
     }
@@ -45,6 +50,17 @@ impl OllamaAdapter {
         self.max_images = max_images;
         self
     }
+
+    /// Run the model with this context window (`options.num_ctx`). `None`
+    /// leaves it to the server.
+    pub fn with_context_tokens(mut self, context_tokens: Option<usize>) -> Self {
+        self.context_tokens = context_tokens.filter(|tokens| *tokens > 0);
+        self
+    }
+
+    fn options(&self) -> Option<OllamaOptions> {
+        self.context_tokens.map(|num_ctx| OllamaOptions { num_ctx })
+    }
 }
 
 #[derive(Serialize)]
@@ -53,6 +69,13 @@ struct OllamaRequest<'a> {
     messages: Vec<OllamaMessage<'a>>,
     tools: Vec<OllamaToolDefinition<'a>>,
     stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    options: Option<OllamaOptions>,
+}
+
+#[derive(Serialize)]
+struct OllamaOptions {
+    num_ctx: usize,
 }
 
 #[derive(Serialize)]
@@ -206,6 +229,7 @@ impl AgentAdapter for OllamaAdapter {
                 messages,
                 tools,
                 stream: true,
+                options: self.options(),
             });
         let response = crate::send_with_retry(request).await?;
 
@@ -297,6 +321,26 @@ mod tests {
     use crate::test_support::serve_once;
     use serde_json::json;
     use xshell_core::{ChatMessage, ChatRequest, ToolCall};
+
+    #[test]
+    fn context_tokens_are_sent_as_num_ctx() {
+        let request = |adapter: &OllamaAdapter| {
+            serde_json::to_value(OllamaRequest {
+                model: &adapter.model,
+                messages: Vec::new(),
+                tools: Vec::new(),
+                stream: true,
+                options: adapter.options(),
+            })
+            .unwrap()
+        };
+        let sized = OllamaAdapter::new("http://127.0.0.1:9", "m").with_context_tokens(Some(32768));
+        assert_eq!(request(&sized)["options"], json!({"num_ctx": 32768}));
+        let unset = OllamaAdapter::new("http://127.0.0.1:9", "m");
+        assert!(request(&unset).get("options").is_none());
+        let zero = OllamaAdapter::new("http://127.0.0.1:9", "m").with_context_tokens(Some(0));
+        assert!(request(&zero).get("options").is_none());
+    }
 
     #[test]
     fn images_are_sent_as_base64_and_tool_images_follow_the_tool_block() {

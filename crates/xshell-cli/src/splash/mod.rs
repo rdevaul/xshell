@@ -1,0 +1,917 @@
+//! The welcome screen shown when xshell starts at a terminal: the mark, the
+//! model it will use and whether that model answers, and a one-screen way
+//! to add one. See docs/welcome-screen.md.
+
+mod app;
+mod endpoint;
+mod galaxy;
+mod logo;
+mod probe;
+mod save;
+mod screen;
+mod term;
+
+use crate::config::{ModelProfile, XshellConfig};
+use anyhow::Result;
+use app::{Action, App, Chat, Field, Profile, Status, View};
+use logo::{Mark, Px, rgb};
+use screen::{Depth, Frame, Rgb, Screen, Style};
+use std::path::Path;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use term::RawTerminal;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Go on into the shell, in this session when one is named.
+    Start(Option<String>),
+    /// Leave xshell.
+    Quit,
+}
+
+/// Whether to show the welcome screen: both ends are a terminal and
+/// `XSHELL_NO_WELCOME` is not set, unless `forced` (`xshell setup`).
+pub fn wanted(forced: bool) -> bool {
+    // SAFETY: isatty only inspects the descriptors.
+    let terminal =
+        unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
+    if !terminal {
+        return false;
+    }
+    forced
+        || std::env::var_os("XSHELL_NO_WELCOME")
+            .is_none_or(|value| value.is_empty() || value == "0")
+}
+
+const BACKGROUND: Rgb = Rgb(11, 11, 14);
+const WHITE: Rgb = Rgb(235, 235, 235);
+const TEXT: Rgb = Rgb(216, 216, 216);
+const GREY: Rgb = Rgb(140, 140, 140);
+const DIM: Rgb = Rgb(120, 120, 120);
+const KEY: Rgb = Rgb(215, 215, 215);
+const PINK: Rgb = Rgb(255, 107, 138);
+const NAME: Rgb = Rgb(224, 112, 200);
+const GREEN: Rgb = Rgb(80, 220, 140);
+const AMBER: Rgb = Rgb(230, 180, 80);
+const RED: Rgb = Rgb(255, 59, 78);
+const GRADIENT: [Rgb; 6] = [
+    Rgb(255, 59, 78),
+    Rgb(255, 67, 120),
+    Rgb(255, 75, 162),
+    Rgb(240, 79, 192),
+    Rgb(208, 82, 216),
+    Rgb(179, 84, 239),
+];
+
+enum Event {
+    Checked(String, Status),
+    Discovered(Result<probe::Discovery, (String, bool)>),
+    Finished(Result<(Profile, String, Status), (String, bool)>),
+}
+
+fn failure(error: &anyhow::Error) -> (String, bool) {
+    (probe::reason(error), probe::key_needed(error))
+}
+
+/// The key a profile uses: its variable, or the file its key command reads.
+fn profile_key(profile: &ModelProfile) -> Option<String> {
+    if let Some(variable) = &profile.api_key_env {
+        return std::env::var(variable).ok();
+    }
+    match profile.api_key_command.as_deref() {
+        Some([program, path]) if program == "cat" || program.ends_with("/cat") => {
+            std::fs::read_to_string(path)
+                .ok()
+                .map(|key| key.trim().to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn chosen_profile(config: &XshellConfig, name: Option<&str>) -> Option<Profile> {
+    let name = name
+        .map(str::to_owned)
+        .or_else(|| config.default_model.clone())
+        .or_else(|| {
+            (config.models.len() == 1)
+                .then(|| config.models.keys().next().cloned())
+                .flatten()
+        })?;
+    let profile = config.models.get(&name)?;
+    let base_url = profile
+        .base_url
+        .clone()
+        .unwrap_or_else(|| match profile.provider.as_str() {
+            "ollama" => "http://127.0.0.1:11434".into(),
+            "anthropic" => "https://api.anthropic.com".into(),
+            _ => "https://api.openai.com/v1".into(),
+        });
+    Some(Profile {
+        name,
+        provider: profile.provider.as_str().into(),
+        model: profile.model.clone(),
+        base_url,
+        context_tokens: profile.context_tokens,
+        key: profile_key(profile),
+    })
+}
+
+async fn check(profile: Profile) -> Status {
+    let client = probe::client();
+    let roots = [profile.base_url.trim_end_matches('/').to_owned()];
+    let found = match probe::discover(&client, &roots, profile.key.as_deref()).await {
+        Ok(found) => found,
+        Err(error) => return Status::Offline(probe::reason(&error)),
+    };
+    let missing = !found.models.is_empty()
+        && !found
+            .models
+            .iter()
+            .any(|model| *model == profile.model || *model == format!("{}:latest", profile.model));
+    let info = if missing {
+        probe::ModelInfo::default()
+    } else {
+        probe::inspect(&client, &found, &profile.model, profile.key.as_deref())
+            .await
+            .unwrap_or_default()
+    };
+    Status::Online {
+        latency: found.latency,
+        kind: found.kind,
+        info,
+        missing,
+    }
+}
+
+async fn finish(
+    config_path: std::path::PathBuf,
+    found: probe::Discovery,
+    model: String,
+    key: Option<String>,
+) -> Result<(Profile, String, Status)> {
+    let client = probe::client();
+    let info = probe::inspect(&client, &found, &model, key.as_deref()).await?;
+    let settings = save::settings(found.kind, &info);
+    probe::test(
+        &client,
+        &found,
+        &model,
+        key.as_deref(),
+        settings.context_tokens,
+    )
+    .await?;
+    let saved = save::save(&config_path, &found, &model, key.as_deref(), &settings)?;
+    let shown = match std::env::var_os("HOME") {
+        Some(home) => match saved.path.strip_prefix(&home) {
+            Ok(rest) => format!("~/{}", rest.display()),
+            Err(_) => saved.path.display().to_string(),
+        },
+        None => saved.path.display().to_string(),
+    };
+    let profile = Profile {
+        name: saved.name.clone(),
+        provider: found.kind.provider().into(),
+        model: model.clone(),
+        base_url: found.base_url(),
+        context_tokens: settings.context_tokens,
+        key,
+    };
+    let status = Status::Online {
+        latency: found.latency,
+        kind: found.kind,
+        info,
+        missing: false,
+    };
+    Ok((
+        profile,
+        format!(
+            "✓ Model successfully loaded · saved as {} in {shown}",
+            saved.name
+        ),
+        status,
+    ))
+}
+
+/// Show the welcome screen until the person starts the shell or quits.
+pub fn run(config: Option<&Path>, profile: Option<&str>) -> Result<Outcome> {
+    let (loaded, config_path) = match XshellConfig::load(config) {
+        Ok(loaded) => loaded,
+        // A file named with --config or XSHELL_CONFIG that does not exist
+        // yet: the welcome screen can create it.
+        Err(_) if config.is_some_and(|path| !path.exists()) => (
+            XshellConfig::default(),
+            config.unwrap_or_else(|| Path::new("")).to_owned(),
+        ),
+        // The shell reports a configuration it cannot load.
+        Err(_) => return Ok(Outcome::Start(None)),
+    };
+    let profile = chosen_profile(&loaded, profile);
+    let chats = saved_chats(&loaded);
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::block_in_place(|| show(&handle, &config_path, profile, chats))
+}
+
+/// The chats the session service holds, if it is enabled and running.
+fn saved_chats(config: &XshellConfig) -> Vec<Chat> {
+    if !config.session_fabric.enabled {
+        return Vec::new();
+    }
+    let Some(socket) = config.session_fabric.resolved_socket() else {
+        return Vec::new();
+    };
+    let Ok(mut client) = xshell_session::SessionClient::connect(&socket, env!("CARGO_PKG_VERSION"))
+    else {
+        return Vec::new();
+    };
+    client
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|session| Chat {
+            name: session.name,
+            model: session.model.model,
+            cwd: crate::util::compact_path(&session.cwd),
+            last_active_unix_ms: session.last_active_at_unix_ms,
+        })
+        .collect()
+}
+
+/// A name for a new chat that no saved chat has.
+fn new_chat_name(chats: &[Chat]) -> String {
+    (1..)
+        .map(|n| format!("chat-{n}"))
+        .find(|name| !chats.iter().any(|chat| chat.name == *name))
+        .unwrap_or_else(|| "chat".into())
+}
+
+fn ago(unix_ms: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64);
+    let seconds = now.saturating_sub(unix_ms) / 1000;
+    match seconds {
+        0..60 => "just now".into(),
+        60..3600 => format!("{}m ago", seconds / 60),
+        3600..86400 => format!("{}h ago", seconds / 3600),
+        _ => format!("{}d ago", seconds / 86400),
+    }
+}
+
+fn show(
+    handle: &tokio::runtime::Handle,
+    config_path: &Path,
+    profile: Option<Profile>,
+    chats: Vec<Chat>,
+) -> Result<Outcome> {
+    let mut terminal = RawTerminal::enter()?;
+    let report = terminal.query();
+    let depth =
+        term::depth_from_env(|name| std::env::var(name).ok()).unwrap_or(if report.truecolor {
+            Depth::Truecolor
+        } else {
+            Depth::Ansi256
+        });
+    let own_background =
+        std::env::var("XSHELL_WELCOME_BACKGROUND").map_or(true, |value| value != "terminal");
+    let background = (own_background && depth != Depth::None).then_some(BACKGROUND);
+    let still = std::env::var_os("XSHELL_REDUCED_MOTION")
+        .is_some_and(|value| !value.is_empty() && value != "0");
+    let mut screen = Screen::new(depth);
+    let mut mark = Mark::new(still);
+    let mut galaxy = galaxy::Galaxy::new(still);
+    let (events, inbox) = mpsc::channel::<Event>();
+    let (mut app, first) = App::new(profile, chats);
+    let mut pending = vec![first];
+    let mut last = Instant::now();
+    let mut size = (0, 0);
+    loop {
+        for action in pending.drain(..) {
+            match action {
+                Action::None => {}
+                // With saved chats, ⏎ starts a new one rather than the
+                // service's default session.
+                Action::Start => {
+                    return Ok(Outcome::Start(
+                        (!app.chats.is_empty()).then(|| new_chat_name(&app.chats)),
+                    ));
+                }
+                Action::Resume(name) => return Ok(Outcome::Start(Some(name))),
+                Action::Quit => return Ok(Outcome::Quit),
+                Action::Check(profile) => {
+                    let events = events.clone();
+                    handle.spawn(async move {
+                        let name = profile.name.clone();
+                        let status = check(profile).await;
+                        let _ = events.send(Event::Checked(name, status));
+                    });
+                }
+                Action::Discover { endpoint, key } => {
+                    let events = events.clone();
+                    handle.spawn(async move {
+                        let roots = endpoint::candidates(&endpoint);
+                        let result = probe::discover(&probe::client(), &roots, key.as_deref())
+                            .await
+                            .map_err(|error| failure(&error));
+                        let _ = events.send(Event::Discovered(result));
+                    });
+                }
+                Action::Finish { found, model, key } => {
+                    let events = events.clone();
+                    let path = config_path.to_owned();
+                    handle.spawn(async move {
+                        let result = finish(path, *found, model, key)
+                            .await
+                            .map_err(|error| failure(&error));
+                        let _ = events.send(Event::Finished(result));
+                    });
+                }
+            }
+        }
+        while let Ok(event) = inbox.try_recv() {
+            match event {
+                Event::Checked(name, status) => app.checked(&name, status),
+                Event::Discovered(result) => app.discovered(result),
+                Event::Finished(result) => app.finished(result),
+            }
+        }
+        if app.online() {
+            mark.set_colour(1.0);
+            if mark.colour() > 0.5 {
+                galaxy.grow();
+            }
+        } else {
+            mark.set_colour(0.0);
+            galaxy.fade();
+        }
+        let dt = last.elapsed().as_secs_f32().min(0.25);
+        last = Instant::now();
+        mark.tick(dt);
+        galaxy.tick(dt);
+        let now = terminal.size();
+        if now != size {
+            size = now;
+            screen.invalidate();
+        }
+        let mut frame = Frame::new(size.0, size.1, background);
+        draw(&mut frame, &app, &mut mark, &galaxy, depth);
+        terminal.write(&screen.render(&frame));
+        for key in terminal.keys(Duration::from_millis(50)) {
+            pending.push(app.key(key));
+        }
+    }
+}
+
+enum Line {
+    Text(Vec<(String, Style)>),
+    /// A block of left-aligned lines, centred as a whole.
+    Block(Vec<Vec<(String, Style)>>),
+    Art,
+    Gap,
+}
+
+fn span(text: impl Into<String>, style: Style) -> (String, Style) {
+    (text.into(), style)
+}
+
+fn tokens(count: usize) -> String {
+    if count >= 1024 && count.is_multiple_of(1024) {
+        format!("{}K", count / 1024)
+    } else if count >= 1000 {
+        format!("{}K", (count + 500) / 1000)
+    } else {
+        count.to_string()
+    }
+}
+
+fn keys(pairs: &[(&str, &str)]) -> Vec<(String, Style)> {
+    let mut spans = Vec::new();
+    for (index, (key, what)) in pairs.iter().enumerate() {
+        if index > 0 {
+            spans.push(span("   ", Style::default()));
+        }
+        spans.push(span(*key, Style::fg(KEY)));
+        spans.push(span(format!(" {what}"), Style::fg(GREY)));
+    }
+    spans
+}
+
+fn status_lines(app: &App) -> Vec<Line> {
+    let Some(profile) = &app.profile else {
+        return Vec::new();
+    };
+    let (dot, kind) = match &app.status {
+        Status::Checking => (AMBER, None),
+        Status::Online {
+            missing: false,
+            kind,
+            ..
+        } => (GREEN, Some(*kind)),
+        Status::Online { kind, .. } => (AMBER, Some(*kind)),
+        Status::Offline(_) => (RED, None),
+    };
+    let server = kind.map_or_else(
+        || format!("  ·  {}", profile.name),
+        |kind| format!("  ·  {} ({})", profile.name, kind.label()),
+    );
+    let mut lines = vec![Line::Text(vec![
+        span("●", Style::fg(dot)),
+        span(" ", Style::default()),
+        span(profile.model.clone(), Style::fg(NAME).bold()),
+        span(server, Style::fg(GREY)),
+    ])];
+    let status = match &app.status {
+        Status::Checking => format!("Checking {}…", profile.base_url),
+        Status::Offline(reason) => format!("Offline · {reason}"),
+        Status::Online { missing: true, .. } => {
+            format!("Online · the server has no model {}", profile.model)
+        }
+        Status::Online { latency, info, .. } => {
+            let mut parts = vec!["Online".to_owned(), format!("{} ms", latency.as_millis())];
+            let using = profile
+                .context_tokens
+                .or(info.running_context.as_ref().map(|reported| reported.value));
+            let max = info.max_context.as_ref().map(|reported| reported.value);
+            match (using, max) {
+                (Some(using), Some(max)) if using < max => {
+                    parts.push(format!("{} context of {}", tokens(using), tokens(max)));
+                }
+                (Some(window), _) | (None, Some(window)) => {
+                    parts.push(format!("{} context", tokens(window)));
+                }
+                _ => {}
+            }
+            for (flag, name) in [
+                (&info.thinking, "thinking"),
+                (&info.tools, "tools"),
+                (&info.vision, "vision"),
+            ] {
+                if flag.as_ref().is_some_and(|reported| reported.value) {
+                    parts.push(name.into());
+                }
+            }
+            parts.join(" · ")
+        }
+    };
+    let tone = match app.status {
+        Status::Offline(_) => Style::fg(RED),
+        _ => Style::fg(GREY),
+    };
+    lines.push(Line::Text(vec![span(status, tone)]));
+    let footer = match &app.saved {
+        Some(saved) => span(saved.clone(), Style::fg(GREY).italic()),
+        None => span(profile.base_url.clone(), Style::fg(GREY).italic()),
+    };
+    lines.push(Line::Text(vec![footer]));
+    lines
+}
+
+fn form_lines(app: &App) -> Vec<Line> {
+    let form = &app.form;
+    let found_kind = form.found.as_ref().map(|found| found.kind);
+    let mut block = Vec::new();
+    for (field, label) in [
+        (Field::Endpoint, "Endpoint"),
+        (Field::Model, "Model"),
+        (Field::Key, "API key"),
+    ] {
+        let focused = app.field == field && form.busy.is_none();
+        let mut line = if focused {
+            vec![
+                span("› ", Style::fg(PINK).bold()),
+                span(format!("{label:<10}"), Style::fg(TEXT)),
+            ]
+        } else {
+            vec![
+                span("  ", Style::default()),
+                span(format!("{label:<10}"), Style::fg(DIM)),
+            ]
+        };
+        let value = match field {
+            Field::Endpoint => form.endpoint.clone(),
+            Field::Model => form.model.clone(),
+            Field::Key => "•".repeat(form.key.chars().count().min(24)),
+        };
+        line.push(span(
+            value.clone(),
+            Style::fg(if focused { WHITE } else { Rgb(185, 185, 185) }),
+        ));
+        if focused {
+            line.push(span(
+                " ",
+                Style {
+                    bg: Some(Rgb(225, 225, 225)),
+                    ..Style::default()
+                },
+            ));
+        }
+        let hint = match field {
+            Field::Endpoint if value.is_empty() => {
+                "localhost, a LAN or Tailscale address, or a URL"
+            }
+            Field::Model
+                if focused
+                    && form
+                        .found
+                        .as_ref()
+                        .is_some_and(|found| found.models.len() > 1) =>
+            {
+                "   ⏎ to use · tab for others"
+            }
+            Field::Key if found_kind == Some(probe::ServerKind::Ollama) => "not used by Ollama",
+            Field::Key if value.is_empty() => "optional · stored in ~/.config/xshell/keys",
+            _ => "",
+        };
+        if !hint.is_empty() {
+            let gap = if value.is_empty() && !focused {
+                ""
+            } else {
+                " "
+            };
+            line.push(span(format!("{gap}{hint}"), Style::fg(DIM).italic()));
+        }
+        block.push(line);
+    }
+    block.push(Vec::new());
+    let note = match (&form.busy, &form.note) {
+        (Some(busy), _) => span(busy.clone(), Style::fg(AMBER)),
+        (None, Some((note, true))) => span(note.clone(), Style::fg(RED)),
+        (None, Some((note, false))) => span(note.clone(), Style::fg(GREY)),
+        (None, None) => span("", Style::default()),
+    };
+    block.push(vec![span("  ", Style::default()), note]);
+    vec![Line::Block(block)]
+}
+
+fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, depth: Depth) {
+    let online = app.online();
+    let mut title = vec![span("Welcome to ", Style::fg(Rgb(166, 166, 166)))];
+    if online {
+        for (ch, colour) in "xshell".chars().zip(GRADIENT) {
+            title.push(span(ch.to_string(), Style::fg(colour).bold()));
+        }
+    } else {
+        title.push(span("xshell", Style::fg(WHITE).bold()));
+    }
+    let mut lines = vec![
+        Line::Text(title),
+        Line::Gap,
+        Line::Art,
+        Line::Gap,
+        Line::Text(vec![span(
+            format!("Civilian version  v{}", env!("CARGO_PKG_VERSION")),
+            Style::fg(GREY),
+        )]),
+        Line::Text(vec![span(
+            "per aspera ad astra",
+            Style::fg(Rgb(130, 130, 130)).italic(),
+        )]),
+        Line::Gap,
+    ];
+    match app.view {
+        View::Unconnected => {
+            lines.push(Line::Text(vec![span(
+                "No model configured.",
+                Style::fg(WHITE).bold(),
+            )]));
+            lines.push(Line::Text(vec![span(
+                "Would you like to configure a model?",
+                Style::fg(Rgb(170, 170, 170)),
+            )]));
+            lines.push(Line::Gap);
+            let mut pairs = vec![("esc", "skip")];
+            if !app.chats.is_empty() {
+                pairs.push(("r", "resume"));
+            }
+            pairs.push(("⏎", "configure"));
+            lines.push(Line::Text(keys(&pairs)));
+        }
+        View::Connected => {
+            lines.extend(status_lines(app));
+            lines.push(Line::Gap);
+            let mut pairs = vec![("ctrl-c", "quit"), ("c", "recheck"), ("a", "add model")];
+            if !app.chats.is_empty() {
+                pairs.push(("r", "resume"));
+            }
+            pairs.push(("⏎", "new chat"));
+            lines.push(Line::Text(keys(&pairs)));
+        }
+        View::Resume => {
+            lines.push(Line::Text(vec![span(
+                "Resume a chat",
+                Style::fg(WHITE).bold(),
+            )]));
+            lines.push(Line::Gap);
+            let mut block = Vec::new();
+            // Keep the chosen chat in a window of eight.
+            let first = app.pick.saturating_sub(7);
+            for (index, chat) in app.chats.iter().enumerate().skip(first).take(8) {
+                let chosen = index == app.pick;
+                let mut line = if chosen {
+                    vec![span("› ", Style::fg(PINK).bold())]
+                } else {
+                    vec![span("  ", Style::default())]
+                };
+                let name = format!("{:<16}", probe::one_line(&chat.name, 16));
+                line.push(span(
+                    name,
+                    if chosen {
+                        Style::fg(WHITE).bold()
+                    } else {
+                        Style::fg(TEXT)
+                    },
+                ));
+                line.push(span(
+                    format!(
+                        "  {:<16}  {:<20}  {}",
+                        probe::one_line(&chat.model, 16),
+                        probe::one_line(&chat.cwd, 20),
+                        ago(chat.last_active_unix_ms)
+                    ),
+                    Style::fg(GREY),
+                ));
+                block.push(line);
+            }
+            lines.push(Line::Block(block));
+            lines.push(Line::Gap);
+            lines.push(Line::Text(keys(&[
+                ("esc", "back"),
+                ("↑↓", "choose"),
+                ("⏎", "resume"),
+            ])));
+        }
+        View::AddModel => {
+            lines.extend(form_lines(app));
+            lines.push(Line::Text(keys(&[
+                ("esc", "back"),
+                ("↑↓", "move"),
+                ("tab", "models"),
+                ("⏎", "next"),
+            ])));
+        }
+    }
+    let height_of = |lines: &[Line]| -> usize {
+        lines
+            .iter()
+            .map(|line| match line {
+                Line::Art => logo::ROWS,
+                Line::Block(block) => block.len(),
+                _ => 1,
+            })
+            .sum()
+    };
+    // Too short: drop the mark, then the version and motto.
+    if height_of(&lines) > frame.height {
+        lines.drain(1..3);
+    }
+    if height_of(&lines) > frame.height {
+        lines.drain(1..4);
+    }
+    let mut y = ((frame.height as isize - height_of(&lines) as isize) / 2).max(0);
+    for line in &lines {
+        match line {
+            Line::Gap => y += 1,
+            Line::Text(spans) => {
+                frame.centred(y, spans);
+                y += 1;
+            }
+            Line::Block(block) => {
+                let width = block
+                    .iter()
+                    .map(|line| {
+                        line.iter()
+                            .map(|(text, _)| text.chars().count())
+                            .sum::<usize>()
+                    })
+                    .max()
+                    .unwrap_or(0)
+                    .max(60);
+                let x = ((frame.width as isize - width as isize) / 2).max(0);
+                for spans in block {
+                    let mut column = x;
+                    for (text, style) in spans {
+                        column = frame.text(column, y, text, *style);
+                    }
+                    y += 1;
+                }
+            }
+            Line::Art => {
+                draw_art(frame, y, mark, galaxy, depth);
+                y += logo::ROWS as isize;
+            }
+        }
+    }
+}
+
+fn draw_art(frame: &mut Frame, top: isize, mark: &mut Mark, galaxy: &galaxy::Galaxy, depth: Depth) {
+    let drawn = mark.draw();
+    let wide = frame.width >= galaxy::W;
+    let art_width = if wide { galaxy::W } else { logo::W };
+    let mark_x = if wide { (galaxy::W - logo::W) / 2 } else { 0 };
+    let mut px: Vec<Px> = if wide && galaxy.visible() {
+        galaxy.draw()
+    } else {
+        vec![None; art_width * logo::H]
+    };
+    for y in 0..logo::H {
+        for x in 0..logo::W {
+            if let Some(p) = drawn.px[y * logo::W + x] {
+                px[y * art_width + mark_x + x] = Some(p);
+            }
+        }
+    }
+    let left = (frame.width as isize - art_width as isize) / 2;
+    for row in 0..logo::ROWS {
+        let shift = drawn
+            .shift
+            .filter(|(shifted, _)| *shifted == row)
+            .map_or(0, |(_, by)| by);
+        for col in 0..art_width {
+            let x = left + col as isize;
+            let y = top + row as isize;
+            // A glitch shifts the mark's columns of this row sideways.
+            let in_mark = col >= mark_x && col < mark_x + logo::W;
+            let source = if in_mark && shift != 0 {
+                let from = col as isize - shift;
+                if from < mark_x as isize || from >= (mark_x + logo::W) as isize {
+                    continue;
+                }
+                from as usize
+            } else {
+                col
+            };
+            if in_mark && let Some((glyph, colour)) = drawn.glyphs[row * logo::W + source - mark_x]
+            {
+                frame.set(x, y, glyph, Style::fg(rgb(colour)));
+                continue;
+            }
+            let upper = px[row * 2 * art_width + source];
+            let lower = px[(row * 2 + 1) * art_width + source];
+            half_block(frame, x, y, upper, lower, depth);
+        }
+    }
+}
+
+fn half_block(frame: &mut Frame, x: isize, y: isize, upper: Px, lower: Px, depth: Depth) {
+    if depth == Depth::None {
+        let lit = |p: Px| p.is_some_and(|p| p[0] + p[1] + p[2] > 180.0);
+        let ch = match (lit(upper), lit(lower)) {
+            (true, true) => '█',
+            (true, false) => '▀',
+            (false, true) => '▄',
+            (false, false) => return,
+        };
+        frame.set(x, y, ch, Style::default());
+        return;
+    }
+    match (upper, lower) {
+        (Some(upper), Some(lower)) => frame.set(
+            x,
+            y,
+            '▀',
+            Style {
+                fg: Some(rgb(upper)),
+                bg: Some(rgb(lower)),
+                ..Style::default()
+            },
+        ),
+        (Some(upper), None) => frame.set(x, y, '▀', Style::fg(rgb(upper))),
+        (None, Some(lower)) => frame.set(x, y, '▄', Style::fg(rgb(lower))),
+        (None, None) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(view_profile: bool) -> App {
+        let profile = view_profile.then(|| Profile {
+            name: "gpu-box".into(),
+            provider: "ollama".into(),
+            model: "qwen3:8b".into(),
+            base_url: "http://100.101.7.3:11434".into(),
+            context_tokens: Some(40960),
+            key: None,
+        });
+        let chats = vec![Chat {
+            name: "default".into(),
+            model: "qwen3:8b".into(),
+            cwd: "~/Projects/xshell".into(),
+            last_active_unix_ms: 0,
+        }];
+        App::new(profile, chats).0
+    }
+
+    fn text(frame: &Frame) -> String {
+        let mut out = String::new();
+        for y in 0..frame.height {
+            for x in 0..frame.width {
+                out.push(frame.get(x, y).unwrap().ch);
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn every_state_draws_at_every_size() {
+        let mut mark = Mark::new(false);
+        let mut galaxy = galaxy::Galaxy::new(false);
+        galaxy.grow();
+        for _ in 0..30 {
+            mark.tick(0.1);
+            galaxy.tick(0.1);
+        }
+        for profile in [false, true] {
+            let mut app = app(profile);
+            for view in [
+                View::Unconnected,
+                View::Connected,
+                View::AddModel,
+                View::Resume,
+            ] {
+                app.view = view;
+                for (w, h) in [
+                    (1, 1),
+                    (2, 3),
+                    (20, 5),
+                    (40, 12),
+                    (63, 25),
+                    (80, 24),
+                    (120, 40),
+                ] {
+                    for depth in [Depth::Truecolor, Depth::Ansi256, Depth::None] {
+                        let mut frame = Frame::new(w, h, Some(BACKGROUND));
+                        draw(&mut frame, &app, &mut mark, &galaxy, depth);
+                        let mut screen = Screen::new(depth);
+                        screen.render(&frame);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_connected_screen_says_what_answered() {
+        let mut app = app(true);
+        app.status = Status::Online {
+            latency: Duration::from_millis(18),
+            kind: probe::ServerKind::Ollama,
+            info: probe::ModelInfo {
+                max_context: Some(probe::Reported {
+                    value: 131072,
+                    source: "test",
+                }),
+                thinking: Some(probe::Reported {
+                    value: true,
+                    source: "test",
+                }),
+                tools: Some(probe::Reported {
+                    value: true,
+                    source: "test",
+                }),
+                ..probe::ModelInfo::default()
+            },
+            missing: false,
+        };
+        let mut frame = Frame::new(100, 30, None);
+        draw(
+            &mut frame,
+            &app,
+            &mut Mark::new(true),
+            &galaxy::Galaxy::new(true),
+            Depth::Truecolor,
+        );
+        let shown = text(&frame);
+        assert!(
+            shown.contains("Online · 18 ms · 40K context of 128K · thinking · tools"),
+            "{shown}"
+        );
+        assert!(shown.contains("qwen3:8b  ·  gpu-box (Ollama)"));
+        assert!(shown.contains("ctrl-c quit   c recheck   a add model   r resume   ⏎ new chat"));
+    }
+
+    #[test]
+    fn the_unconnected_screen_offers_setup() {
+        let mut frame = Frame::new(80, 30, None);
+        draw(
+            &mut frame,
+            &app(false),
+            &mut Mark::new(true),
+            &galaxy::Galaxy::new(true),
+            Depth::Ansi256,
+        );
+        let shown = text(&frame);
+        assert!(shown.contains("No model configured."));
+        assert!(shown.contains("esc skip   r resume   ⏎ configure"));
+        assert!(shown.contains('▀') || shown.contains('▄'));
+    }
+
+    #[test]
+    fn token_counts_are_short() {
+        assert_eq!(tokens(131072), "128K");
+        assert_eq!(tokens(40960), "40K");
+        assert_eq!(tokens(200000), "200K");
+        assert_eq!(tokens(512), "512");
+    }
+}
