@@ -93,7 +93,7 @@ fn tool_gold() -> String {
     gold()
 }
 fn hot_red() -> String {
-    fg(255, 0, 95, 197)
+    fg(235, 30, 55, 196)
 }
 
 fn size() -> (usize, usize) {
@@ -850,9 +850,9 @@ fn letter(index: usize, failed: bool) -> String {
     if failed {
         return format!("\x1b[1m{}{ch}{RESET}", white());
     }
-    // One deep crimson for every letter (the "ll" of the gradient, xterm
-    // 161): the gradient's first red reads salmon on some displays.
-    format!("\x1b[1m{}{ch}{RESET}", fg(215, 0, 95, 161))
+    // One deep red for every letter (xterm 160): lighter reds read salmon,
+    // and any blue in them reads pink.
+    format!("\x1b[1m{}{ch}{RESET}", fg(210, 18, 46, 160))
 }
 
 /// A glitch glyph in a dim brand colour.
@@ -1107,8 +1107,8 @@ fn super_lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 fn brand(t: f32) -> [f32; 3] {
     const STOPS: [[f32; 3]; 5] = [
         [255.0, 30.0, 55.0],
-        [255.0, 0.0, 95.0],
-        [215.0, 0.0, 95.0],
+        [255.0, 0.0, 60.0],
+        [210.0, 18.0, 46.0],
         [255.0, 135.0, 0.0],
         [255.0, 30.0, 55.0],
     ];

@@ -245,6 +245,9 @@ const BRAND_256: &[(Rgb, u8)] = &[
     (Rgb(255, 40, 84), 197), // gradient
     (Rgb(255, 20, 90), 197), // gradient
     (Rgb(255, 0, 95), 197),  // hot red
+    (Rgb(255, 0, 60), 197),  // red
+    (Rgb(210, 18, 46), 160), // deep red
+    (Rgb(235, 30, 55), 196), // prompt red
     (Rgb(235, 0, 95), 161),  // gradient
     (Rgb(215, 0, 95), 161),  // crimson
     (Rgb(255, 135, 0), 208), // orange
@@ -373,6 +376,7 @@ mod tests {
         assert_eq!(to_256(Rgb(255, 30, 55)), 196);
         assert_eq!(to_256(Rgb(255, 0, 95)), 197);
         assert_eq!(to_256(Rgb(215, 0, 95)), 161);
+        assert_eq!(to_256(Rgb(210, 18, 46)), 160);
         assert_eq!(to_256(Rgb(255, 175, 0)), 214);
         assert_eq!(to_256(Rgb(255, 135, 0)), 208);
         assert_eq!(to_256(Rgb(128, 128, 128)), 244);

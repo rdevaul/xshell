@@ -51,9 +51,9 @@ const TEXT: Rgb = Rgb(216, 216, 216);
 const GREY: Rgb = Rgb(140, 140, 140);
 const DIM: Rgb = Rgb(120, 120, 120);
 const KEY: Rgb = Rgb(215, 215, 215);
-/// One crimson for the screen's text, as on the chat's bottom row (xterm
-/// 161): the brand's lighter reds read salmon on some displays.
-const CRIMSON: Rgb = Rgb(215, 0, 95);
+/// One deep red for the screen's text, as on the chat's bottom row (xterm
+/// 160): lighter reds read salmon, and any blue in them reads pink.
+const CRIMSON: Rgb = Rgb(210, 18, 46);
 const PINK: Rgb = CRIMSON;
 const NAME: Rgb = CRIMSON;
 const AMBER: Rgb = Rgb(230, 180, 80);
