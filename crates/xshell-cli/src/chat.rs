@@ -70,8 +70,10 @@ fn fg(r: u8, g: u8, b: u8, fallback: u8) -> String {
 }
 
 /// The design's text colours, with 256-colour entries.
+/// The terminal's own text colour: where the design says white, the
+/// person's theme decides (a warm foreground stays warm).
 fn white() -> String {
-    fg(237, 237, 237, 255)
+    "\x1b[39m".to_owned()
 }
 fn text() -> String {
     fg(216, 216, 216, 252)
@@ -463,7 +465,9 @@ fn input_lines(line: &str, columns: usize) -> String {
         } else {
             " ".repeat(marker_width)
         };
-        rows.push(format!("{bar}{lead}\x1b[1m{chunk}{RESET}\x1b[K"));
+        // Not bold: many terminals draw bold in a brighter colour instead of
+        // the theme's own.
+        rows.push(format!("{bar}{lead}{chunk}{RESET}\x1b[K"));
     }
     if rows.is_empty() {
         rows.push(format!("{bar}{marker}\x1b[K"));
@@ -878,7 +882,7 @@ fn stage(working: bool, seconds: f32, ended: Option<Instant>) -> Stage {
 fn letter(index: usize, failed: bool) -> String {
     let ch = "xshell".chars().nth(index).unwrap_or(' ');
     if failed {
-        return format!("\x1b[1m{}{ch}{RESET}", white());
+        return format!("{}{ch}{RESET}", white());
     }
     // One red for every letter (#e10f32; xterm 160 in 256 colours).
     format!("\x1b[1m{}{ch}{RESET}", fg(225, 15, 50, 160))
