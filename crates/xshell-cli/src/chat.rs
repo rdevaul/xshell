@@ -144,6 +144,13 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static WORKING: AtomicBool = AtomicBool::new(false);
 /// An approval is waiting for the person: the model is not working.
 static AWAITING: AtomicBool = AtomicBool::new(false);
+/// When the current wait for an approval began, and when the last one
+/// ended: the bottom row blends into the scanner and back.
+static AWAIT_START: Mutex<Option<Instant>> = Mutex::new(None);
+static AWAIT_END: Mutex<Option<Instant>> = Mutex::new(None);
+/// The turn ended from the wait (cancelled at the prompt): the scanner, not
+/// the galaxy, glitches back into the logo.
+static ENDED_WAITING: AtomicBool = AtomicBool::new(false);
 /// The output just printed already ends with a blank line.
 static SPACED: AtomicBool = AtomicBool::new(false);
 static BARS: Mutex<Option<Bars>> = Mutex::new(None);
@@ -536,7 +543,7 @@ pub(crate) fn turn_started(input_bytes: usize) {
             // Through the turn, and the dot's closing animation after it.
             while active() && (WORKING.load(Ordering::Relaxed) || closing()) {
                 redraw_model_bar();
-                std::thread::sleep(Duration::from_millis(60));
+                std::thread::sleep(Duration::from_millis(40));
             }
             TICKING.store(false, Ordering::Relaxed);
             if active() {
@@ -595,7 +602,13 @@ pub(crate) fn record_text(bytes: usize) {
 
 /// The agent turn ended.
 pub(crate) fn turn_finished(failed: bool) {
-    AWAITING.store(false, Ordering::Relaxed);
+    let from_wait = AWAITING.swap(false, Ordering::Relaxed)
+        || AWAIT_END
+            .lock()
+            .ok()
+            .and_then(|end| *end)
+            .is_some_and(|end| end.elapsed() < Duration::from_millis(400));
+    ENDED_WAITING.store(from_wait, Ordering::Relaxed);
     if let Ok(mut ended) = ENDED.lock() {
         *ended = Some(Instant::now());
     }
@@ -750,8 +763,25 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
     // under the prompt's `›`.
     // Waiting for an approval: "xshell" in gold, still.
     // Waiting for an approval: a small game of pong in a dark box.
+    let since = |slot: &Mutex<Option<Instant>>| {
+        slot.lock()
+            .ok()
+            .and_then(|at| *at)
+            .map(|at| at.elapsed().as_secs_f32())
+    };
     let dot = if awaiting {
-        pong_cells(seconds)
+        // Into the scanner, with gold glyphs through the change.
+        let waited = since(&AWAIT_START).unwrap_or(SCANNER_IN_SECONDS);
+        if waited < SCANNER_IN_SECONDS {
+            blend_cells(seconds, ease(waited / SCANNER_IN_SECONDS))
+        } else {
+            scanner_cells(seconds)
+        }
+    } else if working
+        && let Some(after) = since(&AWAIT_END).filter(|after| *after < SCANNER_OUT_SECONDS)
+    {
+        // Approved: the scanner blends back into the galaxy.
+        blend_cells(seconds, ease(1.0 - after / SCANNER_OUT_SECONDS))
     } else {
         dot_cells(stage(working, seconds, ended), seconds, failed)
     };
@@ -855,10 +885,10 @@ fn letter(index: usize, failed: bool) -> String {
     format!("\x1b[1m{}{ch}{RESET}", fg(210, 18, 46, 160))
 }
 
-/// A glitch glyph in a dim brand colour.
+/// A glitch glyph in the galaxy's gold.
 fn glitch_glyph(cell: usize, frame: i32, brightness: f32) -> String {
     let glyph = GLYPHS[crate::splash_hash(cell as i32 * 31, frame) as usize % GLYPHS.len()];
-    let tint = brand(0.2 + cell as f32 / 10.0).map(|channel| channel * brightness);
+    let tint = [255.0, 175.0, 0.0].map(|channel: f32| channel * brightness);
     format!("{}{glyph}{RESET}", rgb_fg(to_rgb(tint)))
 }
 
@@ -872,12 +902,17 @@ fn dot_cells(stage: Stage, seconds: f32, failed: bool) -> String {
             // more of them galaxy as `amount` grows; glyphs show most in
             // the middle of the change.
             let pixels = galaxy_pixels(seconds);
+            // A turn cancelled at an approval glitches back from the scanner.
+            let from_scanner = ENDED_WAITING.load(Ordering::Relaxed);
+            let bar = scanner(seconds);
             let glyphs = 0.35 * (1.0 - (2.0 * amount - 1.0).abs());
             (0..DOT_CELLS)
                 .map(|cell| {
                     let roll =
                         (crate::splash_hash(cell as i32 * 7 + 1, frame) % 1000) as f32 / 1000.0;
-                    if roll < amount * 0.95 {
+                    if roll < amount * 0.95 && from_scanner {
+                        format!("{} {RESET}", rgb_bg(bar[cell]))
+                    } else if roll < amount * 0.95 {
                         pixel_cell(pixels[0][cell], pixels[1][cell], 1.0)
                     } else if roll < amount * 0.95 + glyphs {
                         glitch_glyph(cell, frame, 0.7)
@@ -913,68 +948,54 @@ fn dot_cells(stage: Stage, seconds: f32, failed: bool) -> String {
     cells.concat()
 }
 
-/// The loop the pong game repeats, in seconds.
-const PONG_LOOP: f32 = 12.0;
+/// Seconds for the galaxy to blend into the scanner, and back.
+const SCANNER_IN_SECONDS: f32 = 0.7;
+const SCANNER_OUT_SECONDS: f32 = 0.9;
+/// The scanner's grey and its seconds for one sweep there and back.
+const SCANNER_GREY: [f32; 3] = [44.0, 44.0, 50.0];
+const SCANNER_PERIOD: f32 = 2.4;
+/// The empty sky behind the galaxy's pixels.
+const SKY: [f32; 3] = [11.0, 11.0, 14.0];
 
-/// Where the ball is at `seconds`, as 0–1 across and down. Several waves
-/// with whole numbers of cycles in `PONG_LOOP` make the path look
-/// irregular while still repeating exactly.
-fn pong_ball(seconds: f32) -> (f32, f32) {
-    let t = seconds.rem_euclid(PONG_LOOP) / PONG_LOOP * std::f32::consts::TAU;
-    // Across: seven trips each way, the speed drifting a little.
-    let phase = (7.0 * t + 0.35 * (2.0 * t).sin() + 0.2 * (5.0 * t).sin()) / std::f32::consts::TAU;
-    let across = {
-        let p = phase.rem_euclid(2.0);
-        if p < 1.0 { p } else { 2.0 - p }
-    };
-    // Down: waves of three, eleven and seventeen cycles.
-    let down =
-        0.5 + 0.3 * (3.0 * t + 0.7).sin() + 0.14 * (11.0 * t).sin() + 0.06 * (17.0 * t + 2.1).sin();
-    (across, down.clamp(0.0, 1.0))
+/// While an approval waits: a grey bar with a gold glow sweeping back and
+/// forth, easing at the ends, one colour per cell, blended every frame.
+fn scanner(seconds: f32) -> [(u8, u8, u8); DOT_CELLS] {
+    let swing = 0.5 - 0.5 * (std::f32::consts::TAU * seconds / SCANNER_PERIOD).cos();
+    let centre = swing * (DOT_CELLS - 1) as f32;
+    let mut cells = [(0, 0, 0); DOT_CELLS];
+    for (cell, colour) in cells.iter_mut().enumerate() {
+        let glow = (-((cell as f32 - centre) / 0.9).powi(2)).exp();
+        *colour = to_rgb(super_lerp(SCANNER_GREY, [255.0, 175.0, 0.0], glow));
+    }
+    cells
 }
 
-/// While an approval waits: a ball bouncing between two solid grey
-/// paddles in a dark grey box, `DOT_CELLS` wide. The paddles are half
-/// blocks at either end; the ball is a braille dot in the cells between.
-fn pong_cells(seconds: f32) -> String {
-    const BOX: (u8, u8, u8) = (40, 40, 46);
-    const PADDLE: (u8, u8, u8) = (150, 150, 158);
-    const BALL: (u8, u8, u8) = (255, 135, 0);
-    let inner = DOT_CELLS - 2;
-    let (across, down) = pong_ball(seconds);
-    let ball_x = (across * (inner * 2 - 1) as f32).round() as usize;
-    let ball_y = (down * 3.0).round() as usize;
-    // The paddles follow the ball a moment late.
-    let (_, late) = pong_ball(seconds - 0.25);
-    let paddle = |right: bool| {
-        let glyph = match (late < 0.33, late > 0.67, right) {
-            (true, _, false) => '▘',
-            (_, true, false) => '▖',
-            (_, _, false) => '▌',
-            (true, _, true) => '▝',
-            (_, true, true) => '▗',
-            (_, _, true) => '▐',
-        };
-        format!("{}{}{glyph}{RESET}", rgb_bg(BOX), rgb_fg(PADDLE))
-    };
-    let mut out = paddle(false);
-    for cell in 0..inner {
-        if ball_x / 2 == cell {
-            let column = ball_x % 2;
-            let bit = match (column, ball_y) {
-                (0, 3) => 0x40,
-                (1, 3) => 0x80,
-                (0, row) => 1 << row,
-                (_, row) => 0x08 << row,
-            };
-            let ch = char::from_u32(0x2800 + bit).unwrap_or('⠂');
-            out.push_str(&format!("{}{}{ch}{RESET}", rgb_bg(BOX), rgb_fg(BALL)));
-        } else {
-            out.push_str(&format!("{} {RESET}", rgb_bg(BOX)));
-        }
-    }
-    out.push_str(&paddle(true));
-    out
+fn scanner_cells(seconds: f32) -> String {
+    scanner(seconds)
+        .iter()
+        .map(|colour| format!("{} {RESET}", rgb_bg(*colour)))
+        .collect()
+}
+
+/// The galaxy blended `toward` the scanner (0 galaxy, 1 scanner), with a
+/// few gold glyphs flickering through the middle of the change.
+fn blend_cells(seconds: f32, toward: f32) -> String {
+    let pixels = galaxy_pixels(seconds);
+    let bar = scanner(seconds);
+    let frame = (seconds * GLYPH_RATE) as i32;
+    let glyphs = 0.3 * (1.0 - (2.0 * toward - 1.0).abs());
+    (0..DOT_CELLS)
+        .map(|cell| {
+            let roll = (crate::splash_hash(cell as i32 * 11 + 5, frame) % 1000) as f32 / 1000.0;
+            if roll < glyphs {
+                return glitch_glyph(cell, frame, 0.85);
+            }
+            let target = [bar[cell].0, bar[cell].1, bar[cell].2].map(f32::from);
+            let mix =
+                |pixel: Option<[f32; 3]>| Some(super_lerp(pixel.unwrap_or(SKY), target, toward));
+            pixel_cell(mix(pixels[0][cell]), mix(pixels[1][cell]), 1.0)
+        })
+        .collect()
 }
 
 fn to_rgb(colour: [f32; 3]) -> (u8, u8, u8) {
@@ -1145,7 +1166,11 @@ pub(crate) fn approval_prompt(summary: &str, why: &str, answers: &str) -> String
     }
     let columns = size().0;
     // The model waits for the answer; the bar says so.
-    AWAITING.store(true, Ordering::Relaxed);
+    if !AWAITING.swap(true, Ordering::Relaxed)
+        && let Ok(mut start) = AWAIT_START.lock()
+    {
+        *start = Some(Instant::now());
+    }
     // A blank row between the request and the question.
     let mut prompt = String::from("\n");
     prompt += &hang_at(
@@ -1234,7 +1259,11 @@ pub(crate) fn agent_error(text: &str) {
 
 /// An approval was answered: two blank rows under it.
 pub(crate) fn after_approval() {
-    AWAITING.store(false, Ordering::Relaxed);
+    if AWAITING.swap(false, Ordering::Relaxed)
+        && let Ok(mut end) = AWAIT_END.lock()
+    {
+        *end = Some(Instant::now());
+    }
     if active() {
         write_now("\n\n");
     }
@@ -1504,19 +1533,29 @@ mod tests {
     }
 
     #[test]
-    fn pong_fills_the_box_and_loops() {
+    fn the_scanner_sweeps_and_blends_in() {
         let plain = |text: String| -> String {
             text.split('\x1b')
                 .map(|part| part.split_once('m').map_or(part, |(_, rest)| rest))
                 .collect()
         };
-        for step in 0..120 {
-            let shown = plain(pong_cells(step as f32 * 0.1));
+        for step in 0..60 {
+            let seconds = step as f32 * 0.1;
+            assert_eq!(plain(scanner_cells(seconds)).chars().count(), DOT_CELLS);
+            let shown = plain(blend_cells(seconds, step as f32 / 60.0));
             assert_eq!(shown.chars().count(), DOT_CELLS, "{shown:?}");
         }
-        assert_eq!(pong_cells(1.3), pong_cells(1.3 + PONG_LOOP), "it loops");
-        let (left, right) = (pong_ball(0.0).0, pong_ball(PONG_LOOP / 14.0).0);
-        assert!((left - right).abs() > 0.5, "it crosses the box");
+        // The glow is at one end, then the other.
+        let brightest = |seconds: f32| {
+            scanner(seconds)
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, colour)| colour.1)
+                .map(|(cell, _)| cell)
+                .unwrap()
+        };
+        assert_eq!(brightest(0.0), 0);
+        assert_eq!(brightest(SCANNER_PERIOD / 2.0), DOT_CELLS - 1);
     }
 
     #[test]
