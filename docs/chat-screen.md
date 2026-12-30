@@ -27,9 +27,11 @@ tool approvals, interactive processes and sessions are as before. The code is
   session, set with OSC 11 and put back (OSC 111) on exit;
   `XSHELL_WELCOME_BACKGROUND=terminal` keeps the terminal's own. Text keeps the
   terminal's own colour, so its theme and effects apply.
-- **Bottom rows**, pinned: a blank row, the model bar, a rule, then the header
-  ("xshell" in the brand gradient, the session and working directory, the
-  classification on the right). The transcript scrolls above them in a region
+- **Bottom rows**, pinned: a blank row, the header ("xshell" in the brand
+  gradient, the session and working directory, the classification on the
+  right), a rule, then the model bar. The model name starts in the same column
+  as the session text above it, and gives way (ending in …) so the context
+  gauge keeps its room. The transcript scrolls above them in a region
   that starts at the top row, so everything stays in the terminal's scrollback
   and the mouse wheel reads back while a reply streams (a region starting lower
   would drop the lines that scroll off it).

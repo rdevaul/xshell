@@ -351,7 +351,7 @@ fn set_title() {
 }
 
 /// The header row: "xshell", where the chat is, and the classification on
-/// the right. Pinned on the bottom row, under the model bar.
+/// the right. Pinned above the rule and the model bar.
 fn header_line(columns: usize) -> String {
     let bars = BARS
         .lock()
@@ -379,8 +379,8 @@ fn header_line(columns: usize) -> String {
     clip(&header, columns)
 }
 
-/// The bottom four rows: a blank row, the model bar, a rule, and the
-/// header.
+/// The bottom four rows: a blank row, the header, a rule, and the model
+/// bar.
 fn bars_text(columns: usize, rows: usize) -> String {
     let bars = BARS
         .lock()
@@ -392,10 +392,10 @@ fn bars_text(columns: usize, rows: usize) -> String {
         "\x1b7\x1b[{};1H\x1b[2K\x1b[{};1H{}\x1b[K\x1b[{};1H\x1b[2K{}\x1b[{rows};1H{}\x1b[K\x1b8",
         rows - 3,
         rows - 2,
-        clip(&model_bar_line(&bars, columns), columns),
+        header_line(columns),
         rows - 1,
         clip(&rule, columns),
-        header_line(columns),
+        clip(&model_bar_line(&bars, columns), columns),
     )
 }
 
@@ -574,8 +574,7 @@ fn redraw_model_bar() {
         .unwrap_or_default();
     write_now(&format!(
         // Overwritten in place, then the rest of the row cleared: no flicker.
-        "\x1b7\x1b[{};1H{}\x1b[K\x1b8",
-        rows - 2,
+        "\x1b7\x1b[{rows};1H{}\x1b[K\x1b8",
         clip(&model_bar_line(&bars, columns), columns)
     ));
     set_title();
@@ -725,9 +724,18 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
         }
         _ => (0, short(used)),
     };
-    let model: String = bars.model.chars().take(24).collect();
-    let left_width = MARGIN.len() + DOT_CELLS + 1 + model.chars().count() + 2 + 9 + 1 + 10 + 1 + 6;
+    // The model name gives way (ending in …) so the gauge keeps its room.
     let right_width = 12 + 1 + 11;
+    let fixed = NAME_COLUMN + 2 + 9 + 1 + 10 + 1 + 6;
+    let room = columns.saturating_sub(fixed + right_width + 3).clamp(8, 24);
+    let model: String = if bars.model.chars().count() > room {
+        let mut cut: String = bars.model.chars().take(room - 1).collect();
+        cut.push('…');
+        cut
+    } else {
+        bars.model.clone()
+    };
+    let left_width = fixed + model.chars().count();
     let gap = columns.saturating_sub(left_width + right_width + 2);
     if !styled() {
         return format!(
@@ -752,7 +760,8 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
         dot_cells(stage(working, seconds, ended), seconds, failed)
     };
     let mut line = format!(
-        "{MARGIN}{dot} {}{model}{RESET}  {}{}{RESET} {}{}{RESET} {}{time:>6}{RESET}",
+        "{MARGIN}{dot}{}{}{model}{RESET}  {}{}{RESET} {}{}{RESET} {}{time:>6}{RESET}",
+        " ".repeat(NAME_COLUMN - MARGIN.len() - DOT_CELLS),
         white(),
         grey(),
         cell(status, 9),
@@ -773,6 +782,10 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
     }
     line
 }
+
+/// The column where the header's session text and the model bar's model
+/// name both start, so they line up: the margin, "xshell" and three spaces.
+const NAME_COLUMN: usize = 2 + 6 + 3;
 
 /// Cells the thinking galaxy spans; each is two half-block pixels. The
 /// dot sits in the first, under the prompt's `›`, and the galaxy opens to
