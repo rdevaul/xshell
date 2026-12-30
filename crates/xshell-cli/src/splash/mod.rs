@@ -51,20 +51,14 @@ const TEXT: Rgb = Rgb(216, 216, 216);
 const GREY: Rgb = Rgb(140, 140, 140);
 const DIM: Rgb = Rgb(120, 120, 120);
 const KEY: Rgb = Rgb(215, 215, 215);
-const PINK: Rgb = Rgb(255, 0, 95);
-const NAME: Rgb = Rgb(255, 0, 95);
+/// One crimson for the screen's text, as on the chat's bottom row (xterm
+/// 161): the brand's lighter reds read salmon on some displays.
+const CRIMSON: Rgb = Rgb(215, 0, 95);
+const PINK: Rgb = CRIMSON;
+const NAME: Rgb = CRIMSON;
 const AMBER: Rgb = Rgb(230, 180, 80);
-const RED: Rgb = Rgb(255, 59, 78);
+const RED: Rgb = Rgb(255, 30, 55);
 const DOT_GREY: Rgb = Rgb(85, 85, 92);
-/// "xshell" when connected: red into xterm 197 and 161.
-const GRADIENT: [Rgb; 6] = [
-    Rgb(255, 59, 78),
-    Rgb(255, 40, 84),
-    Rgb(255, 20, 90),
-    Rgb(255, 0, 95),
-    Rgb(235, 0, 95),
-    Rgb(215, 0, 95),
-];
 
 enum Event {
     Checked(String, Status),
@@ -685,9 +679,7 @@ fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, 
     let online = app.online();
     let mut title = vec![span("Welcome to ", Style::fg(Rgb(166, 166, 166)))];
     if online {
-        for (ch, colour) in "xshell".chars().zip(GRADIENT) {
-            title.push(span(ch.to_string(), Style::fg(colour).bold()));
-        }
+        title.push(span("xshell", Style::fg(CRIMSON).bold()));
     } else {
         title.push(span("xshell", Style::fg(WHITE).bold()));
     }

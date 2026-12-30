@@ -240,7 +240,8 @@ pub fn sgr(style: &Style, depth: Depth) -> String {
 /// Brand colours with hand-picked 256-colour entries, closer to the eye
 /// than the nearest cube colour.
 const BRAND_256: &[(Rgb, u8)] = &[
-    (Rgb(255, 59, 78), 203), // red
+    (Rgb(255, 30, 55), 196), // red: a true red, not salmon 203
+    (Rgb(255, 59, 78), 196),
     (Rgb(255, 40, 84), 197), // gradient
     (Rgb(255, 20, 90), 197), // gradient
     (Rgb(255, 0, 95), 197),  // hot red
@@ -369,7 +370,7 @@ mod tests {
 
     #[test]
     fn brand_and_grey_colours_map_to_their_chosen_entries() {
-        assert_eq!(to_256(Rgb(255, 59, 78)), 203);
+        assert_eq!(to_256(Rgb(255, 30, 55)), 196);
         assert_eq!(to_256(Rgb(255, 0, 95)), 197);
         assert_eq!(to_256(Rgb(215, 0, 95)), 161);
         assert_eq!(to_256(Rgb(255, 175, 0)), 214);

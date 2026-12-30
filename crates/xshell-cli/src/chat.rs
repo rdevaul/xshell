@@ -96,16 +96,6 @@ fn hot_red() -> String {
     fg(255, 0, 95, 197)
 }
 
-/// The "xshell" gradient: red into xterm 197 and 161.
-const GRADIENT: [(u8, u8, u8, u8); 6] = [
-    (255, 59, 78, 203),
-    (255, 40, 84, 197),
-    (255, 20, 90, 197),
-    (255, 0, 95, 197),
-    (235, 0, 95, 161),
-    (215, 0, 95, 161),
-];
-
 fn size() -> (usize, usize) {
     // SAFETY: `winsize` is plain data.
     let mut size: libc::winsize = unsafe { std::mem::zeroed() };
@@ -859,8 +849,9 @@ fn letter(index: usize, failed: bool) -> String {
     if failed {
         return format!("\x1b[1m{}{ch}{RESET}", white());
     }
-    let (r, g, b, fallback) = GRADIENT[index.min(GRADIENT.len() - 1)];
-    format!("\x1b[1m{}{ch}{RESET}", fg(r, g, b, fallback))
+    // One deep crimson for every letter (the "ll" of the gradient, xterm
+    // 161): the gradient's first red reads salmon on some displays.
+    format!("\x1b[1m{}{ch}{RESET}", fg(215, 0, 95, 161))
 }
 
 /// A glitch glyph in a dim brand colour.
@@ -972,7 +963,7 @@ fn galaxy_pixels(seconds: f32) -> [[Option<[f32; 3]>; DOT_CELLS]; 2] {
         centre.0 - 0.5,
         centre.1 - 0.5,
         1.0,
-        super_lerp([255.0, 59.0, 78.0], [255.0, 210.0, 220.0], 0.4),
+        super_lerp([255.0, 30.0, 55.0], [255.0, 210.0, 220.0], 0.4),
     );
     let angle = seconds * GALAXY_SPEED;
     for i in 0..46i32 {
@@ -996,7 +987,7 @@ fn galaxy_pixels(seconds: f32) -> [[Option<[f32; 3]>; DOT_CELLS]; 2] {
         let (x, y) = (r * a.cos(), r * a.sin() * 0.6);
         let (x, y) = (x * tilt_cos - y * tilt_sin, x * tilt_sin + y * tilt_cos);
         let rgb = if slip < 0.0 {
-            [255.0, 59.0, 78.0]
+            [255.0, 30.0, 55.0]
         } else if slip > 0.0 {
             [90.0, 140.0, 255.0]
         } else {
@@ -1050,11 +1041,11 @@ fn super_lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 /// orange (208), as the welcome screen's mark uses it.
 fn brand(t: f32) -> [f32; 3] {
     const STOPS: [[f32; 3]; 5] = [
-        [255.0, 59.0, 78.0],
+        [255.0, 30.0, 55.0],
         [255.0, 0.0, 95.0],
         [215.0, 0.0, 95.0],
         [255.0, 135.0, 0.0],
-        [255.0, 59.0, 78.0],
+        [255.0, 30.0, 55.0],
     ];
     let t = t.rem_euclid(1.0) * 4.0;
     let index = (t as usize).min(3);
