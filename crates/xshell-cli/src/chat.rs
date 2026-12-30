@@ -217,6 +217,11 @@ pub(crate) fn enter(session: &str, cwd: &str, model: &str, window: Option<usize>
     if std::env::var("XSHELL_WELCOME_BACKGROUND").map_or(true, |value| value != "terminal") {
         out.push_str(&format!("\x1b]11;{BACKGROUND}\x1b\\"));
     }
+    // The header's facts also go in the window title: always in view at
+    // the top, and no cost to the scrollback. The old title is saved and
+    // put back on exit.
+    out.push_str("\x1b[22;0t");
+    out.push_str(&title_text());
     out.push_str("\x1b[0m\x1b[2J\x1b[H");
     out.push_str(&header_text(size().0));
     out.push_str(&frame_text());
@@ -282,7 +287,9 @@ fn leave() {
     }
     WORKING.store(false, Ordering::Relaxed);
     let (_, rows) = size();
-    write_now(&format!("\x1b[r\x1b[{rows};1H\x1b[0m\x1b]111\x1b\\\n"));
+    write_now(&format!(
+        "\x1b[r\x1b[{rows};1H\x1b[0m\x1b]111\x1b\\\x1b[23;0t\n"
+    ));
 }
 
 fn write_now(text: &str) {
@@ -305,6 +312,22 @@ fn frame_text() -> String {
     out.push_str(&bars_text(columns, rows));
     out.push_str(&format!("\x1b[{};1H", rows - 3));
     out
+}
+
+/// The window title: xshell, the session, the directory and the model.
+fn title_text() -> String {
+    let bars = BARS
+        .lock()
+        .ok()
+        .and_then(|bars| bars.clone())
+        .unwrap_or_default();
+    let clean = |text: &str| -> String { text.chars().filter(|ch| !ch.is_control()).collect() };
+    format!(
+        "\x1b]2;xshell · {} · {} · {}\x1b\\",
+        clean(&bars.session),
+        clean(&bars.cwd),
+        clean(&bars.model)
+    )
 }
 
 /// The header: "xshell", where the chat is, the classification on the
@@ -372,6 +395,7 @@ pub(crate) fn before_prompt(first: bool) {
     }
     AT_LINE_START.store(true, Ordering::Relaxed);
     let mut out = String::from(RESET);
+    out.push_str(&title_text());
     out.push_str(&frame_text());
     // One blank row before the next input; a reply already ends with one,
     // so it gets two.

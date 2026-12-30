@@ -33,7 +33,9 @@ tool approvals, interactive processes and sessions are as before. The code is
   transcript's scroll region starts at the top row, because lines scrolled
   off a region that starts lower are dropped instead of kept in the
   terminal's scrollback. Everything stays in the scrollback, so the mouse
-  wheel reads back while a reply is still streaming.
+  wheel reads back while a reply is still streaming. The same facts (xshell,
+  session, directory, model) go in the window title, which is always in view;
+  the previous title is restored on exit.
 - **Transcript**, scrolling between the bars. The two left columns are a
   keep-out margin: nothing is written there except the white bar that marks
   your inputs, and anything that wraps (tool lines, results, approval prompts,
