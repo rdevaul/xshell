@@ -99,7 +99,7 @@ seconds.
 
 When the model answers, colour takes over behind a ragged, red/blue-split edge
 that pans across in 1.6 seconds, and pans back out if the model stops
-answering. The palette loops red → pink → purple → orange, drifting once every
+answering. The palette loops red → hot red (xterm 197) → crimson (161) → orange (208), drifting once every
 24 seconds. A golden spiral galaxy after Andromeda (M31) grows in behind the
 mark from the core outward, in true 3D: a thin disc of stars on two tightly
 wound arms tilted 65° from face-on, a fat bulge, a dust lane on the near side,
@@ -134,7 +134,7 @@ The screen looks the same in every terminal theme:
      150 ms and never reaches the key decoder. Without a 24-bit answer, 256
      colours are used.
 - **256 colours** (Termius, Apple Terminal): brand colours map to hand-picked
-  entries (red 203, pink 205, purple 135, orange 209), greys to the 232–255
+  entries (red 203, hot red 197, crimson 161, orange 208, gold 214), greys to the 232–255
   ramp, and the rest to the nearest cube colour.
 - **Theme.** The same query reads the terminal's background colour (OSC 11),
   for the chat screen to tell light themes from dark.

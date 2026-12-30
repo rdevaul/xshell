@@ -240,14 +240,15 @@ pub fn sgr(style: &Style, depth: Depth) -> String {
 /// Brand colours with hand-picked 256-colour entries, closer to the eye
 /// than the nearest cube colour.
 const BRAND_256: &[(Rgb, u8)] = &[
-    (Rgb(255, 59, 78), 203),   // red
-    (Rgb(255, 79, 176), 205),  // pink
-    (Rgb(224, 112, 200), 170), // model name
-    (Rgb(255, 107, 138), 204), // focus
-    (Rgb(255, 79, 143), 204),  // current prompt
-    (Rgb(168, 85, 247), 135),  // purple
-    (Rgb(255, 138, 61), 209),  // orange
-    (Rgb(80, 220, 140), 78),   // online green
+    (Rgb(255, 59, 78), 203), // red
+    (Rgb(255, 40, 84), 197), // gradient
+    (Rgb(255, 20, 90), 197), // gradient
+    (Rgb(255, 0, 95), 197),  // hot red
+    (Rgb(235, 0, 95), 161),  // gradient
+    (Rgb(215, 0, 95), 161),  // crimson
+    (Rgb(255, 135, 0), 208), // orange
+    (Rgb(255, 175, 0), 214), // gold
+    (Rgb(80, 220, 140), 78), // online green
 ];
 
 /// The nearest entry 16–255 of the 256-colour table. Entries 0–15 are the
@@ -369,7 +370,10 @@ mod tests {
     #[test]
     fn brand_and_grey_colours_map_to_their_chosen_entries() {
         assert_eq!(to_256(Rgb(255, 59, 78)), 203);
-        assert_eq!(to_256(Rgb(168, 85, 247)), 135);
+        assert_eq!(to_256(Rgb(255, 0, 95)), 197);
+        assert_eq!(to_256(Rgb(215, 0, 95)), 161);
+        assert_eq!(to_256(Rgb(255, 175, 0)), 214);
+        assert_eq!(to_256(Rgb(255, 135, 0)), 208);
         assert_eq!(to_256(Rgb(128, 128, 128)), 244);
         assert!((232..=255).contains(&to_256(Rgb(11, 11, 14))));
     }

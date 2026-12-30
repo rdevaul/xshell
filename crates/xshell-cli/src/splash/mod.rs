@@ -49,19 +49,19 @@ const TEXT: Rgb = Rgb(216, 216, 216);
 const GREY: Rgb = Rgb(140, 140, 140);
 const DIM: Rgb = Rgb(120, 120, 120);
 const KEY: Rgb = Rgb(215, 215, 215);
-const PINK: Rgb = Rgb(255, 107, 138);
-const NAME: Rgb = Rgb(224, 112, 200);
+const PINK: Rgb = Rgb(255, 0, 95);
+const NAME: Rgb = Rgb(255, 0, 95);
 const GREEN: Rgb = Rgb(80, 220, 140);
 const AMBER: Rgb = Rgb(230, 180, 80);
 const RED: Rgb = Rgb(255, 59, 78);
-/// "xshell" when connected, as in the design.
+/// "xshell" when connected: red into xterm 197 and 161.
 const GRADIENT: [Rgb; 6] = [
     Rgb(255, 59, 78),
-    Rgb(255, 67, 120),
-    Rgb(255, 75, 162),
-    Rgb(240, 79, 192),
-    Rgb(208, 82, 216),
-    Rgb(179, 84, 239),
+    Rgb(255, 40, 84),
+    Rgb(255, 20, 90),
+    Rgb(255, 0, 95),
+    Rgb(235, 0, 95),
+    Rgb(215, 0, 95),
 ];
 
 enum Event {

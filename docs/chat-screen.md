@@ -11,7 +11,7 @@ approvals, interactive processes and sessions are as before. The code is
   approval mode, audit).
 - **Help hint**, for the first ten sessions: `//help for commands; //quit or
   Ctrl-D to exit`.
-- **Prompt:** `› `, with the current input's `›` in the design's pink-red. A
+- **Prompt:** `› `, with the current input's `›` in hot red (xterm 197). A
   session that is busy is named before it (`[default agent-active] › `).
 - **Model bar**, at the start and after each agent turn:
 

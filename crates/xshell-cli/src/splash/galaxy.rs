@@ -284,12 +284,10 @@ impl Galaxy {
                     [0.0; 3],
                     1.0 - (l * 1.6).min(1.0),
                 ),
-                // The design's gold: the arms' warm tone, the bulge's paler one.
-                _ => lerp(
-                    [l * 255.0, l * 255.0 * 0.84, l * 255.0 * 0.56],
-                    [(l * 290.0).min(255.0), (l * 240.0).min(255.0), l * 160.0],
-                    w,
-                ),
+                // Gold: orange (xterm 208) in the arms, gold (214) in the
+                // bulge. Brightness scales it without washing it out.
+                _ => lerp([255.0, 135.0, 0.0], [255.0, 175.0, 0.0], w)
+                    .map(|channel| channel * (0.3 + 0.7 * l.min(1.0))),
             };
             px[i] = Some(colour);
         }

@@ -35,11 +35,12 @@ const GLYPHS: &[char] = &[
     'X', 'L', 'C', 'D', 'M', ':', '=', '+', '*', '<', '>', '|',
 ];
 
+/// Red → hot red (xterm 197) → crimson (161) → orange (208) → red.
 const PALETTE: [(f32, [f32; 3]); 5] = [
     (0.0, [255.0, 59.0, 78.0]),
-    (0.25, [255.0, 79.0, 176.0]),
-    (0.5, [168.0, 85.0, 247.0]),
-    (0.75, [255.0, 138.0, 61.0]),
+    (0.25, [255.0, 0.0, 95.0]),
+    (0.5, [215.0, 0.0, 95.0]),
+    (0.75, [255.0, 135.0, 0.0]),
     (1.0, [255.0, 59.0, 78.0]),
 ];
 
@@ -61,7 +62,7 @@ pub fn lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
-/// The brand palette, looping red → pink → purple → orange.
+/// The brand palette, looping red → hot red → crimson → orange.
 pub fn palette(t: f32) -> [f32; 3] {
     let t = t.rem_euclid(1.0);
     for pair in PALETTE.windows(2) {

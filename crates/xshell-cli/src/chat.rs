@@ -48,14 +48,14 @@ fn fg(r: u8, g: u8, b: u8, fallback: u8) -> String {
     }
 }
 
-/// The design's "xshell" gradient, with 256-colour entries.
+/// The "xshell" gradient: red into xterm 197 and 161.
 const GRADIENT: [(u8, u8, u8, u8); 6] = [
     (255, 59, 78, 203),
-    (255, 67, 120, 204),
-    (255, 75, 162, 205),
-    (240, 79, 192, 206),
-    (208, 82, 216, 171),
-    (179, 84, 239, 135),
+    (255, 40, 84, 197),
+    (255, 20, 90, 197),
+    (255, 0, 95, 197),
+    (235, 0, 95, 161),
+    (215, 0, 95, 161),
 ];
 
 fn gradient_name() -> String {
@@ -217,14 +217,14 @@ pub(crate) fn model_bar(model: &str, window: Option<usize>) -> String {
     )
 }
 
-/// The prompt as the editor shows it: the current input's `›` in the
-/// design's pink-red.
+/// The prompt as the editor shows it: the current input's `›` in hot red
+/// (xterm 197).
 pub(crate) fn highlight_prompt(prompt: &str) -> Option<String> {
     if !styled() {
         return None;
     }
     let rest = prompt.strip_prefix(PROMPT)?;
-    Some(format!("\x1b[1m{}›{RESET} {rest}", fg(255, 79, 143, 204)))
+    Some(format!("\x1b[1m{}›{RESET} {rest}", fg(255, 0, 95, 197)))
 }
 
 #[cfg(test)]
