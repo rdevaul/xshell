@@ -49,7 +49,8 @@ tool approvals, interactive processes and sessions are as before. The code is
   at its front; it turns while the model works, folds back the same way in
   800 ms when the reply lands, and leaves a gold echo of glyphs that fades
   quickly. The model, status and time sit in fixed cells and
-  never move. Then the model, its status, reply tokens per second over the last turn,
+  never move. Then the model, its status, reply tokens per second averaged
+  over the session (the running turn included as its counts arrive),
   the turn's time (counting while it runs), and a gauge of how much of the
   context window (`context_tokens`) the last request filled, from the token
   counts the provider reported. Ollama reports them on its final chunk
@@ -69,5 +70,5 @@ is not drawn either.
 
 ## Not built yet
 
-From the design: live tokens per second during a turn, and the model's
+From the design: the model's
 reasoning streamed in dim italic.
