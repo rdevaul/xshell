@@ -106,16 +106,6 @@ const GRADIENT: [(u8, u8, u8, u8); 6] = [
     (215, 0, 95, 161),
 ];
 
-fn gradient_name() -> String {
-    let mut out = String::from("\x1b[1m");
-    for (ch, (r, g, b, fallback)) in "xshell".chars().zip(GRADIENT) {
-        out.push_str(&fg(r, g, b, fallback));
-        out.push(ch);
-    }
-    out.push_str(RESET);
-    out
-}
-
 fn size() -> (usize, usize) {
     // SAFETY: `winsize` is plain data.
     let mut size: libc::winsize = unsafe { std::mem::zeroed() };
@@ -350,8 +340,8 @@ fn set_title() {
     }
 }
 
-/// The header row: "xshell", where the chat is, and the classification on
-/// the right. Pinned above the rule and the model bar.
+/// The row above the rule: where the chat is, from the margin (above
+/// "xshell" on the bottom row), and the classification on the right.
 fn header_line(columns: usize) -> String {
     let bars = BARS
         .lock()
@@ -360,21 +350,18 @@ fn header_line(columns: usize) -> String {
         .unwrap_or_default();
     let place = format!("{}  {}", bars.session, bars.cwd);
     let label = "Unclassified";
-    let used = MARGIN.len() + 6 + 3 + place.chars().count();
+    // From the margin, above "xshell".
+    let used = MARGIN.len() + place.chars().count();
+    let lead = MARGIN;
     let header = if used + label.len() + 3 <= columns {
         format!(
-            "{MARGIN}{}   {}{place}{RESET}{}{}{label}{RESET}",
-            gradient_name(),
+            "{lead}{}{place}{RESET}{}{}{label}{RESET}",
             fg(166, 166, 166, 248),
             " ".repeat(columns - used - label.len() - 2),
             fg(74, 74, 82, 239),
         )
     } else {
-        format!(
-            "{MARGIN}{}   {}{place}{RESET}",
-            gradient_name(),
-            fg(166, 166, 166, 248)
-        )
+        format!("{lead}{}{place}{RESET}", fg(166, 166, 166, 248))
     };
     clip(&header, columns)
 }
@@ -558,9 +545,7 @@ fn closing() -> bool {
         .lock()
         .ok()
         .and_then(|ended| *ended)
-        .is_some_and(|ended| {
-            ended.elapsed().as_secs_f32() < END_SPIRAL_SECONDS + END_SQUARE_SECONDS + ECHO_SECONDS
-        })
+        .is_some_and(|ended| ended.elapsed().as_secs_f32() < GLITCH_OUT_SECONDS + ECHO_SECONDS)
 }
 
 fn redraw_model_bar() {
@@ -756,8 +741,9 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
     let ended = ENDED.lock().ok().and_then(|ended| *ended);
     // Waiting for an approval: a still gold square where the dot sits,
     // under the prompt's `›`.
+    // Waiting for an approval: "xshell" in gold, still.
     let dot = if awaiting {
-        format!("{}■{RESET}{}", gold(), " ".repeat(DOT_CELLS - 1))
+        format!("\x1b[1m{}xshell{RESET}", gold())
     } else {
         dot_cells(stage(working, seconds, ended), seconds, failed)
     };
@@ -785,47 +771,40 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
     line
 }
 
-/// The column where the header's session text and the model bar's model
-/// name both start, so they line up: the margin, "xshell" and three spaces.
+/// The column where the model name starts: the margin, "xshell" and three
+/// spaces.
 const NAME_COLUMN: usize = 2 + 6 + 3;
 
-/// Cells the thinking galaxy spans, as wide as "xshell" above it; each is
-/// two half-block pixels. The
-/// dot sits in the first, under the prompt's `›`, and the galaxy opens to
-/// its right.
+/// Cells "xshell" takes on the bottom row, which the galaxy takes over
+/// while the model works; each is two half-block pixels.
 const DOT_CELLS: usize = 6;
-/// Seconds for the dot to slide right and become a square.
-const SQUARE_SECONDS: f32 = 0.25;
-/// Seconds for the galaxy to spiral out of the square (and back in).
-const SPIRAL_SECONDS: f32 = 0.9;
+/// Seconds for "xshell" to glitch into the galaxy.
+const GLITCH_IN_SECONDS: f32 = 0.6;
 /// How fast the galaxy turns.
 const GALAXY_SPEED: f32 = 1.4;
-/// How often the glyphs at the spiral's front change, per second.
+/// How often the glitch glyphs change, per second.
 const GLYPH_RATE: f32 = 9.0;
-/// The ending: spiral back in, then back to the dot, 800 ms in all.
-const END_SPIRAL_SECONDS: f32 = 0.6;
-const END_SQUARE_SECONDS: f32 = 0.2;
-/// Then a gold echo of glyphs, fading quickly.
+/// The ending: the galaxy glitches back into "xshell", 800 ms in all.
+const GLITCH_OUT_SECONDS: f32 = 0.8;
+/// Then a gold echo of glyphs over the letters, fading quickly.
 const ECHO_SECONDS: f32 = 0.45;
-/// Single-width glyphs at the spiral's front.
+/// Single-width glyphs for the glitch.
 const GLYPHS: &[char] = &[
     'ｦ', 'ｱ', 'ｲ', 'ｳ', 'ｴ', 'ｵ', 'ｶ', 'ｷ', 'ｸ', 'ｹ', 'ｺ', 'ｻ', 'ｼ', 'ｽ', 'ｾ', 'ｿ', 'ﾀ', 'ﾁ', 'ﾂ',
     'ﾃ', 'ﾄ', 'ﾅ', 'ﾆ', 'ﾇ', 'ﾈ', 'ﾉ', 'ﾊ', 'ﾋ', 'ﾌ', 'ﾍ', 'ﾎ', 'ﾏ', 'ﾐ', 'ﾑ', 'ﾒ', 'ﾓ', 'ﾔ', 'ﾕ',
     'ﾖ', 'ﾗ', 'ﾘ', 'ﾙ', 'ﾚ', 'ﾛ', 'ﾜ', 'ﾝ',
 ];
 
-/// Where the model dot's animation is.
+/// Where the bottom row's animation is.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Stage {
-    /// The dot, under the `›`.
+    /// "xshell", in the gradient (white after a failed turn).
     Ready,
-    /// Sliding right and becoming a square, 0 (dot) to 1 (square).
-    Square(f32),
-    /// The galaxy spiralling out of the square, 0 (none) to 1 (all of it).
-    Spiral(f32),
-    /// The whole galaxy, turning.
+    /// Glitching between "xshell" (0) and the galaxy (1).
+    Glitch(f32),
+    /// The galaxy, turning.
     Thinking,
-    /// After the turn, back at the dot: a gold echo of glyphs fading, 0 to 1.
+    /// After the turn, back at "xshell": a gold echo of glyphs fading, 0 to 1.
     Echo(f32),
 }
 
@@ -835,15 +814,11 @@ fn ease(x: f32) -> f32 {
 }
 
 /// The stage for a turn `seconds` old, or one that `ended` a while ago:
-/// dot → square → spiral out → thinking, then spiral in → square → dot.
+/// "xshell" glitches into the galaxy, the galaxy turns, then glitches back.
 fn stage(working: bool, seconds: f32, ended: Option<Instant>) -> Stage {
     if working {
-        if seconds < SQUARE_SECONDS {
-            return Stage::Square(seconds / SQUARE_SECONDS);
-        }
-        let spiral = seconds - SQUARE_SECONDS;
-        if spiral < SPIRAL_SECONDS {
-            return Stage::Spiral(ease(spiral / SPIRAL_SECONDS));
+        if seconds < GLITCH_IN_SECONDS {
+            return Stage::Glitch(ease(seconds / GLITCH_IN_SECONDS));
         }
         return Stage::Thinking;
     }
@@ -851,89 +826,81 @@ fn stage(working: bool, seconds: f32, ended: Option<Instant>) -> Stage {
         return Stage::Ready;
     };
     let after = ended.elapsed().as_secs_f32();
-    if after < END_SPIRAL_SECONDS {
-        return Stage::Spiral(ease(1.0 - after / END_SPIRAL_SECONDS));
+    if after < GLITCH_OUT_SECONDS {
+        return Stage::Glitch(ease(1.0 - after / GLITCH_OUT_SECONDS));
     }
-    let square = after - END_SPIRAL_SECONDS;
-    if square < END_SQUARE_SECONDS {
-        return Stage::Square(1.0 - square / END_SQUARE_SECONDS);
-    }
-    let echo = square - END_SQUARE_SECONDS;
+    let echo = after - GLITCH_OUT_SECONDS;
     if echo < ECHO_SECONDS {
         return Stage::Echo(echo / ECHO_SECONDS);
     }
     Stage::Ready
 }
 
-/// The dot's `DOT_CELLS` cells at `stage`.
+/// One letter of "xshell": the gradient, or white when the model failed.
+fn letter(index: usize, failed: bool) -> String {
+    let ch = "xshell".chars().nth(index).unwrap_or(' ');
+    if failed {
+        return format!("\x1b[1m{}{ch}{RESET}", white());
+    }
+    let (r, g, b, fallback) = GRADIENT[index.min(GRADIENT.len() - 1)];
+    format!("\x1b[1m{}{ch}{RESET}", fg(r, g, b, fallback))
+}
+
+/// A glitch glyph in a dim brand colour.
+fn glitch_glyph(cell: usize, frame: i32, brightness: f32) -> String {
+    let glyph = GLYPHS[crate::splash_hash(cell as i32 * 31, frame) as usize % GLYPHS.len()];
+    let tint = brand(0.2 + cell as f32 / 10.0).map(|channel| channel * brightness);
+    format!("{}{glyph}{RESET}", rgb_fg(to_rgb(tint)))
+}
+
+/// The bottom row's first `DOT_CELLS` cells at `stage`.
 fn dot_cells(stage: Stage, seconds: f32, failed: bool) -> String {
-    let red = (255, 59, 78);
-    let centre = DOT_CELLS / 2;
-    let mut cells: Vec<String> = vec![" ".to_owned(); DOT_CELLS];
-    match stage {
-        Stage::Ready => {
-            let colour = if failed { (85, 85, 92) } else { red };
-            cells[0] = format!("{}●{RESET}", rgb_fg(colour));
-        }
-        Stage::Square(q) => {
-            // The dot slides to the middle as it becomes a square.
-            let at = ((q * centre as f32).round() as usize).min(centre);
-            let shape = if q < 0.33 {
-                '●'
-            } else if q < 0.66 {
-                '◆'
-            } else {
-                '■'
-            };
-            cells[at] = format!("{}{shape}{RESET}", rgb_fg(red));
-        }
-        Stage::Spiral(reach) => {
+    let frame = (seconds * GLYPH_RATE) as i32;
+    let cells: Vec<String> = match stage {
+        Stage::Ready => (0..DOT_CELLS).map(|cell| letter(cell, failed)).collect(),
+        Stage::Glitch(amount) => {
+            // Each cell flips between its letter, a glyph and the galaxy,
+            // more of them galaxy as `amount` grows; glyphs show most in
+            // the middle of the change.
             let pixels = galaxy_pixels(seconds);
-            let frame = (seconds * GLYPH_RATE) as i32;
-            for (column, cell) in cells.iter_mut().enumerate() {
-                let distance = column.abs_diff(centre) as f32 / (DOT_CELLS as f32 / 2.0);
-                // The front turns a little as it grows, so it sweeps.
-                let turn = ((column as f32 * 0.37 + seconds * 0.15) % 1.0) * 0.25;
-                let shown = reach >= distance * 0.9 + turn * (1.0 - reach);
-                let near_front = distance > 0.0 && (reach - distance * 0.9).abs() < 0.25;
-                if column == centre && reach < 0.25 {
-                    *cell = format!("{}■{RESET}", rgb_fg(red));
-                } else if near_front && crate::splash_hash(column as i32 * 17, frame) % 100 < 40 {
-                    // A dim glyph at the spiral's front.
-                    let glyph = GLYPHS
-                        [crate::splash_hash(column as i32 * 31, frame) as usize % GLYPHS.len()];
-                    let tint = brand(0.2 + column as f32 / 10.0).map(|channel| channel * 0.45);
-                    *cell = format!("{}{glyph}{RESET}", rgb_fg(to_rgb(tint)));
-                } else if shown {
-                    let fade = ((reach - distance * 0.9) * 3.0 + 0.4).min(1.0);
-                    *cell = pixel_cell(pixels[0][column], pixels[1][column], fade);
-                }
-            }
-        }
-        Stage::Echo(progress) => {
-            let colour = if failed { (85, 85, 92) } else { red };
-            cells[0] = format!("{}●{RESET}", rgb_fg(colour));
-            // A few gold glyphs to the right, fading fast and a little
-            // further out each moment.
-            let fade = (1.0 - progress).powi(2);
-            let frame = (progress * 6.0) as i32;
-            for (column, cell) in cells.iter_mut().enumerate().skip(1) {
-                let roll = crate::splash_hash(column as i32 * 13 + 7, frame) % 100;
-                if roll < 55 {
-                    let glyph = GLYPHS
-                        [crate::splash_hash(column as i32 * 29, frame) as usize % GLYPHS.len()];
-                    let gold = [255.0, 175.0, 0.0].map(|channel: f32| channel * fade);
-                    *cell = format!("{}{glyph}{RESET}", rgb_fg(to_rgb(gold)));
-                }
-            }
+            let glyphs = 0.35 * (1.0 - (2.0 * amount - 1.0).abs());
+            (0..DOT_CELLS)
+                .map(|cell| {
+                    let roll =
+                        (crate::splash_hash(cell as i32 * 7 + 1, frame) % 1000) as f32 / 1000.0;
+                    if roll < amount * 0.95 {
+                        pixel_cell(pixels[0][cell], pixels[1][cell], 1.0)
+                    } else if roll < amount * 0.95 + glyphs {
+                        glitch_glyph(cell, frame, 0.7)
+                    } else {
+                        letter(cell, failed)
+                    }
+                })
+                .collect()
         }
         Stage::Thinking => {
             let pixels = galaxy_pixels(seconds);
-            for (column, cell) in cells.iter_mut().enumerate() {
-                *cell = pixel_cell(pixels[0][column], pixels[1][column], 1.0);
-            }
+            (0..DOT_CELLS)
+                .map(|cell| pixel_cell(pixels[0][cell], pixels[1][cell], 1.0))
+                .collect()
         }
-    }
+        Stage::Echo(progress) => {
+            // A few gold glyphs over the letters, fading fast.
+            let fade = (1.0 - progress).powi(2);
+            (0..DOT_CELLS)
+                .map(|cell| {
+                    let roll = crate::splash_hash(cell as i32 * 13 + 7, (progress * 6.0) as i32);
+                    if (roll % 100) as f32 / 100.0 < 0.5 * fade {
+                        let glyph = GLYPHS[roll as usize % GLYPHS.len()];
+                        let gold = [255.0, 175.0, 0.0].map(|channel: f32| channel * fade.max(0.3));
+                        format!("{}{glyph}{RESET}", rgb_fg(to_rgb(gold)))
+                    } else {
+                        letter(cell, failed)
+                    }
+                })
+                .collect()
+        }
+    };
     cells.concat()
 }
 
@@ -1431,30 +1398,24 @@ mod tests {
     }
 
     #[test]
-    fn the_dot_becomes_a_square_spirals_out_and_back() {
+    fn xshell_glitches_into_the_galaxy_and_back() {
         let plain = |text: String| -> String {
             text.split('\x1b')
                 .map(|part| part.split_once('m').map_or(part, |(_, rest)| rest))
                 .collect()
         };
-        assert_eq!(stage(true, 0.1, None), Stage::Square(0.1 / SQUARE_SECONDS));
-        assert!(matches!(
-            stage(true, SQUARE_SECONDS + 0.5, None),
-            Stage::Spiral(_)
-        ));
+        assert!(matches!(stage(true, 0.1, None), Stage::Glitch(amount) if amount < 0.5));
         assert_eq!(stage(true, 10.0, None), Stage::Thinking);
         assert_eq!(stage(false, 10.0, None), Stage::Ready);
         let just_ended = Some(Instant::now());
-        assert!(matches!(stage(false, 10.0, just_ended), Stage::Spiral(reach) if reach > 0.9));
-        // The ready dot sits in the first cell, under the prompt's `›`.
-        let ready = plain(dot_cells(Stage::Ready, 0.0, false));
-        assert_eq!(ready, "●     ");
-        // It slides right as it becomes a square.
-        assert_eq!(plain(dot_cells(Stage::Square(1.0), 0.0, false)), "   ■  ");
+        assert!(matches!(stage(false, 10.0, just_ended), Stage::Glitch(amount) if amount > 0.9));
+        assert_eq!(plain(dot_cells(Stage::Ready, 0.0, false)), "xshell");
+        // A failed endpoint turns it white.
+        assert!(dot_cells(Stage::Ready, 0.0, true).contains(&white()));
         for step in 0..40 {
             let seconds = step as f32 * 0.1;
             for stage in [
-                Stage::Spiral(step as f32 / 40.0),
+                Stage::Glitch(step as f32 / 40.0),
                 Stage::Thinking,
                 Stage::Echo(step as f32 / 40.0),
             ] {

@@ -27,14 +27,14 @@ tool approvals, interactive processes and sessions are as before. The code is
   session, set with OSC 11 and put back (OSC 111) on exit;
   `XSHELL_WELCOME_BACKGROUND=terminal` keeps the terminal's own. Text keeps the
   terminal's own colour, so its theme and effects apply.
-- **Bottom rows**, pinned: two blank rows under the input, the header ("xshell" in the brand
-  gradient, the session and working directory, the classification on the
-  right), a rule, then the model bar. The model name starts in the same column
-  as the session text above it, and gives way (ending in …) so the context
-  gauge keeps its room. The transcript scrolls above them in a region
-  that starts at the top row, so everything stays in the terminal's scrollback
-  and the mouse wheel reads back while a reply streams (a region starting lower
-  would drop the lines that scroll off it).
+- **Bottom rows**, pinned: two blank rows under the input; the session and
+  working directory from the margin, with the classification on the right; a
+  rule; then the bottom row: "xshell" in the brand gradient (white after a
+  failed turn), the model, status, speed, time and context gauge. The
+  transcript scrolls above them in a region that starts at the top row, so
+  everything stays in the terminal's scrollback and the mouse wheel reads back
+  while a reply streams (a region starting lower would drop the lines that
+  scroll off it).
 - **Window title**: `xshell · session · directory · model`, with `· thinking`
   or `· waiting` while a turn runs, kept current and only sent when it
   changes; the previous title is restored on exit. Useful with tabs.
@@ -53,21 +53,16 @@ tool approvals, interactive processes and sessions are as before. The code is
   follow the answer. Approval prompts sit in the margin, with
   "Approve" and the answers (`[y/N/q]`) in the galaxy's gold (xterm 214), and
   the answer is typed inside the margin.
-- **Model bar**, on the bottom two rows: a rule, then the model dot, directly
-  under the prompt's `›` (red when ready, grey after a failed turn). When a
-  turn starts the dot slides right and becomes a square, and a small galaxy
-  in colour pixels spirals out of it, six cells wide (as wide as "xshell" above it), with a few dim glyphs
-  at its front; it turns while the model works, folds back the same way in
-  800 ms when the reply lands, and leaves a gold echo of glyphs that fades
-  quickly. While an approval waits for an answer the status reads `waiting` and the
-  galaxy holds as a still gold square. The model, status and time sit in fixed cells and
-  never move. Then the model, its status, reply tokens per second averaged
-  over the session (the running turn included as its counts arrive),
-  the turn's time (counting while it runs), and a gauge of how much of the
-  context window (`context_tokens`) the last request filled, from the token
-  counts the provider reported, plus an estimate (four bytes to a token)
-  for the input just sent and the reply as it streams, so it moves at once. Ollama reports them on its final chunk
-  (`prompt_eval_count`, `eval_count`), which the Ollama adapter now reads.
+- **While the model works**, "xshell" on the bottom row glitches, through a
+  few glyphs, into a small colour-pixel galaxy as wide as the word, which turns
+  until the reply lands; it then glitches back in 800 ms and leaves a gold echo
+  of glyphs. While an approval waits for an answer, "xshell" is gold and still,
+  and the status reads `waiting`. The model name, status and time sit in fixed
+  cells and never move; the model name gives way (ending in …) so the context
+  gauge keeps its room. Tokens per second is averaged over the session, and the
+  gauge counts the input and the streaming reply at once, replaced by the
+  provider's count when it reports (Ollama reports it on its final chunk,
+  `prompt_eval_count` and `eval_count`, which the Ollama adapter now reads).
 - **Help hint**, for the first ten sessions: `//help for commands; //quit or
   Ctrl-D to exit`.
 - `//status` reports everything the old start-up block printed (configuration,
