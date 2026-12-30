@@ -245,11 +245,12 @@ fn watch_size() {
 }
 
 /// After a resize the terminal has reflowed the screen: the transcript and
-/// the line being typed stay where it put them, and the old bar's rows
-/// (wrapped onto more rows if the window narrowed) sit at the bottom. Those
-/// rows are cleared, and the scroll region and the bar drawn for the new
-/// size; the cursor goes back where it was.
-fn redraw_after_resize((old_columns, _): (usize, usize), (columns, rows): (usize, usize)) {
+/// the line being typed stay where it put them. The old bar's rows (wrapped
+/// onto more rows if the window narrowed) sit at the bottom, or where they
+/// were if the window grew taller. Those rows are cleared, and the scroll
+/// region and the bar drawn for the new size; the cursor goes back where it
+/// was.
+fn redraw_after_resize((old_columns, old_rows): (usize, usize), (columns, rows): (usize, usize)) {
     if rows < 8 {
         return;
     }
@@ -260,12 +261,22 @@ fn redraw_after_resize((old_columns, _): (usize, usize), (columns, rows): (usize
         .div_ceil(columns.max(1))
         .max(1);
     let stale = (2 + 3 * per_line).min(rows - 1);
+    // The terminal has one saved-cursor slot: save once here, draw without
+    // saving again, restore at the end, so the line being typed stays put.
     let mut out = String::from("\x1b7\x1b[0m\x1b[r");
     for row in rows + 1 - stale..=rows {
         out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
     }
+    // A window made taller keeps the old bars where they were.
+    if rows > old_rows && old_rows >= 8 {
+        for row in old_rows - 4..=old_rows {
+            if row < rows - 4 {
+                out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
+            }
+        }
+    }
     out.push_str(&format!("\x1b[1;{}r", rows - 5));
-    out.push_str(&bars_text(columns, rows));
+    out.push_str(&bars_body(columns, rows));
     out.push_str("\x1b8");
     write_now(&out);
 }
@@ -369,6 +380,12 @@ fn header_line(columns: usize) -> String {
 /// The bottom five rows: two blank rows under the input, the header, a
 /// rule, and the model bar.
 fn bars_text(columns: usize, rows: usize) -> String {
+    format!("\x1b7{}\x1b8", bars_body(columns, rows))
+}
+
+/// The bottom rows, drawn at their places; the cursor is left on the
+/// bottom row. `bars_text` saves and restores the cursor around it.
+fn bars_body(columns: usize, rows: usize) -> String {
     let bars = BARS
         .lock()
         .ok()
@@ -376,7 +393,7 @@ fn bars_text(columns: usize, rows: usize) -> String {
         .unwrap_or_default();
     let rule = format!("{}{}{RESET}", rule_colour(), "─".repeat(columns));
     format!(
-        "\x1b7\x1b[{};1H\x1b[2K\x1b[{};1H\x1b[2K\x1b[{};1H{}\x1b[K\x1b[{};1H\x1b[2K{}\x1b[{rows};1H{}\x1b[K\x1b8",
+        "\x1b[{};1H\x1b[2K\x1b[{};1H\x1b[2K\x1b[{};1H{}\x1b[K\x1b[{};1H\x1b[2K{}\x1b[{rows};1H{}\x1b[K",
         rows - 4,
         rows - 3,
         rows - 2,
@@ -711,9 +728,9 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
         _ => (0, short(used)),
     };
     // The model name gives way (ending in …) so the gauge keeps its room.
-    let right_width = 12 + 1 + 11;
+    let right_width = 12 + 1 + 10;
     let fixed = NAME_COLUMN + 2 + 9 + 1 + 10 + 1 + 6;
-    let room = columns.saturating_sub(fixed + right_width + 3).clamp(8, 24);
+    let room = columns.saturating_sub(fixed + right_width + 3).clamp(8, 48);
     let model: String = if bars.model.chars().count() > room {
         let mut cut: String = bars.model.chars().take(room - 1).collect();
         cut.push('…');
@@ -725,7 +742,7 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
     let gap = columns.saturating_sub(left_width + right_width + 2);
     if !styled() {
         return format!(
-            "* {model}  {} {} {:>6}{}{}{} {numbers:>11}",
+            "* {model}  {} {} {:>6}{}{}{} {numbers:>10}",
             cell(status, 9),
             cell(&speed, 10),
             time,
@@ -760,7 +777,7 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
     if gap > 0 {
         line.push_str(&" ".repeat(gap));
         line.push_str(&format!(
-            "{}{}{}{}{RESET} {}{numbers:>11}{RESET}",
+            "{}{}{}{}{RESET} {}{numbers:>10}{RESET}",
             text(),
             "━".repeat(full),
             fg(58, 58, 66, 237),
