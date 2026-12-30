@@ -908,9 +908,8 @@ fn draw_art(frame: &mut Frame, top: isize, mark: &mut Mark, galaxy: &galaxy::Gal
     };
     let galaxy_px = px.clone();
     // A drop shadow down and to the left of the mark, in two steps: over
-    // the galaxy the stars darken toward a deep gold, over bare sky a dark
-    // gold shows (black would not show on the near-black background). The
-    // outer step is fainter. Only the letter casts it, not the static.
+    // the galaxy the stars darken toward a deep gold; bare sky is left as
+    // it is. The outer step is fainter. Only the letter casts it.
     let casts =
         |x: usize, y: usize| drawn.px[y * logo::W + x].is_some_and(|p| p[0] + p[1] + p[2] > 150.0);
     // Where the mark's pixel (x, y) lands moved `dx` left and `dy` down, in
@@ -924,10 +923,7 @@ fn draw_art(frame: &mut Frame, top: isize, mark: &mut Mark, galaxy: &galaxy::Gal
             ax >= mark_x && ax - mark_x < logo::W && drawn.px[sy * logo::W + ax - mark_x].is_some();
         (!covered).then_some(sy * art_width + ax)
     };
-    for (step, behind_keep, sky) in [
-        (2usize, 0.5f32, [34.0f32, 23.0, 2.0]),
-        (1, 0.22, [58.0, 38.0, 4.0]),
-    ] {
+    for (step, behind_keep) in [(2usize, 0.5f32), (1, 0.22)] {
         for y in 0..logo::H {
             for x in 0..logo::W {
                 if !casts(x, y) {
@@ -936,13 +932,16 @@ fn draw_art(frame: &mut Frame, top: isize, mark: &mut Mark, galaxy: &galaxy::Gal
                 let Some(at) = shadow_at(x, y, step, step) else {
                     continue;
                 };
-                px[at] = Some(match px[at] {
-                    Some(behind) => {
-                        let dark = behind.map(|channel| channel * behind_keep);
-                        logo::lerp(dark, [90.0, 58.0, 0.0].map(|c| c * behind_keep), 0.35)
-                    }
-                    None => sky,
-                });
+                // Only stars behind the mark darken: nothing is drawn on
+                // bare sky, where shadow pixels read as trails.
+                if let Some(behind) = px[at] {
+                    let dark = behind.map(|channel| channel * behind_keep);
+                    px[at] = Some(logo::lerp(
+                        dark,
+                        [90.0, 58.0, 0.0].map(|c| c * behind_keep),
+                        0.35,
+                    ));
+                }
             }
         }
     }
@@ -958,6 +957,10 @@ fn draw_art(frame: &mut Frame, top: isize, mark: &mut Mark, galaxy: &galaxy::Gal
                 let Some(at) = shadow_at(x, y, 3, 2) else {
                     continue;
                 };
+                // Over stars only: on bare sky they would trail the letter.
+                if px[at].is_none() {
+                    continue;
+                }
                 let roll = logo::hash(x as i32 * 7 + 3, y as i32 * 11 + 5, frame);
                 if roll % 1000 < 35 {
                     let hue = ((roll >> 10) % 360) as f32 / 360.0 + mark.now() / 10.0;

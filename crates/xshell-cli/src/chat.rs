@@ -160,6 +160,8 @@ impl TurnStats {
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static WORKING: AtomicBool = AtomicBool::new(false);
+/// An approval is waiting for the person: the model is not working.
+static AWAITING: AtomicBool = AtomicBool::new(false);
 /// The output just printed already ends with a blank line.
 static SPACED: AtomicBool = AtomicBool::new(false);
 static BARS: Mutex<Option<Bars>> = Mutex::new(None);
@@ -424,8 +426,18 @@ fn input_lines(line: &str, columns: usize) -> String {
 
 /// Text that starts in the margin, wrapped so every continuation row starts
 /// in the margin too: nothing reaches the keep-out columns on the left.
+#[cfg(test)]
 fn hang(text: &str, columns: usize) -> String {
-    let limit = columns.max(MARGIN.len() + 10);
+    hang_at(text, columns, MARGIN)
+}
+
+/// Tool requests, approvals and results sit one column further in than
+/// replies.
+const TOOL_INDENT: &str = "   ";
+
+/// As `hang`, with continuation rows starting at `indent`.
+fn hang_at(text: &str, columns: usize, indent: &str) -> String {
+    let limit = columns.max(indent.len() + 10);
     let mut out = String::with_capacity(text.len() + 16);
     let mut column = 0;
     let mut chars = text.chars().peekable();
@@ -450,8 +462,8 @@ fn hang(text: &str, columns: usize) -> String {
         }
         if column >= limit {
             out.push('\n');
-            out.push_str(MARGIN);
-            column = MARGIN.len();
+            out.push_str(indent);
+            column = indent.len();
         }
         out.push(ch);
         column += 1;
@@ -543,6 +555,7 @@ pub(crate) fn record_text(bytes: usize) {
 
 /// The agent turn ended.
 pub(crate) fn turn_finished(failed: bool) {
+    AWAITING.store(false, Ordering::Relaxed);
     if let Ok(mut ended) = ENDED.lock() {
         *ended = Some(Instant::now());
     }
@@ -618,7 +631,10 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
     let stats = STATS.lock().ok().and_then(|stats| stats.clone());
     let working = WORKING.load(Ordering::Relaxed);
     let failed = !working && stats.as_ref().is_some_and(|stats| stats.failed);
-    let status = if working {
+    let awaiting = working && AWAITING.load(Ordering::Relaxed);
+    let status = if awaiting {
+        "waiting"
+    } else if working {
         "thinking"
     } else if failed {
         "error"
@@ -681,7 +697,12 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
         .and_then(|stats| stats.started)
         .map_or(0.0, |started| started.elapsed().as_secs_f32());
     let ended = ENDED.lock().ok().and_then(|ended| *ended);
-    let dot = dot_cells(stage(working, seconds, ended), seconds, failed);
+    // Waiting for an approval: the galaxy holds as a still gold square.
+    let dot = if awaiting {
+        format!("  {}■{RESET} ", gold())
+    } else {
+        dot_cells(stage(working, seconds, ended), seconds, failed)
+    };
     let mut line = format!(
         "{MARGIN}{dot} {}{model}{RESET}  {}{}{RESET} {}{}{RESET} {}{time:>6}{RESET}",
         white(),
@@ -1002,12 +1023,13 @@ pub(crate) fn tool_request(tag: &str, summary: &str) -> String {
         Some(command) => format!("{}$ {RESET}{}{command}", tool_gold(), grey()),
         None => format!("{}{summary}", grey()),
     };
-    hang(
+    hang_at(
         &format!(
-            "{MARGIN}{}{tag}agent requests: {RESET}{summary}{RESET}",
+            "{TOOL_INDENT}{}{tag}agent requests: {RESET}{summary}{RESET}",
             grey()
         ),
         size().0,
+        TOOL_INDENT,
     )
 }
 
@@ -1018,22 +1040,25 @@ pub(crate) fn approval_prompt(summary: &str, why: &str, answers: &str) -> String
         return format!("Approve `{summary}`{why}? {answers} ");
     }
     let columns = size().0;
+    // The model waits for the answer; the bar says so.
+    AWAITING.store(true, Ordering::Relaxed);
     // A blank row between the request and the question.
     let mut prompt = String::from("\n");
-    prompt += &hang(
+    prompt += &hang_at(
         &format!(
-            "{MARGIN}\x1b[1m{}Approve{RESET} `{summary}`{why}? \x1b[1m{}{answers}{RESET} ",
+            "{TOOL_INDENT}\x1b[1m{}Approve{RESET} `{summary}`{why}? \x1b[1m{}{answers}{RESET} ",
             gold(),
             gold()
         ),
         columns,
+        TOOL_INDENT,
     );
     // Leave room on the last row for the answer, so it is typed inside the
     // margin rather than wrapping to the far left.
     let last_row: usize = prompt.rsplit('\n').next().map_or(0, visible_width);
     if last_row + 4 > columns {
         prompt.push('\n');
-        prompt.push_str(MARGIN);
+        prompt.push_str(TOOL_INDENT);
     }
     prompt
 }
@@ -1086,6 +1111,7 @@ fn visible_width(text: &str) -> usize {
 
 /// An approval was answered: two blank rows under it.
 pub(crate) fn after_approval() {
+    AWAITING.store(false, Ordering::Relaxed);
     if active() {
         write_now("\n\n");
     }
@@ -1100,7 +1126,11 @@ pub(crate) fn tool_result(formatted: &str) -> String {
     // One grey for the label and the output.
     for line in formatted.lines() {
         let colour = grey();
-        out.push_str(&hang(&format!("{MARGIN}{colour}{line}{RESET}\n"), size().0));
+        out.push_str(&hang_at(
+            &format!("{TOOL_INDENT}{colour}{line}{RESET}\n"),
+            size().0,
+            TOOL_INDENT,
+        ));
     }
     out
 }

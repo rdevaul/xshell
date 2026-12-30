@@ -43,8 +43,9 @@ tool approvals, interactive processes and sessions are as before. The code is
   down the left edge. The input being typed has a hot-red `›`, and a leading
   `$` turns gold in its place as it is typed. Replies are plain text in the
   terminal's own colour, with the Markdown renderer's colours removed (bold
-  and italic stay), wrapped inside the margin. Tool requests and results are
-  one grey, the command's `$` in gold. A blank row separates a tool request from its approval prompt, and two
+  and italic stay), wrapped inside the margin. Tool requests, approvals and results
+  sit one column further in than replies, in one grey, the command's `$` in
+  gold. A blank row separates a tool request from its approval prompt, and two
   follow the answer. Approval prompts sit in the margin, with
   "Approve" and the answers (`[y/N/q]`) in the galaxy's gold (xterm 214), and
   the answer is typed inside the margin.
@@ -54,7 +55,8 @@ tool approvals, interactive processes and sessions are as before. The code is
   in colour pixels spirals out of it, four cells wide, with a few dim glyphs
   at its front; it turns while the model works, folds back the same way in
   800 ms when the reply lands, and leaves a gold echo of glyphs that fades
-  quickly. The model, status and time sit in fixed cells and
+  quickly. While an approval waits for an answer the status reads `waiting` and the
+  galaxy holds as a still gold square. The model, status and time sit in fixed cells and
   never move. Then the model, its status, reply tokens per second averaged
   over the session (the running turn included as its counts arrive),
   the turn's time (counting while it runs), and a gauge of how much of the
