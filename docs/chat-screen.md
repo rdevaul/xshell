@@ -36,10 +36,13 @@ tool approvals, interactive processes and sessions are as before. The code is
   with the Markdown renderer's colours removed (its bold and italic stay), and
   wrap two columns narrower. Tool requests are dim with the command's `$` in
   gold; tool results grey.
-- **Model bar**, on the bottom two rows: a rule, then the model dot (red when
-  ready, grey after a failed turn; while the model works, a tiny spiral galaxy
-  two braille cells wide turning in the brand colours, glitching red or blue
-  now and then), the model, its status, reply tokens per second over the last turn,
+- **Model bar**, on the bottom two rows: a rule, then the model dot, directly
+  under the prompt's `›` (red when ready, grey after a failed turn). When a
+  turn starts the dot slides right and becomes a square, and a small galaxy
+  in colour pixels spirals out of it, five cells wide, with a few dim glyphs
+  at its front; it turns while the model works and folds back the same way
+  when the reply lands. The model, status and time sit in fixed cells and
+  never move. Then the model, its status, reply tokens per second over the last turn,
   the turn's time (counting while it runs), and a gauge of how much of the
   context window (`context_tokens`) the last request filled, from the token
   counts the provider reported. Ollama reports them on its final chunk

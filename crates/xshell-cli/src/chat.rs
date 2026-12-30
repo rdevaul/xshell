@@ -146,6 +146,10 @@ static WORKING: AtomicBool = AtomicBool::new(false);
 static SPACED: AtomicBool = AtomicBool::new(false);
 static BARS: Mutex<Option<Bars>> = Mutex::new(None);
 static STATS: Mutex<Option<TurnStats>> = Mutex::new(None);
+/// When the last turn ended, for the dot's closing animation.
+static ENDED: Mutex<Option<Instant>> = Mutex::new(None);
+/// Whether the model bar's animation thread is running.
+static TICKING: AtomicBool = AtomicBool::new(false);
 
 /// Whether the full-screen frame is drawn.
 pub(crate) fn active() -> bool {
@@ -250,7 +254,7 @@ fn bars_text(columns: usize, rows: usize) -> String {
         )
     };
     format!(
-        "\x1b7\x1b[1;1H\x1b[2K{header}\x1b[2;1H\x1b[2K{rule}\x1b[{};1H\x1b[2K{rule}\x1b[{rows};1H\x1b[2K{}\x1b8",
+        "\x1b7\x1b[1;1H\x1b[2K{header}\x1b[2;1H\x1b[2K{rule}\x1b[{};1H\x1b[2K{rule}\x1b[{rows};1H{}\x1b[K\x1b8",
         rows - 1,
         model_bar_line(&bars, columns),
     )
@@ -303,13 +307,32 @@ pub(crate) fn turn_started() {
     if !active() {
         return;
     }
+    if let Ok(mut ended) = ENDED.lock() {
+        *ended = None;
+    }
     WORKING.store(true, Ordering::Relaxed);
-    std::thread::spawn(|| {
-        while WORKING.load(Ordering::Relaxed) && active() {
-            redraw_model_bar();
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    });
+    if !TICKING.swap(true, Ordering::Relaxed) {
+        std::thread::spawn(|| {
+            // Through the turn, and the dot's closing animation after it.
+            while active() && (WORKING.load(Ordering::Relaxed) || closing()) {
+                redraw_model_bar();
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            TICKING.store(false, Ordering::Relaxed);
+            if active() {
+                redraw_model_bar();
+            }
+        });
+    }
+}
+
+/// Whether the dot is still folding back after the turn ended.
+fn closing() -> bool {
+    ENDED
+        .lock()
+        .ok()
+        .and_then(|ended| *ended)
+        .is_some_and(|ended| ended.elapsed().as_secs_f32() < SPIRAL_SECONDS + SQUARE_SECONDS)
 }
 
 fn redraw_model_bar() {
@@ -323,7 +346,8 @@ fn redraw_model_bar() {
         .and_then(|bars| bars.clone())
         .unwrap_or_default();
     write_now(&format!(
-        "\x1b7\x1b[{rows};1H\x1b[2K{}\x1b8",
+        // Overwritten in place, then the rest of the row cleared: no flicker.
+        "\x1b7\x1b[{rows};1H{}\x1b[K\x1b8",
         model_bar_line(&bars, columns)
     ));
 }
@@ -340,6 +364,9 @@ pub(crate) fn record_usage(usage: &xshell_core::TokenUsage) {
 
 /// The agent turn ended.
 pub(crate) fn turn_finished(failed: bool) {
+    if let Ok(mut ended) = ENDED.lock() {
+        *ended = Some(Instant::now());
+    }
     WORKING.store(false, Ordering::Relaxed);
     // A reply ends with its own blank line.
     SPACED.store(true, Ordering::Relaxed);
@@ -461,18 +488,12 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
             "─".repeat(12 - full)
         );
     }
-    let dot = if failed {
-        format!("  {}●{RESET}  ", fg(85, 85, 92, 240))
-    } else if working {
-        thinking_dot(
-            stats
-                .as_ref()
-                .and_then(|stats| stats.started)
-                .map_or(0.0, |started| started.elapsed().as_secs_f32()),
-        )
-    } else {
-        format!("  {}●{RESET}  ", fg(255, 59, 78, 203))
-    };
+    let seconds = stats
+        .as_ref()
+        .and_then(|stats| stats.started)
+        .map_or(0.0, |started| started.elapsed().as_secs_f32());
+    let ended = ENDED.lock().ok().and_then(|ended| *ended);
+    let dot = dot_cells(stage(working, seconds, ended), seconds, failed);
     let mut line = format!(
         "{MARGIN}{dot} {}{model}{RESET}  {}{}{RESET} {}{}{RESET} {}{time:>6}{RESET}",
         white(),
@@ -496,15 +517,146 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
     line
 }
 
-/// Cells the thinking galaxy spans; each is two half-block pixels.
+/// Cells the thinking galaxy spans; each is two half-block pixels. The
+/// dot sits in the first, under the prompt's `›`, and the galaxy opens to
+/// its right.
 const DOT_CELLS: usize = 5;
+/// Seconds for the dot to slide right and become a square.
+const SQUARE_SECONDS: f32 = 0.35;
+/// Seconds for the galaxy to spiral out of the square (and back in).
+const SPIRAL_SECONDS: f32 = 1.2;
+/// How fast the galaxy turns.
+const GALAXY_SPEED: f32 = 1.0;
+/// How often the glyphs at the spiral's front change, per second.
+const GLYPH_RATE: f32 = 7.0;
+/// Single-width glyphs at the spiral's front.
+const GLYPHS: &[char] = &[
+    'ｦ', 'ｱ', 'ｲ', 'ｳ', 'ｴ', 'ｵ', 'ｶ', 'ｷ', 'ｸ', 'ｹ', 'ｺ', 'ｻ', 'ｼ', 'ｽ', 'ｾ', 'ｿ', 'ﾀ', 'ﾁ', 'ﾂ',
+    'ﾃ', 'ﾄ', 'ﾅ', 'ﾆ', 'ﾇ', 'ﾈ', 'ﾉ', 'ﾊ', 'ﾋ', 'ﾌ', 'ﾍ', 'ﾎ', 'ﾏ', 'ﾐ', 'ﾑ', 'ﾒ', 'ﾓ', 'ﾔ', 'ﾕ',
+    'ﾖ', 'ﾗ', 'ﾘ', 'ﾙ', 'ﾚ', 'ﾛ', 'ﾜ', 'ﾝ',
+];
 
-/// The thinking dot: a small tilted two-armed spiral turning while the
-/// model works, in colour pixels (half blocks), two pixels high and
-/// `DOT_CELLS` wide. Each star takes its own brand colour and fades
+/// Where the model dot's animation is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stage {
+    /// The dot, under the `›`.
+    Ready,
+    /// Sliding right and becoming a square, 0 (dot) to 1 (square).
+    Square(f32),
+    /// The galaxy spiralling out of the square, 0 (none) to 1 (all of it).
+    Spiral(f32),
+    /// The whole galaxy, turning.
+    Thinking,
+}
+
+fn ease(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// The stage for a turn `seconds` old, or one that `ended` a while ago:
+/// dot → square → spiral out → thinking, then spiral in → square → dot.
+fn stage(working: bool, seconds: f32, ended: Option<Instant>) -> Stage {
+    if working {
+        if seconds < SQUARE_SECONDS {
+            return Stage::Square(seconds / SQUARE_SECONDS);
+        }
+        let spiral = seconds - SQUARE_SECONDS;
+        if spiral < SPIRAL_SECONDS {
+            return Stage::Spiral(ease(spiral / SPIRAL_SECONDS));
+        }
+        return Stage::Thinking;
+    }
+    let Some(ended) = ended else {
+        return Stage::Ready;
+    };
+    let after = ended.elapsed().as_secs_f32();
+    if after < SPIRAL_SECONDS {
+        return Stage::Spiral(ease(1.0 - after / SPIRAL_SECONDS));
+    }
+    let square = after - SPIRAL_SECONDS;
+    if square < SQUARE_SECONDS {
+        return Stage::Square(1.0 - square / SQUARE_SECONDS);
+    }
+    Stage::Ready
+}
+
+/// The dot's `DOT_CELLS` cells at `stage`.
+fn dot_cells(stage: Stage, seconds: f32, failed: bool) -> String {
+    let red = (255, 59, 78);
+    let centre = DOT_CELLS / 2;
+    let mut cells: Vec<String> = vec![" ".to_owned(); DOT_CELLS];
+    match stage {
+        Stage::Ready => {
+            let colour = if failed { (85, 85, 92) } else { red };
+            cells[0] = format!("{}●{RESET}", rgb_fg(colour));
+        }
+        Stage::Square(q) => {
+            // The dot slides to the middle as it becomes a square.
+            let at = ((q * centre as f32).round() as usize).min(centre);
+            let shape = if q < 0.33 {
+                '●'
+            } else if q < 0.66 {
+                '◆'
+            } else {
+                '■'
+            };
+            cells[at] = format!("{}{shape}{RESET}", rgb_fg(red));
+        }
+        Stage::Spiral(reach) => {
+            let pixels = galaxy_pixels(seconds);
+            let frame = (seconds * GLYPH_RATE) as i32;
+            for (column, cell) in cells.iter_mut().enumerate() {
+                let distance = column.abs_diff(centre) as f32 / (DOT_CELLS as f32 / 2.0);
+                // The front turns a little as it grows, so it sweeps.
+                let turn = ((column as f32 * 0.37 + seconds * 0.15) % 1.0) * 0.25;
+                let shown = reach >= distance * 0.9 + turn * (1.0 - reach);
+                let near_front = distance > 0.0 && (reach - distance * 0.9).abs() < 0.25;
+                if column == centre && reach < 0.25 {
+                    *cell = format!("{}■{RESET}", rgb_fg(red));
+                } else if near_front && crate::splash_hash(column as i32 * 17, frame) % 100 < 40 {
+                    // A dim glyph at the spiral's front.
+                    let glyph = GLYPHS
+                        [crate::splash_hash(column as i32 * 31, frame) as usize % GLYPHS.len()];
+                    let tint = brand(0.2 + column as f32 / 10.0).map(|channel| channel * 0.45);
+                    *cell = format!("{}{glyph}{RESET}", rgb_fg(to_rgb(tint)));
+                } else if shown {
+                    let fade = ((reach - distance * 0.9) * 3.0 + 0.4).min(1.0);
+                    *cell = pixel_cell(pixels[0][column], pixels[1][column], fade);
+                }
+            }
+        }
+        Stage::Thinking => {
+            let pixels = galaxy_pixels(seconds);
+            for (column, cell) in cells.iter_mut().enumerate() {
+                *cell = pixel_cell(pixels[0][column], pixels[1][column], 1.0);
+            }
+        }
+    }
+    cells.concat()
+}
+
+fn to_rgb(colour: [f32; 3]) -> (u8, u8, u8) {
+    let to = |channel: f32| channel.round().clamp(0.0, 255.0) as u8;
+    (to(colour[0]), to(colour[1]), to(colour[2]))
+}
+
+/// One cell of two half-block pixels, dimmed by `fade`.
+fn pixel_cell(top: Option<[f32; 3]>, bottom: Option<[f32; 3]>, fade: f32) -> String {
+    let dim = |pixel: Option<[f32; 3]>| pixel.map(|colour| to_rgb(colour.map(|c| c * fade)));
+    match (dim(top), dim(bottom)) {
+        (Some(top), Some(bottom)) => format!("{}{}▀{RESET}", rgb_fg(top), rgb_bg(bottom)),
+        (Some(top), None) => format!("{}▀{RESET}", rgb_fg(top)),
+        (None, Some(bottom)) => format!("{}▄{RESET}", rgb_fg(bottom)),
+        (None, None) => " ".to_owned(),
+    }
+}
+
+/// The galaxy's pixels: a small tilted two-armed spiral, two pixels high
+/// and `DOT_CELLS` wide. Each star takes its own brand colour and fades
 /// toward the rim; each frame a few stars drop out, or slip a pixel and
 /// split red or blue, after the design's speckled galaxy.
-fn thinking_dot(seconds: f32) -> String {
+fn galaxy_pixels(seconds: f32) -> [[Option<[f32; 3]>; DOT_CELLS]; 2] {
     const COLUMNS: usize = DOT_CELLS;
     const ROWS: usize = 2;
     // The design's stars.
@@ -537,7 +689,7 @@ fn thinking_dot(seconds: f32) -> String {
         1.0,
         super_lerp([255.0, 59.0, 78.0], [255.0, 210.0, 220.0], 0.4),
     );
-    let angle = seconds * 2.4;
+    let angle = seconds * GALAXY_SPEED;
     for i in 0..46i32 {
         let r = 0.15 + next().powf(0.9) * 0.85;
         let theta = (i % 2) as f32 * std::f32::consts::PI + r * 4.6 + (next() - 0.5) * 0.7;
@@ -572,24 +724,16 @@ fn thinking_dot(seconds: f32) -> String {
             rgb,
         );
     }
-    let pixel = |at: usize| -> Option<(u8, u8, u8)> {
-        (light[at] > 0.2).then(|| {
-            let to = |channel: f32| (channel / light[at]).round().clamp(0.0, 255.0) as u8;
-            (to(colour[at][0]), to(colour[at][1]), to(colour[at][2]))
-        })
-    };
-    let mut out = String::new();
-    for column in 0..COLUMNS {
-        match (pixel(column), pixel(COLUMNS + column)) {
-            (Some(top), Some(bottom)) => {
-                out.push_str(&format!("{}{}▀{RESET}", rgb_fg(top), rgb_bg(bottom)));
+    let mut pixels = [[None; DOT_CELLS]; 2];
+    for (row, line) in pixels.iter_mut().enumerate() {
+        for (column, pixel) in line.iter_mut().enumerate() {
+            let at = row * COLUMNS + column;
+            if light[at] > 0.2 {
+                *pixel = Some(colour[at].map(|channel| channel / light[at]));
             }
-            (Some(top), None) => out.push_str(&format!("{}▀{RESET}", rgb_fg(top))),
-            (None, Some(bottom)) => out.push_str(&format!("{}▄{RESET}", rgb_fg(bottom))),
-            (None, None) => out.push(' '),
         }
     }
-    out
+    pixels
 }
 
 /// Any colour as a foreground, 24-bit or the nearest 256-colour entry.
@@ -838,19 +982,38 @@ mod tests {
     }
 
     #[test]
-    fn the_thinking_dot_is_a_turning_pixel_galaxy() {
-        let plain = |seconds: f32| -> String {
-            thinking_dot(seconds)
-                .split('\x1b')
+    fn the_dot_becomes_a_square_spirals_out_and_back() {
+        let plain = |text: String| -> String {
+            text.split('\x1b')
                 .map(|part| part.split_once('m').map_or(part, |(_, rest)| rest))
                 .collect()
         };
-        for step in 0..60 {
-            let shown = plain(step as f32 * 0.1);
-            assert_eq!(shown.chars().count(), DOT_CELLS, "{shown:?}");
-            assert!(shown.chars().any(|ch| ch == '▀' || ch == '▄'), "{shown:?}");
+        assert_eq!(stage(true, 0.1, None), Stage::Square(0.1 / SQUARE_SECONDS));
+        assert!(matches!(
+            stage(true, SQUARE_SECONDS + 0.5, None),
+            Stage::Spiral(_)
+        ));
+        assert_eq!(stage(true, 10.0, None), Stage::Thinking);
+        assert_eq!(stage(false, 10.0, None), Stage::Ready);
+        let just_ended = Some(Instant::now());
+        assert!(matches!(stage(false, 10.0, just_ended), Stage::Spiral(reach) if reach > 0.9));
+        // The ready dot sits in the first cell, under the prompt's `›`.
+        let ready = plain(dot_cells(Stage::Ready, 0.0, false));
+        assert_eq!(ready, "●    ");
+        // It slides right as it becomes a square.
+        assert_eq!(plain(dot_cells(Stage::Square(1.0), 0.0, false)), "  ■  ");
+        for step in 0..40 {
+            let seconds = step as f32 * 0.1;
+            for stage in [Stage::Spiral(step as f32 / 40.0), Stage::Thinking] {
+                let shown = plain(dot_cells(stage, seconds, false));
+                assert_eq!(shown.chars().count(), DOT_CELLS, "{shown:?}");
+            }
         }
-        assert_ne!(thinking_dot(2.0), thinking_dot(2.5), "it turns");
+        assert_ne!(
+            dot_cells(Stage::Thinking, 2.0, false),
+            dot_cells(Stage::Thinking, 2.6, false),
+            "it turns"
+        );
     }
 
     #[test]
