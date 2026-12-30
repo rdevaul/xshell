@@ -757,7 +757,7 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
     // Waiting for an approval: a still gold square where the dot sits,
     // under the prompt's `›`.
     let dot = if awaiting {
-        format!("{}■{RESET}   ", gold())
+        format!("{}■{RESET}{}", gold(), " ".repeat(DOT_CELLS - 1))
     } else {
         dot_cells(stage(working, seconds, ended), seconds, failed)
     };
@@ -789,10 +789,11 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
 /// name both start, so they line up: the margin, "xshell" and three spaces.
 const NAME_COLUMN: usize = 2 + 6 + 3;
 
-/// Cells the thinking galaxy spans; each is two half-block pixels. The
+/// Cells the thinking galaxy spans, as wide as "xshell" above it; each is
+/// two half-block pixels. The
 /// dot sits in the first, under the prompt's `›`, and the galaxy opens to
 /// its right.
-const DOT_CELLS: usize = 4;
+const DOT_CELLS: usize = 6;
 /// Seconds for the dot to slide right and become a square.
 const SQUARE_SECONDS: f32 = 0.25;
 /// Seconds for the galaxy to spiral out of the square (and back in).
@@ -1447,9 +1448,9 @@ mod tests {
         assert!(matches!(stage(false, 10.0, just_ended), Stage::Spiral(reach) if reach > 0.9));
         // The ready dot sits in the first cell, under the prompt's `›`.
         let ready = plain(dot_cells(Stage::Ready, 0.0, false));
-        assert_eq!(ready, "●   ");
+        assert_eq!(ready, "●     ");
         // It slides right as it becomes a square.
-        assert_eq!(plain(dot_cells(Stage::Square(1.0), 0.0, false)), "  ■ ");
+        assert_eq!(plain(dot_cells(Stage::Square(1.0), 0.0, false)), "   ■  ");
         for step in 0..40 {
             let seconds = step as f32 * 0.1;
             for stage in [

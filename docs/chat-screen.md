@@ -56,7 +56,7 @@ tool approvals, interactive processes and sessions are as before. The code is
 - **Model bar**, on the bottom two rows: a rule, then the model dot, directly
   under the prompt's `›` (red when ready, grey after a failed turn). When a
   turn starts the dot slides right and becomes a square, and a small galaxy
-  in colour pixels spirals out of it, four cells wide, with a few dim glyphs
+  in colour pixels spirals out of it, six cells wide (as wide as "xshell" above it), with a few dim glyphs
   at its front; it turns while the model works, folds back the same way in
   800 ms when the reply lands, and leaves a gold echo of glyphs that fades
   quickly. While an approval waits for an answer the status reads `waiting` and the
