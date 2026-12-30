@@ -646,9 +646,26 @@ pub fn controller_size() -> Option<PtySize> {
         .flatten()
 }
 
+/// Columns kept clear on each side of a command's output, for a controller
+/// that draws a margin around its transcript. A program that switches to the
+/// alternate screen (an editor, a pager, `top`) gets the whole terminal
+/// until it switches back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Inset {
+    pub left: u16,
+    pub right: u16,
+}
+
 /// Run a user-entered shell command in a transient pseudoterminal and relay the
 /// controller terminal byte-for-byte until the command exits.
 pub fn run(command: &str, cwd: &Path) -> Result<ExitStatus> {
+    run_inset(command, cwd, Inset::default())
+}
+
+/// As [`run`], with the command's output set in by `inset` outside the
+/// alternate screen: it is told the terminal is that much narrower, and each
+/// line, a carriage return included, starts `inset.left` columns in.
+pub fn run_inset(command: &str, cwd: &Path, inset: Inset) -> Result<ExitStatus> {
     if command.trim().is_empty() {
         bail!("PTY command is empty");
     }
@@ -665,7 +682,13 @@ pub fn run(command: &str, cwd: &Path) -> Result<ExitStatus> {
         ws_xpixel: 0,
         ws_ypixel: 0,
     });
-    let (master, mut child) = spawn_child(command, cwd, Some(&original), initial_size, None)?;
+    let (master, mut child) = spawn_child(
+        command,
+        cwd,
+        Some(&original),
+        inset.applied(initial_size),
+        None,
+    )?;
     let mut guard = match TerminalGuard::enter(terminal_fd, original) {
         Ok(guard) => guard,
         Err(error) => {
@@ -673,9 +696,239 @@ pub fn run(command: &str, cwd: &Path) -> Result<ExitStatus> {
             return Err(error);
         }
     };
-    let result = relay(&master, child, terminal_fd, io::stdout(), initial_size);
+    let result = if inset == Inset::default() {
+        relay(&master, child, terminal_fd, io::stdout(), initial_size)
+    } else {
+        relay_inset(&master, child, terminal_fd, inset, initial_size)
+    };
     guard.restore()?;
     result
+}
+
+impl Inset {
+    /// The size the command is told while its output is set in.
+    fn applied(self, size: Winsize) -> Winsize {
+        let taken = self.left.saturating_add(self.right);
+        Winsize {
+            ws_col: size.ws_col.saturating_sub(taken).max(20.min(size.ws_col)),
+            ..size
+        }
+    }
+}
+
+/// Output set in by an [`Inset`] outside the alternate screen: the cursor
+/// moves `left` columns in at the start and after every carriage return,
+/// and escape sequences pass through whole. Tracks the alternate screen
+/// (modes 47, 1047 and 1049), where output passes through untouched.
+struct InsetOutput<W: Write> {
+    inner: W,
+    left: u16,
+    alternate: bool,
+    started: bool,
+    /// The program's column on the current line, for tab stops: they count
+    /// from the inset edge, not the terminal's.
+    column: usize,
+    /// An escape sequence not yet finished in the last write.
+    pending: Vec<u8>,
+}
+
+impl<W: Write> InsetOutput<W> {
+    fn new(inner: W, left: u16) -> Self {
+        Self {
+            inner,
+            left,
+            alternate: false,
+            started: false,
+            column: 0,
+            pending: Vec::new(),
+        }
+    }
+
+    fn indent(&self) -> Vec<u8> {
+        format!("\x1b[{}C", self.left).into_bytes()
+    }
+
+    /// Write `bytes`, set in; returns whether the alternate screen changed.
+    fn feed(&mut self, bytes: &[u8]) -> io::Result<bool> {
+        let mut input = std::mem::take(&mut self.pending);
+        input.extend_from_slice(bytes);
+        let was = self.alternate;
+        let mut out = Vec::with_capacity(input.len() + 16);
+        let mut index = 0;
+        while index < input.len() {
+            let byte = input[index];
+            if byte == 0x1b {
+                let rest = &input[index..];
+                if rest.len() < 2 {
+                    self.pending = rest.to_vec();
+                    break;
+                }
+                if rest[1] == b'[' {
+                    let Some(end) = rest[2..].iter().position(|b| (0x40..=0x7e).contains(b)) else {
+                        self.pending = rest.to_vec();
+                        break;
+                    };
+                    let sequence = &rest[..2 + end + 1];
+                    let mode = String::from_utf8_lossy(&sequence[2..sequence.len() - 1]);
+                    let final_byte = sequence[sequence.len() - 1];
+                    if (final_byte == b'h' || final_byte == b'l')
+                        && ["?1049", "?1047", "?47"].contains(&mode.as_ref())
+                    {
+                        self.alternate = final_byte == b'h';
+                    }
+                    out.extend_from_slice(sequence);
+                    index += sequence.len();
+                    continue;
+                }
+                out.extend_from_slice(&rest[..2]);
+                index += 2;
+                continue;
+            }
+            if self.alternate {
+                out.push(byte);
+                index += 1;
+                continue;
+            }
+            if !self.started && byte != b'\r' && byte != b'\n' {
+                out.extend(self.indent());
+                self.started = true;
+            }
+            match byte {
+                b'\r' => {
+                    out.push(byte);
+                    out.extend(self.indent());
+                    self.column = 0;
+                }
+                b'\t' => {
+                    // Spaces to the program's next tab stop.
+                    let next = (self.column / 8 + 1) * 8;
+                    out.extend(std::iter::repeat_n(b' ', next - self.column));
+                    self.column = next;
+                }
+                0x08 => {
+                    out.push(byte);
+                    self.column = self.column.saturating_sub(1);
+                }
+                // UTF-8 continuation bytes take no column of their own.
+                0x80..=0xbf => out.push(byte),
+                byte if byte >= 0x20 => {
+                    out.push(byte);
+                    self.column += 1;
+                }
+                _ => out.push(byte),
+            }
+            index += 1;
+        }
+        self.inner.write_all(&out)?;
+        self.inner.flush()?;
+        Ok(was != self.alternate)
+    }
+}
+
+fn relay_inset(
+    master: &OwnedFd,
+    mut child: Child,
+    terminal_fd: RawFd,
+    inset: Inset,
+    size: Winsize,
+) -> Result<ExitStatus> {
+    if let Err(error) = relay_inset_bytes(master, terminal_fd, inset, size) {
+        terminate(&mut child, master);
+        return Err(error);
+    }
+    child.wait().context("cannot wait for PTY command")
+}
+
+fn relay_inset_bytes(
+    master: &OwnedFd,
+    terminal_fd: RawFd,
+    inset: Inset,
+    mut size: Winsize,
+) -> Result<()> {
+    let master_fd = master.as_raw_fd();
+    let mut output = InsetOutput::new(io::stdout(), inset.left);
+    let mut terminal_open = true;
+    let mut master_open = true;
+    let mut buffer = vec![0_u8; RELAY_BUFFER_BYTES];
+    let told = |size: Winsize, alternate: bool| if alternate { size } else { inset.applied(size) };
+
+    while master_open {
+        if let Some(updated) = terminal_size(terminal_fd)
+            && updated != size
+        {
+            size = updated;
+            set_pty_size(master_fd, told(size, output.alternate))?;
+        }
+
+        let mut descriptors = [
+            libc::pollfd {
+                fd: terminal_fd,
+                events: if terminal_open { libc::POLLIN } else { 0 },
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: master_fd,
+                events: libc::POLLIN | libc::POLLHUP,
+                revents: 0,
+            },
+        ];
+        let timeout = i32::try_from(POLL_INTERVAL.as_millis()).unwrap_or(100);
+        // SAFETY: `descriptors` is an initialized array whose length is the count passed.
+        let polled =
+            unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, timeout) };
+        if polled < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error).context("PTY relay poll failed");
+            }
+        }
+
+        if descriptors[0].revents & libc::POLLIN != 0 {
+            // SAFETY: `buffer` is writable for the `buffer.len()` bytes passed; read(2) writes
+            // at most that many. A stale descriptor fails rather than touching memory.
+            let count =
+                unsafe { libc::read(terminal_fd, buffer.as_mut_ptr().cast(), buffer.len() as _) };
+            if count > 0 {
+                write_all_fd(master_fd, &buffer[..count as usize])?;
+            } else if count == 0 {
+                terminal_open = false;
+            } else {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted
+                    && error.kind() != io::ErrorKind::WouldBlock
+                {
+                    return Err(error).context("cannot read controller terminal");
+                }
+            }
+        }
+
+        if descriptors[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+            // SAFETY: `buffer` is writable for the `buffer.len()` bytes passed; read(2) writes
+            // at most that many. A stale descriptor fails rather than touching memory.
+            let count =
+                unsafe { libc::read(master_fd, buffer.as_mut_ptr().cast(), buffer.len() as _) };
+            if count > 0 {
+                // Entering or leaving the alternate screen changes the size
+                // the program should see.
+                if output.feed(&buffer[..count as usize])? {
+                    set_pty_size(master_fd, told(size, output.alternate))?;
+                }
+            } else if count == 0 {
+                master_open = false;
+            } else {
+                let error = io::Error::last_os_error();
+                // Linux PTY masters report EIO after the last slave closes.
+                if error.raw_os_error() == Some(libc::EIO) {
+                    master_open = false;
+                } else if error.kind() != io::ErrorKind::Interrupted
+                    && error.kind() != io::ErrorKind::WouldBlock
+                {
+                    return Err(error).context("cannot read pseudoterminal");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn spawn_child(
@@ -1180,6 +1433,44 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = self.restore();
+    }
+}
+
+#[cfg(test)]
+mod inset_tests {
+    use super::*;
+
+    #[test]
+    fn output_is_set_in_outside_the_alternate_screen() {
+        let mut output = InsetOutput::new(Vec::new(), 2);
+        output.feed(b"one\r\ntwo\r\n").unwrap();
+        assert_eq!(output.inner, b"\x1b[2Cone\r\x1b[2C\ntwo\r\x1b[2C\n");
+        // Tabs reach the program's own stops, counted from the inset edge.
+        let mut output = InsetOutput::new(Vec::new(), 2);
+        output.feed(b"Desktop\tlogseq\r\n").unwrap();
+        assert_eq!(output.inner, b"\x1b[2CDesktop logseq\r\x1b[2C\n");
+        // An editor's screen passes through untouched; the mode can arrive
+        // split across reads.
+        let mut output = InsetOutput::new(Vec::new(), 2);
+        assert!(!output.feed(b"\x1b[?10").unwrap());
+        assert!(output.feed(b"49hvim\rdraws").unwrap());
+        assert!(output.alternate);
+        assert_eq!(output.inner, b"\x1b[?1049hvim\rdraws");
+        assert!(output.feed(b"\x1b[?1049l").unwrap());
+        assert!(!output.alternate);
+    }
+
+    #[test]
+    fn the_command_is_told_a_narrower_terminal() {
+        let size = Winsize {
+            ws_row: 30,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let inset = Inset { left: 2, right: 2 };
+        assert_eq!(inset.applied(size).ws_col, 96);
+        assert_eq!(Inset::default().applied(size).ws_col, 100);
     }
 }
 

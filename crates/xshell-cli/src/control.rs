@@ -183,7 +183,16 @@ pub(crate) fn run_shell(command: &str, cwd: &mut PathBuf) -> Result<String> {
 
     let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
     let status = if xshell_pty::controller_is_terminal() {
-        xshell_pty::run(command, cwd)?
+        // In the chat screen the output stays out of the margins.
+        let inset = if crate::chat::active() {
+            xshell_pty::Inset {
+                left: crate::chat::MARGIN.len() as u16,
+                right: crate::chat::RIGHT_PAD as u16,
+            }
+        } else {
+            xshell_pty::Inset::default()
+        };
+        xshell_pty::run_inset(command, cwd, inset)?
     } else {
         Command::new(&shell)
             .arg("-lc")

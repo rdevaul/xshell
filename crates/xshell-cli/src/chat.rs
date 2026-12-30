@@ -754,9 +754,10 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
         .and_then(|stats| stats.started)
         .map_or(0.0, |started| started.elapsed().as_secs_f32());
     let ended = ENDED.lock().ok().and_then(|ended| *ended);
-    // Waiting for an approval: the galaxy holds as a still gold square.
+    // Waiting for an approval: a still gold square where the dot sits,
+    // under the prompt's `›`.
     let dot = if awaiting {
-        format!("  {}■{RESET} ", gold())
+        format!("{}■{RESET}   ", gold())
     } else {
         dot_cells(stage(working, seconds, ended), seconds, failed)
     };

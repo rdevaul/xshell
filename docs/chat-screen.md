@@ -80,6 +80,13 @@ every prompt, so a full-screen program run through the PTY (`vim`, `less`,
 `top`) that resets the scroll region leaves the frame whole by the next
 prompt.
 
+**Shell commands** (`$ls`) run with their output set in by the margins: the
+command is told the terminal is four columns narrower, each line and carriage
+return starts two columns in, and tabs reach the program's own stops. A
+program that switches to the alternate screen (an editor, a pager, `top`)
+gets the whole terminal, at its full size, until it switches back. This is
+`xshell_pty::run_inset`; `run` is unchanged.
+
 **Ctrl-D** leaves xshell, with or without text on the line (unless it is
 the PTY escape prefix). **Ctrl-C during a turn** cancels the turn (it stops at its next safe point)
 and the prompt comes back; it no longer ends xshell with the terminal still
