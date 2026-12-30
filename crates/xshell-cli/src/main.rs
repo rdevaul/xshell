@@ -372,7 +372,7 @@ async fn run() -> Result<()> {
         active_model.context_tokens,
     );
     let render_options = if chat::active() {
-        render_options.narrower(chat::MARGIN.len())
+        render_options.narrower(chat::MARGIN.len() + chat::RIGHT_PAD)
     } else {
         render_options
     };

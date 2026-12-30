@@ -26,6 +26,8 @@ pub(crate) fn prompt() -> &'static str {
 }
 /// The transcript's left margin.
 pub(crate) const MARGIN: &str = "  ";
+/// Columns kept clear on the right, matching the left margin.
+pub(crate) const RIGHT_PAD: usize = 2;
 
 const RESET: &str = "\x1b[0m";
 /// The design's background. Text keeps the terminal's own colour, so its
@@ -242,28 +244,36 @@ fn watch_size() {
             if size() != now || !active() {
                 continue;
             }
+            redraw_after_resize(drawn, now);
             drawn = now;
-            redraw_after_resize(now);
         }
     });
 }
 
-fn redraw_after_resize((_, rows): (usize, usize)) {
-    let mut out = format!("\x1b[0m\x1b[r\x1b[{rows};1H");
-    out.push_str(&"\n".repeat(rows));
-    out.push_str("\x1b[H\x1b[2J");
-    out.push_str(&frame_text());
-    write_now(&out);
-    // The line being typed was cleared with the screen: draw it again where
-    // the editor expects it, at the foot of the transcript.
-    if !WORKING.load(Ordering::Relaxed)
-        && let Ok(line) = TYPING.lock()
-        && let Some(line) = line.as_ref()
-    {
-        let shown = highlight_input(line).unwrap_or_else(|| line.clone());
-        let prompt = highlight_prompt(PROMPT).unwrap_or_else(|| PROMPT.to_owned());
-        write_now(&format!("\r{prompt}{shown}"));
+/// After a resize the terminal has reflowed the screen: the transcript and
+/// the line being typed stay where it put them, and the old bar's rows
+/// (wrapped onto more rows if the window narrowed) sit at the bottom. Those
+/// rows are cleared, and the scroll region and the bar drawn for the new
+/// size; the cursor goes back where it was.
+fn redraw_after_resize((old_columns, _): (usize, usize), (columns, rows): (usize, usize)) {
+    if rows < 6 {
+        return;
     }
+    // The blank row, the rule and the bar, each wrapped onto more rows if
+    // the window narrowed.
+    let per_line = old_columns
+        .saturating_sub(1)
+        .div_ceil(columns.max(1))
+        .max(1);
+    let stale = (1 + 2 * per_line).min(rows - 1);
+    let mut out = String::from("\x1b7\x1b[0m\x1b[r");
+    for row in rows + 1 - stale..=rows {
+        out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
+    }
+    out.push_str(&format!("\x1b[1;{}r", rows - 3));
+    out.push_str(&bars_text(columns, rows));
+    out.push_str("\x1b8");
+    write_now(&out);
 }
 
 fn leave() {
@@ -361,9 +371,6 @@ pub(crate) fn before_prompt(first: bool) {
         return;
     }
     AT_LINE_START.store(true, Ordering::Relaxed);
-    if let Ok(mut typing) = TYPING.lock() {
-        *typing = Some(String::new());
-    }
     let mut out = String::from(RESET);
     out.push_str(&frame_text());
     // One blank row before the next input; a reply already ends with one,
@@ -378,9 +385,6 @@ pub(crate) fn before_prompt(first: bool) {
 /// Show the input just entered as a white `›` line, as the design draws
 /// earlier inputs: the shell's `$` in gold.
 pub(crate) fn echo_input(line: &str, prompt: &str) {
-    if let Ok(mut typing) = TYPING.lock() {
-        *typing = None;
-    }
     if !active() || line.contains('\n') || line.is_empty() {
         return;
     }
@@ -405,7 +409,9 @@ fn input_lines(line: &str, columns: usize) -> String {
         None => (format!("\x1b[1m›{RESET} "), line.to_owned()),
     };
     let marker_width = if line.starts_with('$') { 1 } else { 2 };
-    let room = columns.saturating_sub(MARGIN.len() + marker_width).max(10);
+    let room = columns
+        .saturating_sub(MARGIN.len() + marker_width + RIGHT_PAD)
+        .max(10);
     let chars: Vec<char> = text.chars().collect();
     let mut rows = Vec::new();
     for (index, chunk) in chars.chunks(room).enumerate() {
@@ -437,7 +443,7 @@ const TOOL_INDENT: &str = "   ";
 
 /// As `hang`, with continuation rows starting at `indent`.
 fn hang_at(text: &str, columns: usize, indent: &str) -> String {
-    let limit = columns.max(indent.len() + 10);
+    let limit = columns.saturating_sub(RIGHT_PAD).max(indent.len() + 10);
     let mut out = String::with_capacity(text.len() + 16);
     let mut column = 0;
     let mut chars = text.chars().peekable();
@@ -1292,16 +1298,6 @@ fn uncoloured_sgr(parameters: &str) -> String {
         out.push_str(&format!("\x1b[{}m", kept.join(";")));
     }
     out
-}
-
-/// The line being typed, as the editor last drew it.
-static TYPING: Mutex<Option<String>> = Mutex::new(None);
-
-/// The editor drew `line`; kept to draw it again after a resize.
-pub(crate) fn typing(line: &str) {
-    if let Ok(mut typing) = TYPING.lock() {
-        *typing = Some(line.to_owned());
-    }
 }
 
 /// The line being typed, as the editor shows it: once it starts with `$`,

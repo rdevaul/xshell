@@ -147,7 +147,6 @@ impl Hinter for XshellHelper {
 impl Highlighter for XshellHelper {
     fn highlight<'l>(&self, line: &'l str, pos: usize) -> std::borrow::Cow<'l, str> {
         let _ = pos;
-        crate::chat::typing(line);
         crate::chat::highlight_input(line)
             .map_or(std::borrow::Cow::Borrowed(line), std::borrow::Cow::Owned)
     }
