@@ -121,3 +121,27 @@ impl AuditRuntime {
         }
     }
 }
+
+/// `//audit` and `//audit SESSION`: browse the audit logs full-screen, on
+/// that session when one is named. Only with auditing on, since without it
+/// there is no trail to show.
+pub fn browse(config: &AuditConfig, session: Option<&str>) -> Result<()> {
+    if !config.enabled {
+        bail!("auditing is off · //audit needs [audit] enabled = true and xshell-auditd running");
+    }
+    let directory = config
+        .directory
+        .as_deref()
+        .context("auditing is on but [audit] directory is not set")?;
+    let directory = xshell_audit::AuditDirectory::new(directory);
+    let key = xshell_audit::TrustedKey::load(&directory.public_key())
+        .context("cannot read the audit signing key beside the logs")?;
+    let color = crate::chat::styled();
+    let mut app = xshell_audit::tui::App::new(directory, key, true, false, color)?;
+    if let Some(session) = session {
+        app.open_selector(session)?;
+    }
+    let result = xshell_audit::tui::run(app);
+    crate::chat::repaint();
+    result
+}

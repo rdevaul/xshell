@@ -187,6 +187,24 @@ pub(crate) fn create_session(
     editor: &mut Editor<XshellHelper, DefaultHistory>,
     startup_model: &ActiveModel,
 ) -> Result<()> {
+    // Without the session service, //new still starts a fresh chat: the
+    // conversation starts over in this process, with the model --model
+    // names if it names one.
+    if !sessions.enabled() {
+        let profile = match args.first().map(String::as_str) {
+            None => None,
+            Some(_) => parse_new_session_options(&args)?.profile,
+        };
+        if let Some(profile) = profile {
+            *active_model = config.resolve_profile(&profile)?;
+            *agent = build_adapter(active_model, false)?;
+        }
+        *history = vec![ChatMessage::system(system_prompt)];
+        println!(
+            "new chat · sessions are off, so it lasts until xshell exits (xshell setup turns them on)"
+        );
+        return Ok(());
+    }
     let options = parse_new_session_options(&args)?;
     sessions.sync(active_model, cwd, history)?;
     let new_model = match options.profile.as_deref() {

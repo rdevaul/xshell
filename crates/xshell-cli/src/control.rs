@@ -66,7 +66,8 @@ control commands:
   //switch SESSION  switch locally or across connected hosts
   //detach          detach, preserving a persistent session, and exit
   //close           delete the current session and return to the previous one
-  //audit           show audit session state
+  //audit [SESSION] browse the audit trail (auditing must be on)
+  //audit status    show audit session state
   //model           show the active model profile
   //model list      list configured model profiles
   //model NAME      switch profiles and start a fresh conversation

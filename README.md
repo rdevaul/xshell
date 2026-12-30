@@ -147,14 +147,17 @@ cd xshell
 ./scripts/install.sh
 ```
 
-The script builds xshell, installs it to `~/.cargo/bin/xshell`, and ends with
+The script builds xshell and its session service, installs them to
+`~/.cargo/bin/xshell` and `~/.cargo/bin/xshelld`, and ends with
 a line confirming the install. If `~/.cargo/bin` is not on your `PATH` yet, it
 prints the line to add to your shell's start-up file.
 
 Then run `xshell`. The first time, it opens a welcome screen that finds your
-model server and saves a profile for you (see
+model server and saves a profile for you, then asks three questions (auto
+mode, high security, sessions) and starts `xshelld` if you want sessions (see
 [the welcome screen](docs/welcome-screen.md)); `xshell setup` opens it again
-later. To run from the checkout without installing:
+later. How xshell looks is set out in the
+[design guidelines](docs/design-guidelines.md). To run from the checkout without installing:
 
 ```sh
 cargo run -p xshell-cli

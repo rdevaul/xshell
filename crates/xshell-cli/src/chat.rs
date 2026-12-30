@@ -272,6 +272,14 @@ fn redraw_after_resize((old_columns, old_rows): (usize, usize), (columns, rows):
     write_now(&out);
 }
 
+/// Draw the bars again after a full-screen program has had the terminal.
+pub(crate) fn repaint() {
+    if active() {
+        let now = size();
+        redraw_after_resize(now, now);
+    }
+}
+
 fn leave() {
     if !ACTIVE.swap(false, Ordering::Relaxed) {
         return;
@@ -1337,6 +1345,22 @@ pub(crate) fn notice(text: &str) {
     } else {
         eprintln!("\r\nxshell: {text}");
     }
+}
+
+/// Asks whether a mistyped `//command` meant `suggested`: in the margin,
+/// the suggestion in gold like the other things waiting on the person.
+pub(crate) fn suggestion(typed: &str, suggested: &str) -> String {
+    if !styled() {
+        return format!("xshell: no command {typed} · did you mean {suggested}?  ⏎ yes  esc no ");
+    }
+    let indent = if active() { TOOL_INDENT } else { "" };
+    format!(
+        "\r\x1b[K{indent}{grey}no command {typed} · did you mean {gold}{suggested}{grey}?   \
+         {white}⏎{grey} yes   {white}esc{grey} no {RESET}",
+        grey = grey(),
+        gold = gold(),
+        white = white(),
+    )
 }
 
 /// A turn ended in an error (a cancelled turn included).

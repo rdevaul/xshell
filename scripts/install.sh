@@ -29,15 +29,19 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 cargo install --locked --path crates/xshell-cli
+# The session service, for sessions that outlive the terminal.
+cargo install --locked --path crates/xshell-session
 
 bin="${CARGO_HOME:-$HOME/.cargo}/bin"
-if [ ! -x "$bin/xshell" ]; then
-    echo "xshell was not installed to $bin/xshell" >&2
-    exit 1
-fi
+for program in xshell xshelld; do
+    if [ ! -x "$bin/$program" ]; then
+        echo "$program was not installed to $bin/$program" >&2
+        exit 1
+    fi
+done
 
 echo
-echo "✓ xshell $("$bin/xshell" --version | awk '{print $2}') installed to $bin/xshell"
+echo "✓ xshell $("$bin/xshell" --version | awk '{print $2}') installed to $bin/xshell (and xshelld beside it)"
 
 case ":$PATH:" in
 *":$bin:"*)

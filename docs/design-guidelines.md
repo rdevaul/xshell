@@ -1,0 +1,132 @@
+# Design guidelines
+
+How xshell looks and moves, for anyone adding a screen, a prompt or a line
+of output. The welcome screen (`crates/xshell-cli/src/splash/`), the chat
+screen (`chat.rs`) and the audit browser (`xshell-audit/src/tui.rs`) follow
+these rules. The original canvas is the claude.ai design
+`N2JwCufzK62s2wcR86npv9`.
+
+## Principles
+
+1. **The terminal's own colours come first.** Ordinary text is drawn in the
+   terminal's default foreground (SGR 39), never a fixed white, so a
+   person's theme, transparency and effects still apply. Colour is for
+   meaning, not decoration.
+2. **One accent.** Red marks xshell and what is live; gold marks what waits
+   on the person. Nothing else competes with them.
+3. **Calm.** Animations are slow and soft, fade rather than switch, and
+   stop meaning anything the moment they stop moving. Nothing that holds
+   still may shift: bars, columns and blocks keep their place as their
+   contents change.
+4. **One key does the expected thing.** `⏎` accepts the default, `esc`
+   backs out or skips, `ctrl-c` quits. Every screen says its keys on one
+   line at the bottom.
+5. **Plain words.** Say what happened and what to do next, in the second
+   person, without jargon or exclamation marks. Errors name the fix.
+
+## Colour
+
+Every colour is given as 24-bit and as the xterm-256 fallback xshell uses
+when the terminal shows fewer colours (Termius, Apple Terminal, or
+`XSHELL_COLOR_DEPTH=256`). The fallback keeps the hue: a red never maps to a
+grey.
+
+| Role | 24-bit | 256 | Used for |
+|---|---|---|---|
+| Background | `#0b0b0e` | — | Set with OSC 11 for the session, put back with OSC 111; `XSHELL_WELCOME_BACKGROUND=terminal` keeps the terminal's |
+| Text | terminal default | — | Replies, typed input, questions being asked, key names |
+| Red | `#e10f32` (225, 15, 50) | 160 / 197 | The `xshell` word, the model dot when it answers, the prompt `›`, the chosen answer, ✓, the input caret |
+| Red gradient | `#ff1e37` → `#e10f32` | 197 → 160 | The `xshell` word and the model name on the welcome screen |
+| Gold | `#ffaf00` (255, 175, 0) | 214 | What waits on the person: `$` commands, Approve, `[y/N/q]`, "did you mean //…", waiting for xshelld |
+| Orange | `#ff8700` | 208 | The galaxy's arms; secondary accents in the audit browser |
+| Grey | `#928e89` (146, 142, 137) | 245 | Descriptions, status, tool output, key meanings |
+| Dim | `#736f6b` (115, 111, 107) | 242 | The unchosen answer, faint notes |
+| Rule | `#22222a` | 235 | The chat's horizontal rule |
+| Error red | `#ff1e37` | 197 | "did not start", "Offline", a refused password |
+
+Purple (`#963ce1` / 98) appears only inside the thinking animation and as
+one accent in the audit browser.
+
+Without colour (`NO_COLOR`, `TERM=dumb`, or output that is not a terminal),
+everything degrades to plain text with bold for problems and reverse video
+for a selection.
+
+## Type and glyphs
+
+| Glyph | Meaning |
+|---|---|
+| `●` | The model: red when it answers, grey otherwise |
+| `›` | The prompt, and the chosen item in a list or answer |
+| `▌` | The input marker in the margin, and the caret in a text field |
+| `✓` | Done |
+| `⏎` `esc` `←→` `↑↓` `tab` `ctrl-c` | Key names in hints, always lower case |
+| `·` | Separates facts on one line |
+| `…` | Something under way |
+
+Bold is for the chosen answer and for problems only. Italics are for asides
+(the motto, a saved-at note).
+
+## Layout
+
+- **Margins.** The chat keeps a two-column margin on both sides; the input
+  marker lives in the left margin. Tool output and notes indent three
+  columns.
+- **Centred screen, left-aligned blocks.** The welcome screen centres its
+  lines, but anything that reads as a list or a form (saved chats, models,
+  the setup questions) is one block: centred as a whole, its lines aligned
+  left, at least 60 columns wide. A block's width never changes as it is
+  answered, so it does not jump.
+- **Key hints** are the last line, centred, `key meaning` pairs three
+  spaces apart, the key in the terminal's colour and its meaning grey.
+- **Short terminals** drop the mark first, then the version and motto;
+  nothing else is cut.
+
+## Motion
+
+- 20 frames a second, over SSH too (`XSHELL_FRAME_MS` overrides).
+  `XSHELL_REDUCED_MOTION=1` holds every animation still.
+- The mark turns slowly, is black and white until the model answers, then
+  takes colour. Glitches are rare and spread evenly.
+- Pixels fade between frames (eased) rather than switch.
+- In the chat, the `xshell` word glitches into a six-cell pixel galaxy while
+  the model thinks, and a gold scanner runs on a grey bar while an approval
+  waits. A cancel glitches back to the word.
+- A step that waits (starting xshelld, sudo) shows `…` cycling once every
+  1.2 s, nothing faster.
+
+## Writing
+
+- Lead with what happened: "xshelld did not start." Then what to do:
+  "Run ./scripts/install.sh in the xshell checkout."
+- Name settings exactly as they are written in the configuration
+  (`[audit] enabled = true`).
+- Questions are short and say what *yes* means: "Auto mode — run the
+  agent's commands without asking".
+- No "please", no "successfully" where "✓" says it, no exclamation marks.
+
+## The setup
+
+Shown once a model answers, the first time (or with `xshell setup`):
+
+```text
+● qwen3:8b  connected · gpu-box
+
+Auto mode      run the agent's commands without asking       › yes    no
+High security  ask before every command, even in auto          yes  › no
+Sessions       keep chats running in xshelld, the daemon     › yes    no
+
+            esc skip   ←→ change   ⏎ accept
+```
+
+The model's details give way to the one model line, so the questions sit
+where the eye already is. Each question keeps its answer once given, and
+the next appears under it; the order (auto, then high security, then the
+daemon) lets each question explain the one after it.
+
+| First question | macOS has not allowed xshelld | Done |
+|---|---|---|
+| ![](images/setup-1-auto.png) | ![](images/setup-2-allow.png) | ![](images/setup-3-done.png) |
+
+A mistyped command in the chat, with the suggestion in gold:
+
+![](images/typo-suggestion.png)

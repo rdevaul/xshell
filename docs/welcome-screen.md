@@ -57,6 +57,38 @@ The code is in `crates/xshell-cli/src/splash/`.
      and returns to *Connected* with "Model successfully loaded".
    - `↑` `↓` move between fields, `ctrl-u` clears one, `esc` goes back.
 
+5. **Setup:** once the model answers, the first time xshell runs (the
+   configuration has no `[agent] approval` yet), after a model is added, or
+   with `xshell setup`. The model's details give way to one line, the red
+   dot and the model, left-aligned with three questions asked one at a time,
+   each answered with `⏎` for its default (`←→`, `y` or `n` change it):
+
+   | Question | Default | Writes |
+   |---|---|---|
+   | Auto mode: run the agent's commands without asking | yes | `[agent] approval = "auto"` |
+   | High security: ask before every command, even in auto | no | `[agent] high_security`, and `approval = "ask"` when on |
+   | Sessions: keep chats running in xshelld, the daemon | yes | `[session_fabric] enabled`, `required = false`, `max_approval` |
+
+   Every answer also writes `[agent] guide = true`, which adds xshell's
+   built-in guide for the agent (`crates/xshell-cli/skills/xshell/SKILL.md`)
+   to the system prompt.
+
+   With sessions on, xshell runs `xshelld service install` with this
+   configuration (a launchd agent on macOS, a `systemd --user` unit on
+   Linux) and waits for the daemon to answer on its socket. On macOS, if the
+   agent is not allowed to run in the background, it says so: `⏎` opens
+   System Settings › Login Items, and xshell carries on by itself once the
+   daemon answers, starting it again every few seconds while it waits. On
+   Linux, if systemd would stop the daemon at logout, it asks for the sudo
+   password once to run `loginctl enable-linger`; the password goes to
+   `sudo -S -k` on standard input and is kept nowhere. `esc` at any step goes
+   on without sessions; `//new` still starts a fresh chat in place. A final
+   line confirms what is set, and `⏎` starts the chat.
+
+   `xshelld` comes from `./scripts/install.sh`, which installs it beside
+   `xshell`. Without it the step says so and offers to go on without
+   sessions.
+
 The welcome screen is skipped when `--provider`, `--model` or `--base-url`
 already says which model to use, when either end is not a terminal, and when a
 subcommand runs (`xshell run` and the others).
@@ -163,3 +195,16 @@ exit` at the top of the chat, then stop. The count is kept in
 `help-hint-count` in xshell's state directory (`$XDG_STATE_HOME/xshell`, else
 `~/Library/Application Support/xshell` on macOS and `~/.local/state/xshell`
 elsewhere); delete it to see the hint again.
+
+A mistyped control command is caught before it runs: `//sesions` offers
+`//sessions`, `⏎` runs it with the arguments as typed and `esc` drops the
+line. The nearest command within two edits (one for names of three letters
+or fewer), or the only command the name begins, is offered; nothing is
+offered when two are equally close.
+
+`//audit` opens the audit browser (`xshell-audit tui`) in the chat's
+colours, on a session when one is named; `//audit status` reports the audit
+connection as before. With auditing off it says so instead.
+
+Colours, glyphs, layout and motion for all of these are in
+[design guidelines](design-guidelines.md).

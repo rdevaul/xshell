@@ -180,6 +180,113 @@ pub fn set_default(source: &str, name: &str) -> String {
     }
 }
 
+/// Set `keys` (name, TOML value) in the table `[table]`, keeping the rest of
+/// the file as it is: a key already in the table is replaced in place, a
+/// missing one goes at the end of the table, and a missing table is added at
+/// the end of the file. A sub-table (`[table.more]`) ends the table, since
+/// plain keys have to come before it.
+pub fn set_table_keys(source: &str, table: &str, keys: &[(&str, String)]) -> String {
+    let header = format!("[{table}]");
+    let is_key = |line: &str, key: &str| {
+        line.trim_start()
+            .strip_prefix(key)
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    };
+    let mut lines: Vec<String> = source.split_inclusive('\n').map(str::to_owned).collect();
+    if let Some(line) = lines.last_mut()
+        && !line.ends_with('\n')
+    {
+        line.push('\n');
+    }
+    let start = lines.iter().position(|line| line.trim() == header);
+    let Some(start) = start else {
+        let mut out = lines.concat();
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&header);
+        out.push('\n');
+        for (key, value) in keys {
+            out.push_str(&format!("{key} = {value}\n"));
+        }
+        return out;
+    };
+    let end = lines[start + 1..]
+        .iter()
+        .position(|line| line.trim_start().starts_with('['))
+        .map_or(lines.len(), |offset| start + 1 + offset);
+    let mut missing = Vec::new();
+    for (key, value) in keys {
+        match (start + 1..end).find(|&index| is_key(&lines[index], key)) {
+            Some(index) => lines[index] = format!("{key} = {value}\n"),
+            None => missing.push(format!("{key} = {value}\n")),
+        }
+    }
+    // New keys go after the table's last key, before any blank lines or
+    // comments that lead into the next table.
+    let mut at = end;
+    while at > start + 1 {
+        let line = lines[at - 1].trim();
+        if line.is_empty() || line.starts_with('#') {
+            at -= 1;
+        } else {
+            break;
+        }
+    }
+    lines.splice(at..at, missing);
+    lines.concat()
+}
+
+/// Write `text` over the file at `config_path` once it is known to load,
+/// keeping the file's permissions.
+pub fn replace_checked(config_path: &Path, text: &str) -> Result<()> {
+    let directory = config_path
+        .parent()
+        .context("the configuration path has no directory")?;
+    ensure_directory(directory, 0o700)?;
+    let check = directory.join(format!(".config.check-{}.toml", std::process::id()));
+    write_private(&check, text.as_bytes(), 0o600)?;
+    let checked = XshellConfig::load(Some(&check));
+    let _ = std::fs::remove_file(&check);
+    if let Err(error) = checked {
+        bail!("the configuration would not load: {error:#}");
+    }
+    let mode = std::fs::metadata(config_path)
+        .map(|metadata| metadata.permissions().mode() & 0o777)
+        .unwrap_or(0o600);
+    write_private(config_path, text.as_bytes(), mode)
+}
+
+/// Record the setup's answers: the approval policy and high security mode
+/// under `[agent]`, and the session service under `[session_fabric]`.
+pub fn save_setup(config_path: &Path, auto: bool, high: bool, sessions: bool) -> Result<()> {
+    let source = std::fs::read_to_string(config_path).unwrap_or_default();
+    let approval = if auto && !high { "auto" } else { "ask" };
+    let text = set_table_keys(
+        &source,
+        "agent",
+        &[
+            ("approval", quote(approval)),
+            ("high_security", high.to_string()),
+            ("guide", "true".into()),
+        ],
+    );
+    // The session host runs agent commands for every client, so it may run
+    // them unattended only when this person chose auto mode, and never in
+    // high security mode. Not required: without the daemon, xshell carries
+    // on locally rather than refusing to start.
+    let text = set_table_keys(
+        &text,
+        "session_fabric",
+        &[
+            ("enabled", sessions.to_string()),
+            ("required", "false".into()),
+            ("max_approval", quote(approval)),
+        ],
+    );
+    replace_checked(config_path, &text)
+}
+
 /// Make the saved profile `name` the default in the file at `config_path`,
 /// keeping the rest of the file as it is.
 pub fn make_default(config_path: &Path, name: &str) -> Result<()> {
@@ -361,6 +468,54 @@ mod tests {
     use super::super::probe::Reported;
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn table_keys_are_replaced_in_place_or_added() {
+        let source = "default_model = \"a\"\n\n[session_fabric]\nenabled = false\n# a note\nmax_approval = \"ask\"\n\n# Sub-tables go after.\n[session_fabric.compaction]\nmax_history_bytes = 1\n";
+        let text = set_table_keys(
+            source,
+            "session_fabric",
+            &[("enabled", "true".into()), ("required", "false".into())],
+        );
+        assert!(text.contains("[session_fabric]\nenabled = true\n# a note\nmax_approval = \"ask\"\nrequired = false\n\n# Sub-tables go after.\n[session_fabric.compaction]"), "{text}");
+        let text = set_table_keys(&text, "agent", &[("approval", "\"auto\"".into())]);
+        assert!(
+            text.ends_with("max_history_bytes = 1\n\n[agent]\napproval = \"auto\"\n"),
+            "{text}"
+        );
+        // A commented-out key is not the key.
+        let text = set_table_keys(
+            "[agent]\n# approval = \"off\"\n",
+            "agent",
+            &[("approval", "\"ask\"".into())],
+        );
+        assert_eq!(text, "[agent]\napproval = \"ask\"\n# approval = \"off\"\n");
+    }
+
+    #[test]
+    fn the_setup_saves_a_loadable_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        std::fs::write(&path, "default_model = \"m\"\n\n[models.m]\nprovider = \"ollama\"\nmodel = \"x\"\nbase_url = \"http://h:11434\"\n").unwrap();
+        save_setup(&path, true, false, true).unwrap();
+        let (config, _) = XshellConfig::load(Some(&path)).unwrap();
+        assert_eq!(
+            config.agent.approval,
+            Some(xshell_execution::ApprovalPolicy::Auto)
+        );
+        assert!(!config.agent.high_security);
+        assert!(config.agent.guide);
+        assert!(config.session_fabric.enabled);
+        // High security records ask, for the client and the session host.
+        save_setup(&path, true, true, false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("approval = \"ask\"") && text.contains("max_approval = \"ask\""),
+            "{text}"
+        );
+        let (config, _) = XshellConfig::load(Some(&path)).unwrap();
+        assert!(config.agent.high_security && !config.session_fabric.enabled);
+    }
 
     fn server(kind: ServerKind, root: &str) -> Discovery {
         Discovery {

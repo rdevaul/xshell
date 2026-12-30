@@ -78,6 +78,224 @@ pub enum Scan {
     Done(Vec<Discovery>),
 }
 
+/// Where the setup is: three yes/no questions, then the session service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Run the agent's commands without asking?
+    Auto,
+    /// Ask before every command, whatever auto mode says?
+    Security,
+    /// Keep chats in the session service, `xshelld`?
+    Sessions,
+    /// Installing and starting `xshelld`.
+    Starting,
+    /// It did not start, most likely because macOS has not allowed it to
+    /// run in the background yet; ⏎ opens the settings to allow it.
+    Blocked(String),
+    /// The settings are open; waiting for the daemon to answer.
+    Waiting,
+    /// It cannot be started from here: the reason, and esc to go on
+    /// without sessions.
+    Failed(String),
+    /// Linux: the sudo password, to keep the daemon running after logout.
+    Password,
+    /// sudo is running.
+    Lingering,
+    /// Everything is answered.
+    Done,
+}
+
+/// The setup shown once a model answers: auto mode, high security mode and
+/// the session service, in that order, each defaulting to what ⏎ accepts.
+#[derive(Debug, Clone)]
+pub struct Setup {
+    pub step: Step,
+    pub auto: bool,
+    pub high: bool,
+    pub sessions: bool,
+    /// The answer chosen on the current question.
+    pub choice: bool,
+    /// The daemon is running.
+    pub daemon: bool,
+    /// The daemon keeps running after logout (Linux).
+    pub linger: bool,
+    pub password: String,
+    /// What went wrong with the last password.
+    pub note: Option<String>,
+    /// When the current step began, for its animation.
+    pub since: std::time::Instant,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            step: Step::Auto,
+            auto: false,
+            high: false,
+            sessions: false,
+            choice: true,
+            daemon: false,
+            linger: false,
+            password: String::new(),
+            note: None,
+            since: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Setup {
+    fn to(&mut self, step: Step) {
+        self.step = step;
+        self.since = std::time::Instant::now();
+    }
+
+    /// The default answer to each question: auto mode on, high security
+    /// off, sessions on.
+    fn default_for(step: &Step) -> bool {
+        !matches!(step, Step::Security)
+    }
+
+    fn save(&self) -> Action {
+        Action::Configure {
+            auto: self.auto,
+            high: self.high,
+            sessions: self.sessions,
+        }
+    }
+
+    pub fn key(&mut self, key: Key) -> Action {
+        match (&self.step, key) {
+            (Step::Auto | Step::Security | Step::Sessions, Key::Esc) => {
+                // Skipped: what was answered stands, sessions stay off.
+                self.sessions = false;
+                self.to(Step::Done);
+                self.save()
+            }
+            (
+                Step::Auto | Step::Security | Step::Sessions,
+                Key::Left | Key::Right | Key::Tab | Key::BackTab | Key::Up | Key::Down,
+            ) => {
+                self.choice = !self.choice;
+                Action::None
+            }
+            (Step::Auto | Step::Security | Step::Sessions, Key::Char('y' | 'Y')) => {
+                self.choice = true;
+                self.key(Key::Enter)
+            }
+            (Step::Auto | Step::Security | Step::Sessions, Key::Char('n' | 'N')) => {
+                self.choice = false;
+                self.key(Key::Enter)
+            }
+            (Step::Auto, Key::Enter) => {
+                self.auto = self.choice;
+                self.to(Step::Security);
+                self.choice = Self::default_for(&self.step);
+                Action::None
+            }
+            (Step::Security, Key::Enter) => {
+                self.high = self.choice;
+                self.to(Step::Sessions);
+                self.choice = Self::default_for(&self.step);
+                Action::None
+            }
+            (Step::Sessions, Key::Enter) => {
+                self.sessions = self.choice;
+                self.to(if self.sessions {
+                    Step::Starting
+                } else {
+                    Step::Done
+                });
+                self.save()
+            }
+            (Step::Blocked(_), Key::Enter) => {
+                self.to(Step::Waiting);
+                Action::OpenSettings
+            }
+            (Step::Failed(_), Key::Enter) => {
+                self.to(Step::Starting);
+                Action::Configure {
+                    auto: self.auto,
+                    high: self.high,
+                    sessions: true,
+                }
+            }
+            (Step::Starting | Step::Blocked(_) | Step::Waiting | Step::Failed(_), Key::Esc) => {
+                // Go on without sessions; //new still starts a fresh chat.
+                self.sessions = false;
+                self.to(Step::Done);
+                Action::StopWaiting {
+                    auto: self.auto,
+                    high: self.high,
+                }
+            }
+            (Step::Password, Key::Esc) => {
+                self.password.clear();
+                self.note = None;
+                self.to(Step::Done);
+                Action::None
+            }
+            (Step::Password, Key::Enter) if !self.password.is_empty() => {
+                self.note = None;
+                self.to(Step::Lingering);
+                Action::Linger(std::mem::take(&mut self.password))
+            }
+            (Step::Password, Key::Backspace) => {
+                self.password.pop();
+                Action::None
+            }
+            (Step::Password, Key::CtrlU) => {
+                self.password.clear();
+                Action::None
+            }
+            (Step::Password, Key::Char(ch)) => {
+                self.password.push(ch);
+                Action::None
+            }
+            (Step::Done, Key::Enter | Key::Esc) => Action::Start,
+            (Step::Done, Key::CtrlD) => Action::Quit,
+            _ => Action::None,
+        }
+    }
+
+    /// The daemon answered (`Ok`, with whether systemd would stop it at
+    /// logout), or did not start.
+    pub fn daemon_started(&mut self, result: Result<bool, String>) {
+        if !matches!(self.step, Step::Starting | Step::Waiting | Step::Blocked(_)) {
+            return;
+        }
+        match result {
+            Ok(needs_linger) => {
+                self.daemon = true;
+                self.to(if needs_linger {
+                    Step::Password
+                } else {
+                    Step::Done
+                });
+            }
+            // Waiting on the settings: keep waiting.
+            Err(_) if self.step == Step::Waiting => {}
+            Err(reason) if cfg!(target_os = "macos") => self.to(Step::Blocked(reason)),
+            Err(reason) => self.to(Step::Failed(reason)),
+        }
+    }
+
+    pub fn lingered(&mut self, result: Result<(), String>) {
+        if self.step != Step::Lingering {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                self.linger = true;
+                self.to(Step::Done);
+            }
+            Err(reason) => {
+                self.note = Some(reason);
+                self.to(Step::Password);
+            }
+        }
+    }
+}
+
 /// An address as the form shows it: without `http://`.
 pub fn shown_root(root: &str) -> String {
     root.strip_prefix("http://").unwrap_or(root).to_owned()
@@ -110,6 +328,22 @@ pub enum Action {
         model: String,
         key: Option<String>,
     },
+    /// Save the setup's answers, and with `sessions`, install and start
+    /// `xshelld`.
+    Configure {
+        auto: bool,
+        high: bool,
+        sessions: bool,
+    },
+    /// Open the settings that let `xshelld` run, and wait for it.
+    OpenSettings,
+    /// Stop waiting for `xshelld` and save the setup with sessions off.
+    StopWaiting {
+        auto: bool,
+        high: bool,
+    },
+    /// Run `sudo loginctl enable-linger` with this password.
+    Linger(String),
 }
 
 pub struct App {
@@ -129,6 +363,8 @@ pub struct App {
     /// The profile chosen on the models list.
     pub model_pick: usize,
     back_to: View,
+    /// The setup, while it is to be shown or is under way.
+    pub setup: Option<Setup>,
 }
 
 impl App {
@@ -153,6 +389,7 @@ impl App {
                 profiles: Vec::new(),
                 model_pick: 0,
                 back_to: view,
+                setup: None,
             },
             action,
         )
@@ -160,6 +397,12 @@ impl App {
 
     pub fn online(&self) -> bool {
         self.view == View::Connected && matches!(self.status, Status::Online { missing: false, .. })
+    }
+
+    /// The setup replaces the model's details and keys once the model
+    /// answers.
+    pub fn in_setup(&self) -> bool {
+        self.setup.is_some() && self.online()
     }
 
     pub fn open_form(&mut self) -> Action {
@@ -252,6 +495,11 @@ impl App {
     pub fn key(&mut self, key: Key) -> Action {
         if matches!(key, Key::CtrlC) {
             return Action::Quit;
+        }
+        if self.in_setup()
+            && let Some(setup) = &mut self.setup
+        {
+            return setup.key(key);
         }
         match self.view {
             View::Unconnected => match key {
@@ -552,6 +800,10 @@ impl App {
                 self.status = status;
                 self.saved = Some(saved);
                 self.view = View::Connected;
+                // A model was just added: the setup follows.
+                if self.setup.is_none() {
+                    self.setup = Some(Setup::default());
+                }
             }
             Err((reason, key_needed)) => {
                 self.form.note = Some((reason, true));
@@ -576,6 +828,113 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_setup_takes_three_enters_in_order() {
+        let mut setup = Setup::default();
+        assert_eq!(setup.step, Step::Auto);
+        assert_eq!(setup.key(Key::Enter), Action::None);
+        assert_eq!(setup.step, Step::Security);
+        // High security defaults to no.
+        assert!(!setup.choice);
+        assert_eq!(setup.key(Key::Enter), Action::None);
+        assert_eq!(setup.step, Step::Sessions);
+        assert!(setup.choice);
+        assert_eq!(
+            setup.key(Key::Enter),
+            Action::Configure {
+                auto: true,
+                high: false,
+                sessions: true
+            }
+        );
+        assert_eq!(setup.step, Step::Starting);
+        setup.daemon_started(Ok(false));
+        assert_eq!(setup.step, Step::Done);
+        assert_eq!(setup.key(Key::Enter), Action::Start);
+    }
+
+    #[test]
+    fn esc_skips_the_setup_with_sessions_off() {
+        let mut setup = Setup::default();
+        setup.key(Key::Enter);
+        assert_eq!(
+            setup.key(Key::Esc),
+            Action::Configure {
+                auto: true,
+                high: false,
+                sessions: false
+            }
+        );
+        assert_eq!(setup.step, Step::Done);
+    }
+
+    #[test]
+    fn answers_change_with_arrows_and_letters() {
+        let mut setup = Setup::default();
+        setup.key(Key::Right);
+        assert!(!setup.choice);
+        setup.key(Key::Enter);
+        assert!(!setup.auto);
+        setup.key(Key::Char('y'));
+        assert!(setup.high);
+        assert_eq!(setup.step, Step::Sessions);
+        assert_eq!(
+            setup.key(Key::Char('n')),
+            Action::Configure {
+                auto: false,
+                high: true,
+                sessions: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_daemon_that_does_not_start_can_be_skipped() {
+        let mut setup = Setup {
+            step: Step::Starting,
+            sessions: true,
+            ..Setup::default()
+        };
+        setup.daemon_started(Err("blocked".into()));
+        assert!(matches!(setup.step, Step::Blocked(_) | Step::Failed(_)));
+        assert!(matches!(setup.key(Key::Esc), Action::StopWaiting { .. }));
+        assert_eq!(setup.step, Step::Done);
+        assert!(!setup.sessions);
+    }
+
+    #[test]
+    fn the_password_is_sent_once_and_forgotten() {
+        let mut setup = Setup {
+            step: Step::Starting,
+            ..Setup::default()
+        };
+        setup.daemon_started(Ok(true));
+        assert_eq!(setup.step, Step::Password);
+        assert_eq!(setup.key(Key::Enter), Action::None);
+        for ch in "pw".chars() {
+            setup.key(Key::Char(ch));
+        }
+        assert_eq!(setup.key(Key::Enter), Action::Linger("pw".into()));
+        assert!(setup.password.is_empty());
+        setup.lingered(Err("That password was not accepted. Try again.".into()));
+        assert_eq!(setup.step, Step::Password);
+        assert!(setup.note.is_some());
+        setup.key(Key::Char('x'));
+        setup.key(Key::Enter);
+        setup.lingered(Ok(()));
+        assert_eq!(setup.step, Step::Done);
+        assert!(setup.linger);
+    }
+
+    #[test]
+    fn the_setup_waits_for_the_model() {
+        let (mut app, _) = App::new(Some(profile()), Vec::new());
+        app.setup = Some(Setup::default());
+        // Checking: ⏎ still starts the chat as before.
+        assert!(!app.in_setup());
+        assert_eq!(app.key(Key::Enter), Action::Start);
+    }
 
     fn found() -> Discovery {
         Discovery {
@@ -646,7 +1005,13 @@ mod tests {
         app.finished(Ok((profile(), "saved".into(), status)));
         assert_eq!(app.view, View::Connected);
         assert!(app.online());
-        assert_eq!(app.key(Key::Enter), Action::Start);
+        // A model just added: the setup follows, its first ⏎ answers auto.
+        assert!(app.in_setup());
+        assert_eq!(app.key(Key::Enter), Action::None);
+        assert_eq!(
+            app.setup.as_ref().map(|setup| &setup.step),
+            Some(&Step::Security)
+        );
     }
 
     #[test]

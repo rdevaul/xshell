@@ -3,6 +3,7 @@
 //! to add one. See docs/welcome-screen.md.
 
 mod app;
+mod daemon;
 mod endpoint;
 mod galaxy;
 mod logo;
@@ -13,7 +14,7 @@ mod term;
 
 use crate::config::{ModelProfile, XshellConfig};
 use anyhow::Result;
-use app::{Action, App, Chat, Field, Profile, Status, View};
+use app::{Action, App, Chat, Field, Profile, Setup, Status, Step, View};
 pub(crate) use logo::hash;
 pub(crate) use screen::Depth;
 
@@ -85,12 +86,20 @@ const PINK: Rgb = CRIMSON;
 const AMBER: Rgb = Rgb(230, 180, 80);
 const RED: Rgb = Rgb(255, 30, 55);
 const DOT_GREY: Rgb = Rgb(85, 85, 92);
+/// The chat's gold (xterm 214): what is waiting on the person.
+const GOLD: Rgb = Rgb(255, 175, 0);
 
 enum Event {
     Checked(String, Status),
     Discovered(Result<probe::Discovery, (String, bool)>),
     Scanned(Vec<probe::Discovery>),
     Finished(Result<(Profile, String, Status), (String, bool)>),
+    /// The daemon answers (with whether systemd stops it at logout), or
+    /// did not start.
+    Daemon(Result<bool, String>),
+    /// The setup's answers could not be saved.
+    NotSaved(String),
+    Lingered(Result<(), String>),
 }
 
 fn failure(error: &anyhow::Error) -> (String, bool) {
@@ -262,7 +271,10 @@ async fn finish(
 }
 
 /// Show the welcome screen until the person starts the shell or quits.
-pub fn run(config: Option<&Path>, profile: Option<&str>) -> Result<Outcome> {
+/// The setup (auto mode, high security, sessions) follows a model that
+/// answers when `xshell setup` asked for it, when the configuration has
+/// never recorded its answers, or once a model is added.
+pub fn run(config: Option<&Path>, profile: Option<&str>, forced: bool) -> Result<Outcome> {
     let (loaded, config_path) = match XshellConfig::load(config) {
         Ok(loaded) => loaded,
         // A file named with --config or XSHELL_CONFIG that does not exist
@@ -277,8 +289,61 @@ pub fn run(config: Option<&Path>, profile: Option<&str>) -> Result<Outcome> {
     let profile = chosen_profile(&loaded, profile);
     let profiles = all_profiles(&loaded);
     let chats = saved_chats(&loaded);
+    let setup = forced || loaded.agent.approval.is_none();
     let handle = tokio::runtime::Handle::current();
-    tokio::task::block_in_place(|| show(&handle, &config_path, profile, profiles, chats))
+    tokio::task::block_in_place(|| show(&handle, &config_path, profile, profiles, chats, setup))
+}
+
+/// Save the setup's answers, then with `sessions` install `xshelld` and
+/// wait for it to answer.
+fn configure(config_path: &Path, auto: bool, high: bool, sessions: bool) -> Result<bool, String> {
+    save::save_setup(config_path, auto, high, sessions).map_err(|error| {
+        format!(
+            "Could not save the setup: {}",
+            probe::one_line(&format!("{error:#}"), 70)
+        )
+    })?;
+    if !sessions {
+        return Ok(false);
+    }
+    let Some(xshelld) = daemon::find() else {
+        return Err(
+            "xshelld is not installed. Run ./scripts/install.sh in the xshell checkout".into(),
+        );
+    };
+    daemon::install(&xshelld, config_path).map_err(|reason| probe::one_line(&reason, 90))?;
+    for _ in 0..20 {
+        if daemon::answers(config_path) {
+            return Ok(daemon::needs_linger());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Err("xshelld started but does not answer".into())
+}
+
+/// With the settings open: watch for the daemon, starting it again every
+/// few seconds, until it answers or `stop` is set.
+fn wait_for_daemon(
+    config_path: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+    events: &mpsc::Sender<Event>,
+) {
+    let xshelld = daemon::find();
+    for tick in 0u32.. {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if daemon::answers(config_path) {
+            let _ = events.send(Event::Daemon(Ok(daemon::needs_linger())));
+            return;
+        }
+        if tick % 8 == 7
+            && let Some(xshelld) = &xshelld
+        {
+            let _ = daemon::install(xshelld, config_path);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 /// The chats the session service holds, if it is enabled and running.
@@ -333,6 +398,7 @@ fn show(
     profile: Option<Profile>,
     profiles: Vec<Profile>,
     chats: Vec<Chat>,
+    setup: bool,
 ) -> Result<Outcome> {
     let mut terminal = RawTerminal::enter()?;
     let report = terminal.query();
@@ -352,6 +418,11 @@ fn show(
     let (events, inbox) = mpsc::channel::<Event>();
     let (mut app, first) = App::new(profile, chats);
     app.profiles = profiles;
+    if setup {
+        app.setup = Some(Setup::default());
+    }
+    // Set to stop waiting for the daemon.
+    let mut waiting: Option<std::sync::Arc<std::sync::atomic::AtomicBool>> = None;
     let mut pending = vec![first];
     let mut last = Instant::now();
     let mut size = (0, 0);
@@ -405,6 +476,49 @@ fn show(
                         let _ = events.send(Event::Discovered(result));
                     });
                 }
+                Action::Configure {
+                    auto,
+                    high,
+                    sessions,
+                } => {
+                    let events = events.clone();
+                    let path = config_path.to_owned();
+                    handle.spawn_blocking(move || {
+                        let result = configure(&path, auto, high, sessions);
+                        let _ = events.send(if sessions {
+                            Event::Daemon(result)
+                        } else {
+                            match result {
+                                Ok(_) => return,
+                                Err(reason) => Event::NotSaved(reason),
+                            }
+                        });
+                    });
+                }
+                Action::OpenSettings => {
+                    daemon::open_settings();
+                    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    waiting = Some(std::sync::Arc::clone(&stop));
+                    let events = events.clone();
+                    let path = config_path.to_owned();
+                    std::thread::spawn(move || wait_for_daemon(&path, &stop, &events));
+                }
+                Action::StopWaiting { auto, high } => {
+                    if let Some(stop) = waiting.take() {
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    pending.push(Action::Configure {
+                        auto,
+                        high,
+                        sessions: false,
+                    });
+                }
+                Action::Linger(password) => {
+                    let events = events.clone();
+                    handle.spawn_blocking(move || {
+                        let _ = events.send(Event::Lingered(daemon::enable_linger(&password)));
+                    });
+                }
                 Action::Finish { found, model, key } => {
                     let events = events.clone();
                     let path = config_path.to_owned();
@@ -419,6 +533,21 @@ fn show(
         }
         while let Ok(event) = inbox.try_recv() {
             match event {
+                Event::Daemon(result) => {
+                    if let Some(setup) = &mut app.setup {
+                        setup.daemon_started(result);
+                    }
+                }
+                Event::NotSaved(reason) => {
+                    if let Some(setup) = &mut app.setup {
+                        setup.note = Some(reason);
+                    }
+                }
+                Event::Lingered(result) => {
+                    if let Some(setup) = &mut app.setup {
+                        setup.lingered(result);
+                    }
+                }
                 Event::Checked(name, status) => app.checked(&name, status),
                 Event::Discovered(result) => app.discovered(result),
                 Event::Scanned(servers) => app.scanned(servers),
@@ -558,6 +687,192 @@ fn status_lines(app: &App) -> Vec<Line> {
     };
     lines.push(Line::Text(vec![footer]));
     lines
+}
+
+/// One question of the setup: its name, what it means, and the answer —
+/// both choices while it is asked, the one chosen once answered.
+fn question(name: &str, meaning: &str, asked: bool, choice: bool) -> Vec<(String, Style)> {
+    let mut line = vec![
+        span(
+            format!("{name:<15}"),
+            if asked {
+                Style::default()
+            } else {
+                Style::fg(GREY)
+            },
+        ),
+        span(format!("{meaning:<44}"), Style::fg(GREY)),
+    ];
+    if asked {
+        let (yes, no) = if choice {
+            (Style::fg(CRIMSON).bold(), Style::fg(DIM))
+        } else {
+            (Style::fg(DIM), Style::fg(CRIMSON).bold())
+        };
+        line.push(span(if choice { "› yes" } else { "  yes" }, yes));
+        line.push(span(if choice { "    no" } else { "  › no" }, no));
+    } else {
+        // As wide as the choices, so the block does not move once answered.
+        line.push(span(
+            if choice { "  yes      " } else { "  no       " },
+            Style::default(),
+        ));
+    }
+    line
+}
+
+/// The setup in place of the model's details: the model on one line, then
+/// the questions so far, then the step under way.
+fn setup_lines(lines: &mut Vec<Line>, setup: &Setup, profile: &Profile) {
+    let mut block = Vec::new();
+    // The model that answered, left-aligned with the questions.
+    let mut model = vec![span("●", Style::fg(CRIMSON)), span(" ", Style::default())];
+    model.extend(red_spans(&probe::one_line(&profile.model, 40)));
+    model.push(span(
+        format!("  connected · {}", profile.name),
+        Style::fg(GREY),
+    ));
+    block.push(model);
+    block.push(Vec::new());
+    let order = [
+        (
+            Step::Auto,
+            "Auto mode",
+            "run the agent's commands without asking",
+        ),
+        (
+            Step::Security,
+            "High security",
+            "ask before every command, even in auto",
+        ),
+        (
+            Step::Sessions,
+            "Sessions",
+            "keep chats running in xshelld, the daemon",
+        ),
+    ];
+    let reached = match setup.step {
+        Step::Auto => 0,
+        Step::Security => 1,
+        Step::Sessions => 2,
+        _ => 3,
+    };
+    for (index, (_, name, meaning)) in order.iter().enumerate() {
+        if index > reached {
+            break;
+        }
+        let asked = index == reached;
+        let answer = match index {
+            _ if asked => setup.choice,
+            0 => setup.auto,
+            1 => setup.high,
+            _ => setup.sessions,
+        };
+        block.push(question(name, meaning, asked, answer));
+    }
+    let dots = ".".repeat(1 + (setup.since.elapsed().as_millis() / 400 % 3) as usize);
+    let mut keys_line: Vec<(&str, &str)> = Vec::new();
+    match &setup.step {
+        Step::Auto | Step::Security | Step::Sessions => {
+            keys_line.extend([("esc", "skip"), ("←→", "change"), ("⏎", "accept")]);
+        }
+        Step::Starting => {
+            block.push(Vec::new());
+            block.push(vec![span(
+                format!("Starting xshelld{dots}"),
+                Style::fg(GREY),
+            )]);
+            keys_line.push(("esc", "go on without sessions"));
+        }
+        Step::Blocked(reason) => {
+            block.push(Vec::new());
+            block.push(vec![span(
+                "macOS has not let xshelld run in the background yet.",
+                Style::default(),
+            )]);
+            block.push(vec![span(
+                "Switch it on in System Settings › General › Login Items.",
+                Style::default(),
+            )]);
+            block.push(vec![span(
+                probe::one_line(reason, 70),
+                Style::fg(DIM).italic(),
+            )]);
+            keys_line.extend([("esc", "go on without sessions"), ("⏎", "open settings")]);
+        }
+        Step::Waiting => {
+            block.push(Vec::new());
+            block.push(vec![span(
+                format!("Waiting for xshelld{dots}"),
+                Style::fg(GOLD),
+            )]);
+            block.push(vec![span(
+                "Switch xshelld on under Allow in the Background.",
+                Style::fg(GREY),
+            )]);
+            block.push(vec![span(
+                "xshell goes on by itself once it runs.",
+                Style::fg(GREY),
+            )]);
+            keys_line.push(("esc", "go on without sessions"));
+        }
+        Step::Failed(reason) => {
+            block.push(Vec::new());
+            block.push(vec![span("xshelld did not start.", Style::fg(RED))]);
+            block.push(vec![span(probe::one_line(reason, 70), Style::fg(GREY))]);
+            keys_line.extend([("esc", "go on without sessions"), ("⏎", "try again")]);
+        }
+        Step::Password | Step::Lingering => {
+            block.push(Vec::new());
+            block.push(vec![span("✓ xshelld is running", Style::fg(GREY))]);
+            block.push(vec![span(
+                "Keep it running after you log out? That needs sudo once:",
+                Style::default(),
+            )]);
+            block.push(vec![span(
+                format!(
+                    "loginctl enable-linger {}",
+                    std::env::var("USER").unwrap_or_default()
+                ),
+                Style::fg(GREY),
+            )]);
+            block.push(Vec::new());
+            let mut field = vec![
+                span("Password  ", Style::default()),
+                span("•".repeat(setup.password.chars().count()), Style::default()),
+            ];
+            if setup.step == Step::Lingering {
+                field.push(span(format!("  checking{dots}"), Style::fg(GREY)));
+            } else {
+                field.push(span("▌", Style::fg(CRIMSON)));
+            }
+            block.push(field);
+            if let Some(note) = &setup.note {
+                block.push(vec![span(note.clone(), Style::fg(RED))]);
+            }
+            keys_line.extend([("esc", "skip"), ("⏎", "enable")]);
+        }
+        Step::Done => {
+            block.push(Vec::new());
+            let mut done = vec![span("✓ ", Style::fg(CRIMSON).bold())];
+            done.push(span(
+                match (setup.sessions && setup.daemon, setup.linger) {
+                    (true, true) => "All set · xshelld runs your sessions, after logout too",
+                    (true, false) => "All set · xshelld runs your sessions",
+                    _ => "All set · sessions are off, //new still starts a fresh chat",
+                },
+                Style::default(),
+            ));
+            block.push(done);
+            if let Some(note) = &setup.note {
+                block.push(vec![span(probe::one_line(note, 80), Style::fg(RED))]);
+            }
+            keys_line.extend([("ctrl-c", "quit"), ("⏎", "new chat")]);
+        }
+    }
+    lines.push(Line::Block(block));
+    lines.push(Line::Gap);
+    lines.push(Line::Text(keys(&keys_line)));
 }
 
 fn form_lines(app: &App) -> Vec<Line> {
@@ -748,6 +1063,11 @@ fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, 
             }
             pairs.push(("⏎", "configure"));
             lines.push(Line::Text(keys(&pairs)));
+        }
+        View::Connected if app.in_setup() => {
+            if let (Some(setup), Some(profile)) = (&app.setup, &app.profile) {
+                setup_lines(&mut lines, setup, profile);
+            }
         }
         View::Connected => {
             lines.extend(status_lines(app));
@@ -1089,6 +1409,49 @@ fn half_block(frame: &mut Frame, x: isize, y: isize, upper: Px, lower: Px, depth
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_setup_step_draws_at_every_size() {
+        let mut mark = Mark::new(false);
+        let galaxy = galaxy::Galaxy::new(false);
+        let mut app = app(true);
+        app.view = View::Connected;
+        app.status = Status::Online {
+            latency: Duration::from_millis(9),
+            kind: probe::ServerKind::Ollama,
+            info: probe::ModelInfo::default(),
+            missing: false,
+        };
+        for step in [
+            Step::Auto,
+            Step::Security,
+            Step::Sessions,
+            Step::Starting,
+            Step::Blocked("Bootstrap failed: 5: Input/output error".into()),
+            Step::Waiting,
+            Step::Failed("xshelld is not installed".into()),
+            Step::Password,
+            Step::Lingering,
+            Step::Done,
+        ] {
+            app.setup = Some(Setup {
+                step: step.clone(),
+                note: Some("That password was not accepted. Try again.".into()),
+                ..Setup::default()
+            });
+            assert!(app.in_setup());
+            for (w, h) in [(1, 1), (20, 5), (40, 12), (80, 24), (120, 40)] {
+                let mut frame = Frame::new(w, h, Some(BACKGROUND));
+                draw(&mut frame, &app, &mut mark, &galaxy, Depth::Truecolor);
+                if (w, h) == (120, 40) {
+                    let shown = text(&frame);
+                    // The model's details give way to one line.
+                    assert!(shown.contains("● qwen3:8b  connected · gpu-box"), "{shown}");
+                    assert!(!shown.contains("Online"), "{shown}");
+                }
+            }
+        }
+    }
 
     fn app(view_profile: bool) -> App {
         let profile = view_profile.then(|| Profile {

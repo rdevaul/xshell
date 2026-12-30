@@ -20,6 +20,7 @@ pub(crate) fn splash_hash(a: i32, b: i32) -> u32 {
 }
 mod tools;
 mod turn;
+mod typo;
 mod util;
 mod view;
 
@@ -94,14 +95,18 @@ struct Args {
     approval_policy: Option<PathBuf>,
 
     #[arg(
-        long,
+        long = "approval",
         global = true,
         env = "XSHELL_APPROVAL",
         value_enum,
-        default_value = "ask",
         help = "Approval policy: ask (prompt, default), auto (run all but writes to sensitive \
-paths), auto-sensitive (run all), off (deny shell)"
+paths), auto-sensitive (run all), off (deny shell). Unset, [agent] approval in the \
+configuration chooses"
     )]
+    approval_choice: Option<ApprovalPolicy>,
+
+    /// The policy in force: `approval_choice`, else the configuration's.
+    #[arg(skip)]
     approval: ApprovalPolicy,
 
     #[arg(
@@ -174,21 +179,6 @@ async fn main() -> std::process::ExitCode {
 
 async fn run() -> Result<()> {
     let mut args = Args::parse();
-    if args.approve_sensitive_writes {
-        match args.approval {
-            ApprovalPolicy::Auto | ApprovalPolicy::AutoSensitive => {
-                args.approval = ApprovalPolicy::AutoSensitive;
-            }
-            other => {
-                eprintln!(
-                    "xshell: --approve-sensitive-writes needs --approval auto (the approval is {})",
-                    clap::ValueEnum::to_possible_value(&other)
-                        .map_or_else(String::new, |value| value.get_name().to_owned())
-                );
-                std::process::exit(2);
-            }
-        }
-    }
     if let Some(Command::Skills(skills)) = args
         .command
         .take_if(|command| matches!(command, Command::Skills(_)))
@@ -206,10 +196,36 @@ async fn run() -> Result<()> {
     }
     let chose_model = args.provider.is_some() || args.model.is_some() || args.base_url.is_some();
     if args.command.is_none() && (setup || !chose_model) && splash::wanted(setup) {
-        match splash::run(args.config.as_deref(), args.profile.as_deref())? {
+        match splash::run(args.config.as_deref(), args.profile.as_deref(), setup)? {
             splash::Outcome::Quit => return Ok(()),
             splash::Outcome::Start(Some(session)) => args.session = Some(session),
             splash::Outcome::Start(None) => {}
+        }
+    }
+    // The approval policy: the command line's or XSHELL_APPROVAL, else the
+    // configuration's [agent] approval (the welcome screen's setup writes
+    // it), clamped by high security mode.
+    let configured = XshellConfig::load(args.config.as_deref())
+        .map(|(config, _)| config.agent)
+        .unwrap_or_default();
+    let (approval, note) = configured.approval(args.approval_choice);
+    if let Some(note) = note {
+        eprintln!("xshell: {note}");
+    }
+    args.approval = approval;
+    if args.approve_sensitive_writes {
+        match args.approval {
+            ApprovalPolicy::Auto | ApprovalPolicy::AutoSensitive => {
+                args.approval = ApprovalPolicy::AutoSensitive;
+            }
+            other => {
+                eprintln!(
+                    "xshell: --approve-sensitive-writes needs --approval auto (the approval is {})",
+                    clap::ValueEnum::to_possible_value(&other)
+                        .map_or_else(String::new, |value| value.get_name().to_owned())
+                );
+                std::process::exit(2);
+            }
         }
     }
     if let Some(command) = args.command.take() {
@@ -252,6 +268,11 @@ async fn run() -> Result<()> {
         std::process::exit(code);
     }
     let (model_config, config_path) = XshellConfig::load(args.config.as_deref())?;
+    // The built-in guide to xshell, after the system prompt, when the
+    // configuration asks for it.
+    if model_config.agent.guide {
+        args.system_prompt = config::with_guide(&args.system_prompt);
+    }
     let render_options =
         RenderOptions::resolve(&model_config.rendering, args.markdown, args.color)?;
     let pty_escape = xshell_pty::parse_escape_prefix(&model_config.session_fabric.pty_escape)?;
@@ -521,6 +542,21 @@ async fn run() -> Result<()> {
             let _ = editor.add_history_entry(line.as_str());
         }
 
+        // A mistyped //command: offer the nearest one; ⏎ runs it instead.
+        let line = match classify_input(&line) {
+            InputRoute::Control(ControlCommand::Unknown { name, .. }) => {
+                match typo::suggest(&name) {
+                    Some(command)
+                        if typo::confirm(&format!("//{name}"), &format!("//{command}")) =>
+                    {
+                        typo::corrected(&line, &name, command)
+                    }
+                    Some(_) => continue,
+                    None => line,
+                }
+            }
+            _ => line,
+        };
         let route = apply_sticky_shell_mode(classify_input(&line), &mut sticky_shell);
         if !matches!(route, InputRoute::Empty) {
             // Control commands never reach the daemon; always record them.
@@ -663,6 +699,16 @@ async fn run() -> Result<()> {
                     audit_logical_session_detached(&mut audit, detached.as_ref(), "quit")?;
                 }
                 break "quit";
+            }
+            // //audit status reports; //audit [SESSION] opens the browser.
+            InputRoute::Control(ControlCommand::Audit(audit_args))
+                if audit_args.first().is_none_or(|first| first != "status") =>
+            {
+                if let Err(error) =
+                    audit::browse(&model_config.audit, audit_args.first().map(String::as_str))
+                {
+                    crate::chat::notice(&crate::util::shown(&error));
+                }
             }
             InputRoute::Control(ControlCommand::History) => {
                 for (index, entry) in editor.history().iter().enumerate() {
