@@ -377,7 +377,9 @@ impl Mark {
                     let base = palette(t * 0.6 + phase).map(|q| q * light);
                     ([l, l, l], lerp(base, [255.0; 3], sheen))
                 } else {
-                    let light = 0.2 + 0.24 * s.abs();
+                    // The side, lit nearly as well as the face when it turns
+                    // toward the viewer, so an edge-on letter stays visible.
+                    let light = 0.45 + 0.4 * s.abs();
                     let l = light * (1.0 - 0.3 * t) * 255.0;
                     let hue = palette(t * 0.6 + phase).map(|q| (q * light * 1.25).min(255.0));
                     ([l, l, l], hue)
