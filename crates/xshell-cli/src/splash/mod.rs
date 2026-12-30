@@ -470,7 +470,7 @@ fn status_lines(app: &App) -> Vec<Line> {
             missing: false,
             kind,
             ..
-        } => (RED, Some(*kind)),
+        } => (CRIMSON, Some(*kind)),
         Status::Online { kind, .. } => (DOT_GREY, Some(*kind)),
         Status::Offline(_) => (DOT_GREY, None),
     };
