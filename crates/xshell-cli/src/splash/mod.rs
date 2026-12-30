@@ -52,8 +52,30 @@ const KEY: Rgb = Rgb(215, 215, 215);
 /// One red for the screen's text, as on the chat's bottom row (#e10f32;
 /// xterm 160 in 256 colours).
 const CRIMSON: Rgb = Rgb(225, 15, 50);
+
+/// The colour of character `index` of `count` in a word set in xshell's
+/// red: a subtle gradient from a slightly orange red to a slightly crimson
+/// one, averaging the red above.
+pub(crate) fn red_gradient(index: usize, count: usize) -> Rgb {
+    const FROM: [f32; 3] = [238.0, 52.0, 30.0];
+    const TO: [f32; 3] = [214.0, 6.0, 70.0];
+    let t = if count > 1 {
+        index as f32 / (count - 1) as f32
+    } else {
+        0.5
+    };
+    Rgb::from_f32(logo::lerp(FROM, TO, t))
+}
+
+/// `text` as spans in the red gradient, bold.
+fn red_spans(text: &str) -> Vec<(String, Style)> {
+    let count = text.chars().count();
+    text.chars()
+        .enumerate()
+        .map(|(index, ch)| span(ch.to_string(), Style::fg(red_gradient(index, count)).bold()))
+        .collect()
+}
 const PINK: Rgb = CRIMSON;
-const NAME: Rgb = CRIMSON;
 const AMBER: Rgb = Rgb(230, 180, 80);
 const RED: Rgb = Rgb(255, 30, 55);
 const DOT_GREY: Rgb = Rgb(85, 85, 92);
@@ -328,6 +350,8 @@ fn show(
     let mut pending = vec![first];
     let mut last = Instant::now();
     let mut size = (0, 0);
+    // 20 frames a second, over SSH too (XSHELL_FRAME_MS overrides).
+    let frame_every = Duration::from_millis(crate::util::frame_ms(50, 50));
     loop {
         for action in std::mem::take(&mut pending) {
             match action {
@@ -417,7 +441,7 @@ fn show(
         let mut frame = Frame::new(size.0, size.1, background);
         draw(&mut frame, &app, &mut mark, &galaxy, depth);
         terminal.write(&screen.render(&frame));
-        for key in terminal.keys(Duration::from_millis(50)) {
+        for key in terminal.keys(frame_every) {
             pending.push(app.key(key));
         }
     }
@@ -477,11 +501,9 @@ fn status_lines(app: &App) -> Vec<Line> {
         || profile.name.clone(),
         |kind| format!("{} ({})", profile.name, kind.label()),
     );
-    let mut lines = vec![Line::Text(vec![
-        span("●", Style::fg(dot)),
-        span(" ", Style::default()),
-        span(profile.model.clone(), Style::fg(NAME).bold()),
-    ])];
+    let mut line = vec![span("●", Style::fg(dot)), span(" ", Style::default())];
+    line.extend(red_spans(&profile.model));
+    let mut lines = vec![Line::Text(line)];
     let status = match &app.status {
         Status::Checking => format!("Checking {}…", profile.base_url),
         Status::Offline(reason) => format!("Offline · {reason} · {server}"),
@@ -681,7 +703,7 @@ fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, 
     let online = app.online();
     let mut title = vec![span("Welcome to ", Style::fg(Rgb(166, 166, 166)))];
     if online {
-        title.push(span("xshell", Style::fg(CRIMSON).bold()));
+        title.extend(red_spans("xshell"));
     } else {
         title.push(span("xshell", Style::default()));
     }

@@ -547,7 +547,7 @@ pub(crate) fn turn_started(input_bytes: usize) {
             // Through the turn, and the dot's closing animation after it.
             while active() && (WORKING.load(Ordering::Relaxed) || closing()) {
                 redraw_model_bar();
-                std::thread::sleep(Duration::from_millis(40));
+                std::thread::sleep(Duration::from_millis(crate::util::frame_ms(40, 150)));
             }
             TICKING.store(false, Ordering::Relaxed);
             if active() {
@@ -576,13 +576,25 @@ fn redraw_model_bar() {
         .ok()
         .and_then(|bars| bars.clone())
         .unwrap_or_default();
+    let line = clip(&model_bar_line(&bars, columns), columns);
+    // Only sent when it changed: over SSH every write crosses the network.
+    if let Ok(mut last) = LAST_BAR.lock() {
+        if *last == line {
+            return;
+        }
+        last.clone_from(&line);
+    }
     write_now(&format!(
         // Overwritten in place, then the rest of the row cleared: no flicker.
-        "\x1b7\x1b[{rows};1H{}\x1b[K\x1b8",
-        clip(&model_bar_line(&bars, columns), columns)
+        // The cursor is hidden while it visits the bar, so a slow link
+        // never shows it jumping.
+        "\x1b[?25l\x1b7\x1b[{rows};1H{line}\x1b[K\x1b8\x1b[?25h"
     ));
     set_title();
 }
+
+/// The bottom row as last sent.
+static LAST_BAR: Mutex<String> = Mutex::new(String::new());
 
 /// A model response reported its token counts.
 pub(crate) fn record_usage(usage: &xshell_core::TokenUsage) {
@@ -884,8 +896,12 @@ fn letter(index: usize, failed: bool) -> String {
     if failed {
         return format!("{}{ch}{RESET}", white());
     }
-    // One red for every letter (#e10f32; xterm 160 in 256 colours).
-    format!("\x1b[1m{}{ch}{RESET}", fg(225, 15, 50, 160))
+    // The red gradient: a touch orange at the x, a touch crimson at the l.
+    let colour = crate::splash::red_gradient(index, DOT_CELLS);
+    format!(
+        "\x1b[1m{}{ch}{RESET}",
+        fg(colour.0, colour.1, colour.2, crate::splash::to_256(colour))
+    )
 }
 
 /// A glitch glyph in the galaxy's gold.

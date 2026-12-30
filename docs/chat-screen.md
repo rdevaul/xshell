@@ -89,6 +89,11 @@ the PTY escape prefix). **Ctrl-C during a turn** cancels the turn (it stops at i
 and the prompt comes back; it no longer ends xshell with the terminal still
 in the frame's colours.
 
+**Over SSH** (`SSH_CONNECTION`, `SSH_TTY` or `SSH_CLIENT` set) the bar redraws
+about seven times a second instead of 25, only when it changed, with the
+cursor hidden while it visits the bar; `XSHELL_FRAME_MS` sets the interval
+by hand.
+
 `XSHELL_PLAIN_CHAT=1` leaves the terminal as it is: no frame, no background,
 plain prompt. Without a terminal, or with `NO_COLOR` or `TERM=dumb`, the frame
 is not drawn either.

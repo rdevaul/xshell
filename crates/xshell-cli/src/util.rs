@@ -104,3 +104,20 @@ mod help_hint_tests {
         assert_eq!(shown, 3);
     }
 }
+
+/// Milliseconds between animation frames: `XSHELL_FRAME_MS` when set,
+/// else `local` here and `remote` over SSH, where every frame crosses the
+/// network.
+pub(crate) fn frame_ms(local: u64, remote: u64) -> u64 {
+    if let Some(ms) = std::env::var("XSHELL_FRAME_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|ms| (10..=2000).contains(ms))
+    {
+        return ms;
+    }
+    let over_ssh = ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    if over_ssh { remote } else { local }
+}
