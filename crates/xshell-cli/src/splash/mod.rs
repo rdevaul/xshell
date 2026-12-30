@@ -14,6 +14,7 @@ mod term;
 use crate::config::{ModelProfile, XshellConfig};
 use anyhow::Result;
 use app::{Action, App, Chat, Field, Profile, Status, View};
+pub(crate) use logo::hash;
 use logo::{Mark, Px, rgb};
 use screen::{Depth, Frame, Rgb, Screen, Style};
 use std::path::Path;

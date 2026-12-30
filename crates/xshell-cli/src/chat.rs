@@ -447,7 +447,7 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
         _ => (0, short(used)),
     };
     let model: String = bars.model.chars().take(24).collect();
-    let left_width = MARGIN.len() + 3 + model.chars().count() + 2 + 9 + 1 + 10 + 1 + 6;
+    let left_width = MARGIN.len() + 4 + model.chars().count() + 2 + 9 + 1 + 10 + 1 + 6;
     let right_width = 12 + 1 + 11;
     let gap = columns.saturating_sub(left_width + right_width + 2);
     if !styled() {
@@ -462,7 +462,7 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
         );
     }
     let dot = if failed {
-        format!("{}●{RESET} ", fg(85, 85, 92, 240))
+        format!(" {}●{RESET} ", fg(85, 85, 92, 240))
     } else if working {
         thinking_dot(
             stats
@@ -471,7 +471,7 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
                 .map_or(0.0, |started| started.elapsed().as_secs_f32()),
         )
     } else {
-        format!("{}●{RESET} ", fg(255, 59, 78, 203))
+        format!(" {}●{RESET} ", fg(255, 59, 78, 203))
     };
     let mut line = format!(
         "{MARGIN}{dot} {}{model}{RESET}  {}{}{RESET} {}{}{RESET} {}{time:>6}{RESET}",
@@ -496,11 +496,18 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
     line
 }
 
-/// The thinking dot: the design's tiny spiral galaxy, two braille cells
-/// wide, turning while the model works. Its stars walk the brand colours,
-/// and now and then one cell glitches red or blue.
+/// Cells the thinking galaxy spans; braille gives each 2×4 dots.
+const DOT_CELLS: usize = 3;
+
+/// The thinking dot, after the design's "galaxy, speckled glitch": the red
+/// dot opens into a small tilted two-armed spiral that turns while the
+/// model works. Each star takes its own colour from the brand palette and
+/// fades toward the rim; each frame a few stars slip a dot sideways and
+/// split red or blue, or drop out. Drawn in braille, `DOT_CELLS` cells wide.
 fn thinking_dot(seconds: f32) -> String {
-    // The design's stars: a tilted two-armed spiral.
+    const COLUMNS: usize = DOT_CELLS * 2;
+    const ROWS: usize = 4;
+    // The design's stars.
     let mut seed: u32 = 0x0d07;
     let mut next = || {
         seed = seed.wrapping_add(0x6D2B_79F5);
@@ -509,50 +516,151 @@ fn thinking_dot(seconds: f32) -> String {
         t = (t.wrapping_add((t ^ (t >> 7)).wrapping_mul(61 | t))) ^ t;
         (t ^ (t >> 14)) as f32 / 4_294_967_296.0
     };
-    let tilt: f32 = -0.42;
-    let (tilt_sin, tilt_cos) = tilt.sin_cos();
-    let mut dots = [0u8; 16];
-    for i in 0..46 {
+    // It opens from the dot over the first moments of the turn.
+    let open = (seconds / 0.8).clamp(0.0, 1.0);
+    let morph = open * open * (3.0 - 2.0 * open);
+    let (tilt_sin, tilt_cos) = (-0.42f32).sin_cos();
+    let frame = (seconds * 10.0) as u32;
+    // Light and colour gathered per dot.
+    let mut light = [0.0f32; COLUMNS * ROWS];
+    let mut colour = [[0.0f32; 3]; COLUMNS * ROWS];
+    let mut add = |column: f32, row: f32, level: f32, rgb: [f32; 3]| {
+        if (0.0..COLUMNS as f32).contains(&column) && (0.0..ROWS as f32).contains(&row) {
+            let at = row as usize * COLUMNS + column as usize;
+            light[at] += level;
+            for (sum, channel) in colour[at].iter_mut().zip(rgb) {
+                *sum += channel * level;
+            }
+        }
+    };
+    let centre = (COLUMNS as f32 / 2.0, ROWS as f32 / 2.0);
+    // The core: the red dot, paling a little as the galaxy opens.
+    let core = super_lerp([255.0, 59.0, 78.0], [255.0, 210.0, 220.0], morph * 0.4);
+    add(centre.0 - 0.5, centre.1 - 0.5, 1.0, core);
+    if morph < 0.3 {
+        add(centre.0 - 0.5, centre.1 + 0.5, 1.0, core);
+        add(centre.0 + 0.5, centre.1 - 0.5, 1.0, core);
+        add(centre.0 + 0.5, centre.1 + 0.5, 1.0, core);
+    }
+    let angle = seconds * 2.4;
+    for i in 0..46u32 {
         let r = 0.15 + next().powf(0.9) * 0.85;
         let theta = (i % 2) as f32 * std::f32::consts::PI + r * 4.6 + (next() - 0.5) * 0.7;
-        let angle = theta + seconds * 2.2;
-        let (x, y) = (r * angle.cos(), r * angle.sin() * 0.45);
-        let (x, y) = (x * tilt_cos - y * tilt_sin, x * tilt_sin + y * tilt_cos);
-        let (column, row) = (2.0 + x * 2.0, 2.0 + y * 4.0);
-        if (0.0..4.0).contains(&column) && (0.0..4.0).contains(&row) {
-            let at = row as usize * 4 + column as usize;
-            dots[at] = dots[at].saturating_add(1);
+        let hue = next();
+        if morph < 0.03 {
+            continue;
         }
+        // Speckled glitch: a few stars each frame drop out, or slip a dot
+        // and split red or blue.
+        let roll = (crate::splash_hash(i as i32, frame as i32) % 1000) as f32 / 1000.0;
+        if roll < 0.03 {
+            continue;
+        }
+        let slip = if roll < 0.06 {
+            -1.0
+        } else if roll < 0.09 {
+            1.0
+        } else {
+            0.0
+        };
+        let a = theta + angle * (1.0 + 0.2 * (1.0 - r));
+        let reach = r * morph;
+        let (x, y) = (reach * a.cos(), reach * a.sin() * 0.6);
+        let (x, y) = (x * tilt_cos - y * tilt_sin, x * tilt_sin + y * tilt_cos);
+        let column = centre.0 + x * (COLUMNS as f32 / 2.0) + slip;
+        let row = centre.1 + y * (ROWS as f32 / 2.0) * 1.6;
+        let rgb = if slip < 0.0 {
+            [255.0, 60.0, 80.0]
+        } else if slip > 0.0 {
+            [90.0, 140.0, 255.0]
+        } else {
+            brand(hue * 0.6 + seconds / 24.0)
+        };
+        add(column, row, (0.5 + 0.5 * (1.0 - r)) * morph, rgb);
     }
-    // Braille: dots (column, row) in a 2×4 cell to bits.
-    const BITS: [[u32; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
-    let colours = [(255, 0, 95, 197), (215, 0, 95, 161), (255, 135, 0, 208)];
-    let step = (seconds * 4.0) as usize;
-    let glitch = ((seconds * 10.0) as u32).is_multiple_of(23);
+    // Braille: a dot's (column, row) in its 2×4 cell to its bit.
+    let bit = |column: usize, row: usize| -> u32 {
+        match (column, row) {
+            (0, 3) => 0x40,
+            (1, 3) => 0x80,
+            (0, row) => 1 << row,
+            (_, row) => 0x08 << row,
+        }
+    };
     let mut out = String::new();
-    for cell in 0..2 {
+    for cell in 0..DOT_CELLS {
         let mut bits = 0u32;
-        for row in 0..4 {
+        let mut sum = [0.0f32; 3];
+        let mut total = 0.0f32;
+        for row in 0..ROWS {
             for column in 0..2 {
-                if dots[row * 4 + cell * 2 + column] > 0 {
-                    bits |= BITS[column][row];
+                let at = row * COLUMNS + cell * 2 + column;
+                if light[at] >= 0.35 {
+                    bits |= bit(column, row);
+                    total += light[at];
+                    for (s, c) in sum.iter_mut().zip(colour[at]) {
+                        *s += c;
+                    }
                 }
             }
         }
-        let (r, g, b, fallback) = if glitch && cell == step % 2 {
-            if step % 4 < 2 {
-                (255, 60, 80, 203)
-            } else {
-                (90, 140, 255, 69)
-            }
-        } else {
-            colours[(step + cell) % colours.len()]
-        };
-        let ch = char::from_u32(0x2800 + bits.max(0x01)).unwrap_or('⠁');
-        out.push_str(&format!("{}{ch}", fg(r, g, b, fallback)));
+        if bits == 0 {
+            out.push(' ');
+            continue;
+        }
+        // The cell's colour: its stars' mix, dimmer where they are faint.
+        let level = (total / bits.count_ones() as f32).min(1.0);
+        let mix = sum.map(|channel| channel / total.max(1e-3) * (0.55 + 0.45 * level));
+        let to = |channel: f32| channel.round().clamp(0.0, 255.0) as u8;
+        let (r, g, b) = (to(mix[0]), to(mix[1]), to(mix[2]));
+        let ch = char::from_u32(0x2800 + bits).unwrap_or('⠁');
+        out.push_str(&format!("{}{ch}", fg(r, g, b, nearest_brand_256(r, g, b))));
     }
     out.push_str(RESET);
     out
+}
+
+fn super_lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+/// The brand palette, looping red → hot red (197) → crimson (161) →
+/// orange (208), as the welcome screen's mark uses it.
+fn brand(t: f32) -> [f32; 3] {
+    const STOPS: [[f32; 3]; 5] = [
+        [255.0, 59.0, 78.0],
+        [255.0, 0.0, 95.0],
+        [215.0, 0.0, 95.0],
+        [255.0, 135.0, 0.0],
+        [255.0, 59.0, 78.0],
+    ];
+    let t = t.rem_euclid(1.0) * 4.0;
+    let index = (t as usize).min(3);
+    super_lerp(STOPS[index], STOPS[index + 1], t - index as f32)
+}
+
+/// The 256-colour entry for a dot colour: red, the brand reds and orange.
+fn nearest_brand_256(r: u8, g: u8, b: u8) -> u8 {
+    const ENTRIES: [(u8, u8, u8, u8); 6] = [
+        (255, 59, 78, 203),
+        (255, 0, 95, 197),
+        (215, 0, 95, 161),
+        (255, 135, 0, 208),
+        (90, 140, 255, 69),
+        (255, 210, 220, 224),
+    ];
+    let distance = |(er, eg, eb, _): &(u8, u8, u8, u8)| {
+        let d = |x: u8, y: u8| (i32::from(x) - i32::from(y)).pow(2);
+        d(r, *er) + d(g, *eg) + d(b, *eb)
+    };
+    ENTRIES
+        .iter()
+        .min_by_key(|entry| distance(entry))
+        .map_or(203, |entry| entry.3)
 }
 
 /// The tool request line, as the design shows it: dim, with a shell
@@ -761,16 +869,32 @@ mod tests {
     }
 
     #[test]
-    fn the_thinking_dot_is_two_braille_cells() {
-        for step in 0..40 {
-            let dot = thinking_dot(step as f32 * 0.1);
-            let cells: Vec<char> = dot
+    fn the_thinking_dot_opens_into_a_turning_galaxy() {
+        let visible = |seconds: f32| -> usize {
+            thinking_dot(seconds)
                 .chars()
                 .filter(|ch| ('\u{2800}'..='\u{28ff}').contains(ch))
+                .map(|ch| (ch as u32 - 0x2800).count_ones() as usize)
+                .sum()
+        };
+        let width = |seconds: f32| {
+            let dot = thinking_dot(seconds);
+            let plain: String = dot
+                .split('\x1b')
+                .map(|part| part.split_once('m').map_or(part, |(_, rest)| rest))
                 .collect();
-            assert_eq!(cells.len(), 2, "{dot:?}");
+            plain.chars().count()
+        };
+        for step in 0..60 {
+            assert_eq!(
+                width(step as f32 * 0.1),
+                DOT_CELLS,
+                "always {DOT_CELLS} cells"
+            );
         }
-        assert_ne!(thinking_dot(0.0), thinking_dot(0.7), "it turns");
+        assert!(visible(0.0) <= 4, "a dot at first");
+        assert!(visible(2.0) > 6, "a galaxy once open");
+        assert_ne!(thinking_dot(2.0), thinking_dot(2.5), "it turns");
     }
 
     #[test]

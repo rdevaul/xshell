@@ -13,6 +13,11 @@ mod session;
 mod sessions_ui;
 mod skills;
 mod splash;
+
+/// The welcome screen's hash, for the chat's thinking dot.
+pub(crate) fn splash_hash(a: i32, b: i32) -> u32 {
+    splash::hash(a, b, 0x51ed)
+}
 mod tools;
 mod turn;
 mod util;
