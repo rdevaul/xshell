@@ -21,6 +21,8 @@ const DROP: f32 = 0.30;
 const BALL: f32 = 0.17;
 const LEAN: f32 = 0.30;
 const DEPTH: f32 = 0.30;
+/// Extra thickness when edge-on.
+const EDGE_THICKNESS: f32 = 0.42;
 const MARGIN: f32 = 1.34;
 /// Seconds for colour to sweep across.
 const PAN: f32 = 1.6;
@@ -140,7 +142,9 @@ const UNIT: f32 = 2.0 * MARGIN / H as f32;
 /// Cast a ray through the turning slab; returns the plane coordinate hit and
 /// whether it was the letter's face (rather than its side).
 fn cast(x: f32, v: f32, s: f32, c: f32) -> Option<(f32, bool)> {
-    let half = DEPTH / 2.0;
+    // Faked thickness: the slab grows as the letter turns edge-on, so its
+    // side reads as a solid edge rather than a hairline.
+    let half = (DEPTH + EDGE_THICKNESS * (1.0 - c.abs()).powi(4)) / 2.0;
     if c.abs() < 1e-3 {
         if (x * s).abs() > half {
             return None;
@@ -498,6 +502,34 @@ pub fn rgb(p: [f32; 3]) -> Rgb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pixels the letter covers when turned to `angle`.
+    fn coverage(angle: f32) -> usize {
+        let (s, c) = angle.sin_cos();
+        let mut lit = 0;
+        for py in 0..H {
+            let v = (py as f32 + 0.5 - H as f32 / 2.0) * UNIT / 0.75;
+            if v.abs() > 1.0 {
+                continue;
+            }
+            for x in 0..W {
+                if cast((x as f32 + 0.5 - W as f32 / 2.0) * UNIT, v, s, c).is_some() {
+                    lit += 1;
+                }
+            }
+        }
+        lit
+    }
+
+    #[test]
+    fn the_mark_stays_visible_edge_on() {
+        let facing = coverage(0.0);
+        for step in 0..=36 {
+            let angle = step as f32 * 5.0_f32.to_radians();
+            let seen = coverage(angle);
+            assert!(seen * 10 >= facing * 7, "{}°: {seen} of {facing}", step * 5);
+        }
+    }
 
     #[test]
     fn the_still_mark_draws_an_x_in_grey() {
