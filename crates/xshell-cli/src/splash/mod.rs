@@ -817,6 +817,23 @@ fn draw_art(frame: &mut Frame, top: isize, mark: &mut Mark, galaxy: &galaxy::Gal
     } else {
         vec![None; art_width * logo::H]
     };
+    // A shadow one pixel down and right of the mark.
+    for y in 0..logo::H {
+        for x in 0..logo::W {
+            let (sx, sy) = (x + 1, y + 1);
+            if drawn.px[y * logo::W + x].is_none() || sx >= logo::W || sy >= logo::H {
+                continue;
+            }
+            if drawn.px[sy * logo::W + sx].is_some() {
+                continue;
+            }
+            let at = sy * art_width + mark_x + sx;
+            // A light shadow: only what is behind darkens, a little.
+            if let Some(behind) = px[at] {
+                px[at] = Some(behind.map(|channel| channel * 0.6));
+            }
+        }
+    }
     for y in 0..logo::H {
         for x in 0..logo::W {
             if let Some(p) = drawn.px[y * logo::W + x] {

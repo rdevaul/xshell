@@ -357,19 +357,28 @@ async fn run() -> Result<()> {
     refresh_session_completions(&mut sessions, &mut editor);
     refresh_shell_completions(&sessions, &mut editor);
 
-    // The chat's header bar; //status reports the rest.
-    print!(
-        "{}",
-        chat::header(&session_label(&sessions), &compact_path(&cwd))
+    // The chat screen: header bar, model bar, and the transcript between
+    // them, set in by a margin; //status reports what the old start-up
+    // block printed.
+    let _frame = chat::enter(
+        &session_label(&sessions),
+        &compact_path(&cwd),
+        &active_model.model,
+        active_model.context_tokens,
     );
+    let render_options = if chat::active() {
+        render_options.narrower(chat::MARGIN.len())
+    } else {
+        render_options
+    };
     // The first few sessions say how to get help and how to leave.
     if take_help_hint() {
-        println!("//help for commands; //quit or Ctrl-D to exit\n");
+        println!(
+            "{}//help for commands; //quit or Ctrl-D to exit",
+            chat::MARGIN
+        );
     }
-    print!(
-        "{}",
-        chat::model_bar(&active_model.model, active_model.context_tokens)
-    );
+    let mut first_prompt = true;
 
     resume_active_session(
         &mut sessions,
@@ -424,12 +433,19 @@ async fn run() -> Result<()> {
             format!("[{}{activity}] › ", session_label(&sessions))
         };
 
+        chat::set_place(&session_label(&sessions), &compact_path(&cwd));
+        chat::set_model(&active_model.model, active_model.context_tokens);
+        chat::before_prompt(first_prompt);
+        first_prompt = false;
         let line = match if sticky_shell {
             editor.readline_with_initial(&prompt, ("$", ""))
         } else {
             editor.readline(&prompt)
         } {
-            Ok(line) => line,
+            Ok(line) => {
+                chat::echo_input(&line, &prompt);
+                line
+            }
             Err(ReadlineError::Interrupted) => {
                 if let Some(action) = controller_actions.take() {
                     match action {
@@ -982,10 +998,6 @@ async fn run() -> Result<()> {
                     } else {
                         chat::turn_finished(false);
                     }
-                    print!(
-                        "\n{}",
-                        chat::model_bar(&active_model.model, active_model.context_tokens)
-                    );
                     continue;
                 }
                 let turn_policy = turn_policy_for(
@@ -1013,10 +1025,6 @@ async fn run() -> Result<()> {
                 } else {
                     chat::turn_finished(false);
                 }
-                print!(
-                    "\n{}",
-                    chat::model_bar(&active_model.model, active_model.context_tokens)
-                );
             }
             InputRoute::StickyShell(_) => {
                 unreachable!("sticky shell routes are normalized before dispatch")

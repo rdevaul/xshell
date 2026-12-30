@@ -92,6 +92,15 @@ impl RenderOptions {
             width,
         })
     }
+
+    /// The same options, wrapping `columns` narrower (at least the
+    /// minimum width), for output set in from the left edge.
+    pub fn narrower(self, columns: usize) -> Self {
+        Self {
+            width: self.width.saturating_sub(columns).max(MIN_WIDTH),
+            ..self
+        }
+    }
 }
 
 fn enabled(mode: OutputMode, is_terminal: bool) -> bool {

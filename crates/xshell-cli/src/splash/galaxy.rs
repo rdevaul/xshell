@@ -24,6 +24,33 @@ struct Star {
     brightness: f32,
     bulge: bool,
     tint: Option<f32>,
+    /// The star's own colour, before brightness.
+    shade: [f32; 3],
+}
+
+/// Orange (xterm 208), gold (214), a duller gold (136), grey and white:
+/// the disc mixes them so it reads as many stars, not one wash, and the
+/// core glows white.
+const ORANGE: [f32; 3] = [255.0, 135.0, 0.0];
+const GOLD: [f32; 3] = [255.0, 175.0, 0.0];
+const DULL_GOLD: [f32; 3] = [175.0, 135.0, 0.0];
+const GREY: [f32; 3] = [150.0, 148.0, 144.0];
+const WHITE: [f32; 3] = [238.0, 238.0, 242.0];
+/// The core's glow: a warm white.
+const CORE: [f32; 3] = [255.0, 238.0, 205.0];
+
+fn shade(roll: f32, field: bool) -> [f32; 3] {
+    match (field, roll) {
+        (true, r) if r < 0.35 => GREY,
+        (true, r) if r < 0.6 => WHITE,
+        (true, r) if r < 0.85 => DULL_GOLD,
+        (true, _) => ORANGE,
+        (false, r) if r < 0.18 => WHITE,
+        (false, r) if r < 0.34 => GREY,
+        (false, r) if r < 0.56 => DULL_GOLD,
+        (false, r) if r < 0.76 => ORANGE,
+        (false, _) => GOLD,
+    }
 }
 
 struct Companion {
@@ -65,6 +92,7 @@ impl Galaxy {
                 brightness: 0.4 + 0.35 * rng.next(),
                 bulge: true,
                 tint: None,
+                shade: if rng.next() < 0.55 { WHITE } else { GOLD },
             });
         }
         let pitch = 11.0f32.to_radians();
@@ -92,6 +120,7 @@ impl Galaxy {
                 0.22 + 0.45 * rng.next().powi(2)
             };
             let tint = (!field && !spur && r > 0.32 && rng.next() < 0.05).then(|| rng.next());
+            let shade = shade(rng.next(), field || spur);
             stars.push(Star {
                 x: r * theta.cos(),
                 y: r * theta.sin(),
@@ -100,6 +129,7 @@ impl Galaxy {
                 brightness,
                 bulge: false,
                 tint,
+                shade,
             });
         }
         let mut companions = Vec::new();
@@ -194,6 +224,8 @@ impl Galaxy {
         let mut light = vec![0.0f32; n];
         let mut warm = vec![0.0f32; n];
         let mut absorb = vec![0.0f32; n];
+        // Each pixel's colour, weighted by the light each star adds.
+        let mut colour_sum = vec![[0.0f32; 3]; n];
         let mut tint: Vec<Option<f32>> = vec![None; n];
         let radius = W as f32 * 0.5 * 0.9;
         let (cx, cy) = (W as f32 / 2.0, H as f32 / 2.0);
@@ -216,6 +248,9 @@ impl Galaxy {
             };
             let l = shown * star.brightness * twinkle;
             light[at] += l;
+            for (sum, channel) in colour_sum[at].iter_mut().zip(star.shade) {
+                *sum += channel * l;
+            }
             if star.bulge {
                 warm[at] += l;
             }
@@ -284,10 +319,19 @@ impl Galaxy {
                     [0.0; 3],
                     1.0 - (l * 1.6).min(1.0),
                 ),
-                // Gold: orange (xterm 208) in the arms, gold (214) in the
-                // bulge. Brightness scales it without washing it out.
-                _ => lerp([255.0, 135.0, 0.0], [255.0, 175.0, 0.0], w)
-                    .map(|channel| channel * (0.3 + 0.7 * l.min(1.0))),
+                // The stars' own mix of orange, golds, grey and white,
+                // toward a warm white where the core glows. Brightness scales it
+                // without washing it out.
+                _ => {
+                    let stars = colour_sum[i].map(|sum| sum / light[i].max(1e-3));
+                    let own = if stars.iter().sum::<f32>() > 0.0 {
+                        stars
+                    } else {
+                        GOLD
+                    };
+                    lerp(own, CORE, w)
+                        .map(|channel| (channel * (0.3 + 0.7 * l.min(1.0))).min(255.0))
+                }
             };
             px[i] = Some(colour);
         }

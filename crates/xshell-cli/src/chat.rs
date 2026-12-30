@@ -1,19 +1,32 @@
-//! The chat screen's frame around the REPL: a header bar when the chat
-//! starts, the `›` prompt, and the model bar after each agent turn (model
-//! dot, model, status, speed, time and how full the context is). See
-//! docs/chat-screen.md. The REPL itself, its routes and its output are
-//! unchanged; this only draws around them.
+//! The chat screen around the REPL, as designed: the terminal takes the
+//! design's near-black background, a header bar sits on the top two rows
+//! ("xshell", where the chat is, the classification, and a rule), the model
+//! bar on the bottom two (a rule, then the model dot, model, status, speed,
+//! time and a context gauge), and the transcript scrolls between them, set
+//! in two columns, with each input shown as a white `›` line. See
+//! docs/chat-screen.md.
+//!
+//! The REPL itself, its routes, turns, approvals and processes are
+//! unchanged; this only draws around them. Full-screen programs run through
+//! the PTY take the whole terminal as before, and the frame is drawn again
+//! at the next prompt.
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// The prompt for agent input.
-pub(crate) const PROMPT: &str = "› ";
+/// The prompt for agent input, in the transcript's margin.
+pub(crate) const PROMPT: &str = "  › ";
+/// The transcript's left margin.
+pub(crate) const MARGIN: &str = "  ";
 
 const RESET: &str = "\x1b[0m";
+/// The design's background and text colours.
+const BACKGROUND: &str = "#0b0b0e";
+const FOREGROUND: &str = "#d8d8d8";
 
-/// Whether to style the frame: standard output is a terminal and colour is
+/// Whether to style output: standard output is a terminal and colour is
 /// not turned off.
 pub(crate) fn styled() -> bool {
     std::io::stdout().is_terminal()
@@ -48,6 +61,32 @@ fn fg(r: u8, g: u8, b: u8, fallback: u8) -> String {
     }
 }
 
+/// The design's text colours, with 256-colour entries.
+fn white() -> String {
+    fg(237, 237, 237, 255)
+}
+fn text() -> String {
+    fg(216, 216, 216, 252)
+}
+fn grey() -> String {
+    fg(140, 140, 148, 245)
+}
+fn dim() -> String {
+    fg(110, 110, 118, 242)
+}
+fn rule_colour() -> String {
+    fg(34, 34, 42, 235)
+}
+fn gold() -> String {
+    fg(230, 194, 122, 179)
+}
+fn tool_gold() -> String {
+    fg(168, 141, 92, 137)
+}
+fn hot_red() -> String {
+    fg(255, 0, 95, 197)
+}
+
 /// The "xshell" gradient: red into xterm 197 and 161.
 const GRADIENT: [(u8, u8, u8, u8); 6] = [
     (255, 59, 78, 203),
@@ -68,49 +107,196 @@ fn gradient_name() -> String {
     out
 }
 
-fn width() -> usize {
+fn size() -> (usize, usize) {
     // SAFETY: `winsize` is plain data.
     let mut size: libc::winsize = unsafe { std::mem::zeroed() };
     // SAFETY: TIOCGWINSZ fills `size` on a terminal descriptor.
     let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } == 0;
-    if ok && size.ws_col > 0 {
-        usize::from(size.ws_col)
+    if ok && size.ws_col > 0 && size.ws_row > 0 {
+        (usize::from(size.ws_col), usize::from(size.ws_row))
     } else {
-        80
+        (80, 24)
     }
 }
 
-/// The header bar: "xshell", where the chat is, and a rule under it.
-pub(crate) fn header(session: &str, cwd: &str) -> String {
-    let rule_width = width().min(120);
-    if !styled() {
-        return format!("xshell  {session}  {cwd}\n{}\n", "-".repeat(rule_width));
-    }
-    format!(
-        "{}   {}{session}  {cwd}{RESET}\n{}{}{RESET}\n",
-        gradient_name(),
-        fg(166, 166, 166, 248),
-        fg(34, 34, 42, 235),
-        "─".repeat(rule_width),
-    )
+/// What the bars show.
+#[derive(Debug, Clone, Default)]
+struct Bars {
+    session: String,
+    cwd: String,
+    model: String,
+    window: Option<usize>,
 }
 
-/// What the last agent turn reported.
+/// What the last or current agent turn reported.
 #[derive(Debug, Clone, Default)]
 struct TurnStats {
     started: Option<Instant>,
     elapsed: Option<Duration>,
     /// Reply tokens over the whole turn.
     output_tokens: u64,
-    /// The last request's prompt: what the context held.
+    /// The last request's prompt and reply: what the context held.
     context_tokens: u64,
-    /// Time spent receiving replies, for tokens per second.
     failed: bool,
 }
 
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static WORKING: AtomicBool = AtomicBool::new(false);
+/// The output just printed already ends with a blank line.
+static SPACED: AtomicBool = AtomicBool::new(false);
+static BARS: Mutex<Option<Bars>> = Mutex::new(None);
 static STATS: Mutex<Option<TurnStats>> = Mutex::new(None);
 
-/// An agent turn is starting.
+/// Whether the full-screen frame is drawn.
+pub(crate) fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+/// The frame, removed again when dropped.
+pub(crate) struct FrameGuard;
+
+impl Drop for FrameGuard {
+    fn drop(&mut self) {
+        leave();
+    }
+}
+
+/// Start the chat screen: the full frame on a terminal, a plain header
+/// elsewhere. `XSHELL_PLAIN_CHAT=1` keeps the terminal as it is.
+pub(crate) fn enter(session: &str, cwd: &str, model: &str, window: Option<usize>) -> FrameGuard {
+    if let Ok(mut bars) = BARS.lock() {
+        *bars = Some(Bars {
+            session: session.to_owned(),
+            cwd: cwd.to_owned(),
+            model: model.to_owned(),
+            window,
+        });
+    }
+    let plain = std::env::var_os("XSHELL_PLAIN_CHAT").is_some_and(|value| !value.is_empty());
+    if !styled() || plain || !std::io::stdin().is_terminal() {
+        print!("xshell  {session}  {cwd}\n\n");
+        return FrameGuard;
+    }
+    ACTIVE.store(true, Ordering::Relaxed);
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        leave();
+        previous(info);
+    }));
+    let mut out = String::new();
+    // The design's colours as the terminal's own background and text, so
+    // everything printed sits on them, and a clear screen in them.
+    if std::env::var("XSHELL_WELCOME_BACKGROUND").map_or(true, |value| value != "terminal") {
+        out.push_str(&format!(
+            "\x1b]11;{BACKGROUND}\x1b\\\x1b]10;{FOREGROUND}\x1b\\"
+        ));
+    }
+    out.push_str("\x1b[0m\x1b[2J");
+    out.push_str(&frame_text());
+    write_now(&out);
+    FrameGuard
+}
+
+fn leave() {
+    if !ACTIVE.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    WORKING.store(false, Ordering::Relaxed);
+    let (_, rows) = size();
+    write_now(&format!(
+        "\x1b[r\x1b[{rows};1H\x1b[0m\x1b]111\x1b\\\x1b]110\x1b\\\n"
+    ));
+}
+
+fn write_now(text: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
+}
+
+/// The scroll region, the bars, and the cursor at the foot of the
+/// transcript.
+fn frame_text() -> String {
+    let (columns, rows) = size();
+    if rows < 6 {
+        return String::new();
+    }
+    let mut out = format!("\x1b[3;{}r", rows - 2);
+    out.push_str(&bars_text(columns, rows));
+    out.push_str(&format!("\x1b[{};1H", rows - 2));
+    out
+}
+
+fn bars_text(columns: usize, rows: usize) -> String {
+    let bars = BARS
+        .lock()
+        .ok()
+        .and_then(|bars| bars.clone())
+        .unwrap_or_default();
+    let rule = format!("{}{}{RESET}", rule_colour(), "─".repeat(columns));
+    // Header: "xshell", where the chat is, and the classification on the right.
+    let place = format!("{}  {}", bars.session, bars.cwd);
+    let label = "Unclassified";
+    let used = MARGIN.len() + 6 + 3 + place.chars().count();
+    let header = if used + label.len() + 3 <= columns {
+        format!(
+            "{MARGIN}{}   {}{place}{RESET}{}{}{label}{RESET}",
+            gradient_name(),
+            fg(166, 166, 166, 248),
+            " ".repeat(columns - used - label.len() - 2),
+            fg(74, 74, 82, 239),
+        )
+    } else {
+        format!(
+            "{MARGIN}{}   {}{place}{RESET}",
+            gradient_name(),
+            fg(166, 166, 166, 248)
+        )
+    };
+    format!(
+        "\x1b7\x1b[1;1H\x1b[2K{header}\x1b[2;1H\x1b[2K{rule}\x1b[{};1H\x1b[2K{rule}\x1b[{rows};1H\x1b[2K{}\x1b8",
+        rows - 1,
+        model_bar_line(&bars, columns),
+    )
+}
+
+/// Draw the frame again: before each prompt, since a program run through
+/// the PTY may have reset the scroll region or the size may have changed.
+/// A blank line separates the next input from what came before.
+pub(crate) fn before_prompt(first: bool) {
+    if !active() {
+        if !first {
+            println!();
+        }
+        return;
+    }
+    let mut out = frame_text();
+    if !first && !SPACED.swap(false, Ordering::Relaxed) {
+        out.push('\n');
+    }
+    write_now(&out);
+}
+
+/// Show the input just entered as a white `›` line, as the design draws
+/// earlier inputs: the shell's `$` in gold.
+pub(crate) fn echo_input(line: &str, prompt: &str) {
+    if !active() || line.contains('\n') || line.is_empty() {
+        return;
+    }
+    let (columns, _) = size();
+    let width = prompt.chars().count() + line.chars().count();
+    let rows = width.div_ceil(columns.max(1)).max(1);
+    let styled_line = match line.strip_prefix('$') {
+        Some(rest) => format!("\x1b[1m{}${RESET}{}{rest}", gold(), white()),
+        None => format!("{}{line}", white()),
+    };
+    write_now(&format!(
+        "\x1b[{rows}F{MARGIN}\x1b[1m{}›{RESET} {styled_line}{RESET}\x1b[K\n",
+        white()
+    ));
+}
+
+/// An agent turn is starting: the model bar says so and keeps time.
 pub(crate) fn turn_started() {
     if let Ok(mut stats) = STATS.lock() {
         *stats = Some(TurnStats {
@@ -118,6 +304,32 @@ pub(crate) fn turn_started() {
             ..TurnStats::default()
         });
     }
+    if !active() {
+        return;
+    }
+    WORKING.store(true, Ordering::Relaxed);
+    std::thread::spawn(|| {
+        while WORKING.load(Ordering::Relaxed) && active() {
+            redraw_model_bar();
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+}
+
+fn redraw_model_bar() {
+    let (columns, rows) = size();
+    if rows < 6 {
+        return;
+    }
+    let bars = BARS
+        .lock()
+        .ok()
+        .and_then(|bars| bars.clone())
+        .unwrap_or_default();
+    write_now(&format!(
+        "\x1b7\x1b[{rows};1H\x1b[2K{}\x1b8",
+        model_bar_line(&bars, columns)
+    ));
 }
 
 /// A model response reported its token counts.
@@ -132,11 +344,37 @@ pub(crate) fn record_usage(usage: &xshell_core::TokenUsage) {
 
 /// The agent turn ended.
 pub(crate) fn turn_finished(failed: bool) {
+    WORKING.store(false, Ordering::Relaxed);
+    // A reply ends with its own blank line.
+    SPACED.store(true, Ordering::Relaxed);
     if let Ok(mut stats) = STATS.lock()
         && let Some(stats) = stats.as_mut()
     {
         stats.elapsed = stats.started.map(|started| started.elapsed());
         stats.failed = failed;
+    }
+    if active() {
+        redraw_model_bar();
+    }
+}
+
+/// The model in use changed (`//model`).
+pub(crate) fn set_model(model: &str, window: Option<usize>) {
+    if let Ok(mut bars) = BARS.lock()
+        && let Some(bars) = bars.as_mut()
+    {
+        bars.model = model.to_owned();
+        bars.window = window;
+    }
+}
+
+/// The session or directory changed.
+pub(crate) fn set_place(session: &str, cwd: &str) {
+    if let Ok(mut bars) = BARS.lock()
+        && let Some(bars) = bars.as_mut()
+    {
+        bars.session = session.to_owned();
+        bars.cwd = cwd.to_owned();
     }
 }
 
@@ -159,62 +397,181 @@ fn short(count: u64) -> String {
     }
 }
 
-/// The model bar: dot, model, status, speed, time, and a gauge of how
-/// full the context window is.
-pub(crate) fn model_bar(model: &str, window: Option<usize>) -> String {
+/// Pad or cut `text` to exactly `width` columns.
+fn cell(text: &str, width: usize) -> String {
+    let mut out: String = text.chars().take(width).collect();
+    let length = out.chars().count();
+    out.push_str(&" ".repeat(width - length));
+    out
+}
+
+/// The model bar, in the design's fixed-width cells: dot, model (up to 24),
+/// status (9), speed (10), time (6), then the gauge (12) and the counts
+/// (12) on the right.
+fn model_bar_line(bars: &Bars, columns: usize) -> String {
     let stats = STATS.lock().ok().and_then(|stats| stats.clone());
-    let failed = stats.as_ref().is_some_and(|stats| stats.failed);
-    let status = if failed { "error" } else { "ready" };
+    let working = WORKING.load(Ordering::Relaxed);
+    let failed = !working && stats.as_ref().is_some_and(|stats| stats.failed);
+    let status = if working {
+        "thinking"
+    } else if failed {
+        "error"
+    } else {
+        "ready"
+    };
+    let elapsed = stats.as_ref().and_then(|stats| {
+        if working {
+            stats.started.map(|started| started.elapsed())
+        } else {
+            stats.elapsed
+        }
+    });
     let speed = stats
         .as_ref()
+        .filter(|_| !working)
         .and_then(|stats| {
             let seconds = stats.elapsed?.as_secs_f64();
             (stats.output_tokens > 0 && seconds >= 0.1)
                 .then(|| format!("{:.1} tok/s", stats.output_tokens as f64 / seconds))
         })
         .unwrap_or_default();
-    let elapsed = stats
-        .as_ref()
-        .and_then(|stats| stats.elapsed)
+    let time = elapsed
         .map(|elapsed| format!("{:.1}s", elapsed.as_secs_f64()))
         .unwrap_or_default();
     let used = stats.as_ref().map_or(0, |stats| stats.context_tokens);
-    let (gauge_full, gauge_empty, numbers) = match window {
+    let (full, numbers) = match bars.window {
         Some(window) if window > 0 => {
-            let cells = 12;
             let full = if used == 0 {
                 0
             } else {
-                ((used as f64 / window as f64 * cells as f64).round() as usize).clamp(1, cells)
+                ((used as f64 / window as f64 * 12.0).round() as usize).clamp(1, 12)
             };
-            (
-                "━".repeat(full),
-                "─".repeat(cells - full),
-                format!("{}/{}", short(used), short(window as u64)),
-            )
+            (full, format!("{}/{}", short(used), short(window as u64)))
         }
-        _ => (String::new(), String::new(), short(used)),
+        _ => (0, short(used)),
     };
-    let model: String = model.chars().take(24).collect();
+    let model: String = bars.model.chars().take(24).collect();
+    let left_width = MARGIN.len() + 2 + model.chars().count() + 2 + 9 + 1 + 10 + 1 + 6;
+    let right_width = 12 + 1 + 11;
+    let gap = columns.saturating_sub(left_width + right_width + 2);
     if !styled() {
         return format!(
-            "* {model}  {status:<9} {speed:<10} {elapsed:>6}  {gauge_full}{gauge_empty} {numbers}\n"
+            "* {model}  {} {} {:>6}{}{}{} {numbers:>11}",
+            cell(status, 9),
+            cell(&speed, 10),
+            time,
+            " ".repeat(gap),
+            "━".repeat(full),
+            "─".repeat(12 - full)
         );
     }
     let dot = if failed {
         fg(85, 85, 92, 240)
+    } else if working {
+        // While the model works the dot walks the brand colours.
+        let step = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() / 250)
+            % 3;
+        match step {
+            0 => fg(255, 0, 95, 197),
+            1 => fg(215, 0, 95, 161),
+            _ => fg(255, 135, 0, 208),
+        }
     } else {
         fg(255, 59, 78, 203)
     };
+    let mut line = format!(
+        "{MARGIN}{dot}●{RESET} {}{model}{RESET}  {}{}{RESET} {}{}{RESET} {}{time:>6}{RESET}",
+        white(),
+        grey(),
+        cell(status, 9),
+        grey(),
+        cell(&speed, 10),
+        dim(),
+    );
+    if gap > 0 {
+        line.push_str(&" ".repeat(gap));
+        line.push_str(&format!(
+            "{}{}{}{}{RESET} {}{numbers:>11}{RESET}",
+            text(),
+            "━".repeat(full),
+            fg(58, 58, 66, 237),
+            "─".repeat(12 - full),
+            fg(154, 154, 154, 246),
+        ));
+    }
+    line
+}
+
+/// The tool request line, as the design shows it: dim, with a shell
+/// command's `$` in gold.
+pub(crate) fn tool_request(tag: &str, summary: &str) -> String {
+    if !active() {
+        return format!("{tag}agent requests: {summary}");
+    }
+    let summary = match summary.strip_prefix("$ ") {
+        Some(command) => format!("{}$ {RESET}{}{command}", tool_gold(), grey()),
+        None => format!("{}{summary}", grey()),
+    };
     format!(
-        "{dot}●{RESET} {}{model}{RESET}  {}{status:<9} {speed:<10}{RESET}{}{elapsed:>6}{RESET}   {}{gauge_full}{}{gauge_empty}{RESET} {}{numbers}{RESET}\n",
-        fg(237, 237, 237, 255),
-        fg(140, 140, 148, 245),
-        fg(110, 110, 118, 242),
-        fg(216, 216, 216, 252),
-        fg(58, 58, 66, 237),
-        fg(154, 154, 154, 246),
+        "{MARGIN}{}{tag}agent requests: {RESET}{summary}{RESET}",
+        dim()
     )
+}
+
+/// A tool result, as the design shows it: a dim label and grey output.
+pub(crate) fn tool_result(formatted: &str) -> String {
+    if !active() {
+        return formatted.to_owned();
+    }
+    let mut out = String::new();
+    for (index, line) in formatted.lines().enumerate() {
+        let colour = if index == 0 { dim() } else { grey() };
+        out.push_str(&format!("{MARGIN}{colour}{line}{RESET}\n"));
+    }
+    out
+}
+
+/// Standard output for an agent's reply, set in by the margin while the
+/// frame is drawn.
+pub(crate) struct Out {
+    inner: std::io::Stdout,
+    at_line_start: bool,
+}
+
+impl Out {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: std::io::stdout(),
+            at_line_start: true,
+        }
+    }
+}
+
+impl Write for Out {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        if !active() {
+            return self.inner.write(buffer);
+        }
+        let mut out = Vec::with_capacity(buffer.len() + 8);
+        for &byte in buffer {
+            if self.at_line_start && byte != b'\n' {
+                out.extend_from_slice(MARGIN.as_bytes());
+                self.at_line_start = false;
+            }
+            out.push(byte);
+            if byte == b'\n' {
+                self.at_line_start = true;
+            }
+        }
+        self.inner.write_all(&out)?;
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// The prompt as the editor shows it: the current input's `›` in hot red
@@ -224,7 +581,7 @@ pub(crate) fn highlight_prompt(prompt: &str) -> Option<String> {
         return None;
     }
     let rest = prompt.strip_prefix(PROMPT)?;
-    Some(format!("\x1b[1m{}›{RESET} {rest}", fg(255, 0, 95, 197)))
+    Some(format!("{MARGIN}\x1b[1m{}›{RESET} {rest}", hot_red()))
 }
 
 #[cfg(test)]
@@ -243,16 +600,35 @@ mod tests {
 
     #[test]
     fn the_model_bar_reports_the_last_turn() {
-        turn_started();
+        if let Ok(mut stats) = STATS.lock() {
+            *stats = Some(TurnStats::default());
+        }
         record_usage(&xshell_core::TokenUsage {
             input: 9000,
             output: 240,
             ..Default::default()
         });
-        turn_finished(false);
-        let bar = model_bar("qwen3:8b", Some(128_000));
-        assert!(bar.contains("qwen3:8b") && bar.contains("ready"));
+        let bars = Bars {
+            model: "qwen3:8b".into(),
+            window: Some(128_000),
+            ..Bars::default()
+        };
+        let bar = model_bar_line(&bars, 100);
+        assert!(bar.contains("qwen3:8b") && bar.contains("ready"), "{bar}");
         assert!(bar.contains("9.2K/128K"), "{bar}");
-        assert!(!bar.contains("tok/s"), "too quick to measure: {bar}");
+        assert!(bar.contains('━'), "{bar}");
+    }
+
+    #[test]
+    fn cells_are_fixed_width() {
+        assert_eq!(cell("ready", 9), "ready    ");
+        assert_eq!(cell("a-very-long-status", 4), "a-ve");
+    }
+
+    #[test]
+    fn without_the_frame_output_is_unchanged() {
+        assert!(!active());
+        assert_eq!(tool_request("", "$ ls"), "agent requests: $ ls");
+        assert_eq!(tool_result("tool result:\nx\n"), "tool result:\nx\n");
     }
 }

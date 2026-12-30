@@ -36,7 +36,7 @@ pub(crate) fn follow_daemon_turn(
     escape_prefix: u8,
 ) -> Result<DaemonTurnOutcome> {
     let mut renderer = AgentRenderer::new(render_options);
-    let mut stdout = io::stdout();
+    let mut stdout = crate::chat::Out::new();
     let mut shell_finished: Option<(String, String)> = None;
     let mut controller = xshell_pty::ControllerInput::acquire(escape_prefix)?;
     loop {
@@ -135,8 +135,11 @@ requested \"{requested}\" was not applied"
                         }
                         ExecutionEvent::ToolRequested { call } => {
                             println!(
-                                "{tag}agent requests: {}",
-                                escape_for_prompt(&tool_summary(&call))
+                                "{}",
+                                crate::chat::tool_request(
+                                    &tag,
+                                    &escape_for_prompt(&tool_summary(&call))
+                                )
                             );
                             audit.append_execution(AuditEvent::ToolRequested {
                                 call_id: call.id,
@@ -544,7 +547,7 @@ impl<'a> LocalObserver<'a> {
 #[async_trait::async_trait]
 impl TurnObserver for LocalObserver<'_> {
     fn emit(&mut self, event: ExecutionEvent) {
-        let mut stdout = io::stdout();
+        let mut stdout = crate::chat::Out::new();
         // Shown as in `follow_daemon_turn`: tagged, with subagent text left
         // to arrive as the delegate_task tool result.
         let (agent, event) = event.into_innermost();
@@ -608,8 +611,8 @@ impl TurnObserver for LocalObserver<'_> {
             ExecutionEvent::ToolRequested { call } => {
                 self.last_prompted = false;
                 println!(
-                    "\n{tag}agent requests: {}",
-                    escape_for_prompt(&tool_summary(&call))
+                    "\n{}",
+                    crate::chat::tool_request(&tag, &escape_for_prompt(&tool_summary(&call)))
                 );
                 self.audit.append(AuditEvent::ToolRequested {
                     call_id: call.id,
@@ -997,7 +1000,7 @@ pub(crate) fn parse_approval_response(answer: &str) -> Option<ApprovalDecision> 
 }
 
 pub(crate) fn print_tool_result(result: &str) {
-    print!("{}", format_tool_result(result));
+    print!("{}", crate::chat::tool_result(&format_tool_result(result)));
 }
 
 pub(crate) fn format_tool_result(result: &str) -> String {
