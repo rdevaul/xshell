@@ -4,7 +4,7 @@
 2, the verifier, the store with `xshell skills`, and skills in sessions. Skills
 with scripts run only with `allow_scripts_uncontained` or in a session whose
 agent has no shell, until containment is enforced (K4).
-**Updated:** 17 December 2026
+**Updated:** 30 December 2026
 
 ## 1. Summary
 
@@ -273,6 +273,12 @@ skills/
   verification, not on the store's permissions: on a host with an
   uncontained shell, a command could alter a stored file, and the next load
   would refuse it.
+- **An installed version takes no new files.** Its directories are
+  read-only (mode 0555) and its files 0444, or 0555 for a listed script.
+  Running a script can leave a file behind (Python writes `__pycache__`
+  beside what it imports), and a file the manifest does not list fails the
+  version's next check. This stops accidents; it is not a boundary, because
+  an uncontained command runs as the store's owner and can change a mode.
 - **Several versions can coexist.** Each is a different manifest hash. A
   name has one *current* version, which new sessions get.
 - **Agent read tools cannot read the store.** It is a blocked path, like
@@ -384,8 +390,34 @@ other command, so it goes through the one path that has the approval
 policy, the turn limits, the process-group cleanup and the audit records.
 
 `skill_read` tells the agent where a skill's files are for this purpose:
-in a contained session, the skill's directory in the store is granted
-read-only to the sandbox and its path is given in the tool's output.
+its output for `SKILL.md` gives the skill's directory in the store and asks
+the agent to name that directory in the command. In a contained session the
+directory will also be granted read-only to the sandbox (K4).
+
+**A skill is checked again before its scripts run.** `skill_read` checks
+each file it returns, but a script is read by the shell, not by the daemon.
+So when a session has skills with scripts, the daemon looks at each
+`run_shell` command before starting it:
+
+- a command that names a skill's directory starts only if that skill
+  passes the whole check of §3.3 and §4 at that moment: signature, signer
+  not revoked, every file as signed, nothing added. Otherwise the command
+  is refused and the agent is told the skill no longer matches what was
+  signed;
+- a command that names the store but not the directory of one of the
+  session's own skills with scripts is refused;
+- any other command is unaffected, so a skill that stops verifying does not
+  take the session's shell away.
+
+This matters because the store belongs to the account every uncontained
+shell runs under: one session's command can change a file that another
+session's agent, perhaps another user's, will later be told to run.
+
+It protects an agent that is following a skill. It is not containment. A
+command can reach the store without naming it (through a variable, a link
+or a relative path), and a file can change between the check and the shell
+reading it. Only a contained shell, where the skill's directory is
+read-only to every command, closes those.
 
 ## 7. Containment for skills with scripts
 

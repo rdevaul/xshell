@@ -937,6 +937,15 @@ with `cd`",
                                 .reserving(context_bytes),
                         )
                         .with_message_images(images);
+                    if let Some(skills) = &self.inner.policy.skills {
+                        // A command that names a skill's directory runs only
+                        // if the skill still matches what was signed.
+                        policy = policy.with_shell(crate::skills::SkillShell::wrap(
+                            Arc::new(xshell_execution::AmbientRunner),
+                            skills,
+                            &snapshot.descriptor.skills,
+                        ));
+                    }
                     if let Some(models) = &model.subagents {
                         policy = policy.with_subagent_models(Arc::new(DaemonSubagentModels {
                             bindings: (**models).clone(),

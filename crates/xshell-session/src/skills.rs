@@ -407,7 +407,8 @@ impl SkillReadProvider {
             }
             if !manifest.is_instruction_only() {
                 text.push_str(&format!(
-                    "Its scripts are in {}: run them from there with run_shell.\n",
+                    "Its scripts are in {}: run them with run_shell, naming that directory in \
+                     the command.\n",
                     stored.directory().display()
                 ));
             }
@@ -422,6 +423,112 @@ impl SkillReadProvider {
         }
         Ok(text)
     }
+}
+
+/// Checks a skill in full before a command that names its directory starts
+/// (docs/signed-skills.md §6.4).
+///
+/// `skill_read` checks each file it returns, but a script is run by the
+/// shell, which reads the store's files itself. Without this, a file changed
+/// after installation would be refused by `skill_read` and still run. The
+/// store's owner is the account every uncontained shell runs under, so one
+/// session's command can change a skill another session uses.
+///
+/// This protects an agent that is following a skill. It does not contain
+/// one: a command can reach the store without naming it, and can change a
+/// file between this check and the shell reading it.
+#[derive(Debug)]
+pub struct SkillShell {
+    inner: Arc<dyn xshell_execution::ShellRunner>,
+    skills: Arc<DaemonSkills>,
+    /// The session's skills that have scripts: name and manifest hash.
+    scripted: Vec<(String, String)>,
+}
+
+impl SkillShell {
+    /// `inner`, checking the skills of `session` that have scripts; `inner`
+    /// itself when it has none.
+    pub fn wrap(
+        inner: Arc<dyn xshell_execution::ShellRunner>,
+        skills: &Arc<DaemonSkills>,
+        session: &[crate::SessionSkill],
+    ) -> Arc<dyn xshell_execution::ShellRunner> {
+        let scripted: Vec<(String, String)> = session
+            .iter()
+            .filter(|skill| !skill.scripts.is_empty())
+            .map(|skill| (skill.name.clone(), skill.manifest_sha256.clone()))
+            .collect();
+        if scripted.is_empty() {
+            return inner;
+        }
+        Arc::new(Self {
+            inner,
+            skills: Arc::clone(skills),
+            scripted,
+        })
+    }
+
+    fn check(&self, command: &str) -> Result<()> {
+        let store = self.skills.store();
+        if !names_path(command, store.root()) {
+            return Ok(());
+        }
+        let trust = self.skills.trust()?;
+        let mut named = false;
+        for (name, hash) in &self.scripted {
+            if !names_path(command, &store.version_dir(name, hash)) {
+                continue;
+            }
+            named = true;
+            store.load(name, hash, trust.get()).with_context(|| {
+                format!(
+                    "skill {name} no longer matches what was signed, so this command was not \
+                     run. Do not run its scripts; tell the user"
+                )
+            })?;
+        }
+        if !named {
+            bail!(
+                "this command names the skill store, but not the directory of one of this \
+                 session's skills with scripts, so it was not run. skill_read gives a skill's \
+                 directory"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl xshell_execution::ShellRunner for SkillShell {
+    fn assurance(&self) -> xshell_execution::ShellAssurance {
+        self.inner.assurance()
+    }
+
+    fn command(&self, shell: &Path, command: &str, cwd: &Path) -> Result<tokio::process::Command> {
+        self.check(command)?;
+        self.inner.command(shell, command, cwd)
+    }
+}
+
+/// Whether `command` names `path` or something under it: as given, as the
+/// file system resolves it, or with its spaces escaped. The match ends at a
+/// path boundary, so `/s/skills-old` does not name `/s/skills`.
+fn names_path(command: &str, path: &Path) -> bool {
+    let mut spellings = vec![path.to_path_buf()];
+    if let Ok(resolved) = path.canonicalize()
+        && resolved != path
+    {
+        spellings.push(resolved);
+    }
+    spellings
+        .iter()
+        .filter_map(|spelling| spelling.to_str())
+        .flat_map(|spelling| [spelling.to_owned(), spelling.replace(' ', "\\ ")])
+        .any(|spelling| {
+            command.match_indices(&spelling).any(|(start, _)| {
+                let next = command[start + spelling.len()..].chars().next();
+                !next.is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            })
+        })
 }
 
 #[async_trait::async_trait]
@@ -541,6 +648,98 @@ mod tests {
         assert!(error.contains("asked for twice"), "{error}");
         let too_many: Vec<String> = (0..=MAX_SESSION_SKILLS).map(|i| format!("s{i}")).collect();
         assert!(lenient.resolve(&too_many, false, false).is_err());
+    }
+
+    #[test]
+    fn a_command_names_a_path_only_at_a_path_boundary() {
+        let store = Path::new("/state/skills");
+        for command in [
+            "ls /state/skills",
+            "sh /state/skills/yapcad/abc/run.sh",
+            "cd '/state/skills' && ls",
+            "cat \"/state/skills\"/pins.json",
+            "ls /state/skills;",
+        ] {
+            assert!(names_path(command, store), "{command}");
+        }
+        for command in [
+            "ls /state/skills-old",
+            "ls /state/skills.bak/x",
+            "ls /state",
+            "echo skills",
+        ] {
+            assert!(!names_path(command, store), "{command}");
+        }
+        let spaced = Path::new("/Application Support/skills");
+        assert!(names_path("ls /Application\\ Support/skills/x", spaced));
+        assert!(names_path("ls '/Application Support/skills/x'", spaced));
+    }
+
+    #[test]
+    fn a_command_that_names_a_skill_runs_only_while_the_skill_verifies() {
+        let (_temporary, skills) = with_fixture(true);
+        let session = skills
+            .resolve(&["fixture-skill".to_owned()], true, false)
+            .unwrap();
+        let hash = session[0].manifest_sha256.clone();
+        let directory = skills.store().version_dir("fixture-skill", &hash);
+        let script = directory.join("scripts/hello.sh");
+        let runner = SkillShell::wrap(Arc::new(xshell_execution::AmbientRunner), &skills, &session);
+        let build = |command: String| {
+            runner
+                .command(Path::new("/bin/sh"), &command, Path::new("/"))
+                .map(|_| ())
+                .map_err(|error| format!("{error:#}"))
+        };
+        let run_script = format!("sh {}", script.display());
+
+        build(run_script.clone()).unwrap();
+        build("echo unrelated".into()).unwrap();
+        let other = build(format!("ls {}", skills.store().root().display())).unwrap_err();
+        assert!(other.contains("names the skill store"), "{other}");
+
+        // Something adds a file the manifest does not list.
+        std::fs::set_permissions(
+            &directory,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        std::fs::write(directory.join("added.txt"), "unsigned").unwrap();
+        let refused = build(run_script.clone()).unwrap_err();
+        assert!(
+            refused.contains("no longer matches what was signed"),
+            "{refused}"
+        );
+        assert!(refused.contains("added.txt"), "{refused}");
+        build("echo unrelated".into()).unwrap();
+        std::fs::remove_file(directory.join("added.txt")).unwrap();
+        build(run_script.clone()).unwrap();
+
+        // The signer is revoked.
+        let revoked = skills.allowed_signers.with_file_name("revoked");
+        std::fs::copy(fixtures().join("signer.pub"), &revoked).unwrap();
+        let skills = Arc::new(DaemonSkills {
+            store: skills.store.clone(),
+            allowed_signers: skills.allowed_signers.clone(),
+            revoked_keys: Some(revoked),
+            allow_scripts_uncontained: true,
+            changes: Mutex::new(()),
+        });
+        let runner = SkillShell::wrap(Arc::new(xshell_execution::AmbientRunner), &skills, &session);
+        let refused = runner
+            .command(Path::new("/bin/sh"), &run_script, Path::new("/"))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(format!("{refused:#}").contains("revoked"), "{refused:#}");
+    }
+
+    #[test]
+    fn a_session_without_scripted_skills_keeps_its_runner() {
+        let (_temporary, skills) = with_fixture(true);
+        let inner: Arc<dyn xshell_execution::ShellRunner> =
+            Arc::new(xshell_execution::AmbientRunner);
+        let wrapped = SkillShell::wrap(Arc::clone(&inner), &skills, &[]);
+        assert!(Arc::ptr_eq(&inner, &wrapped));
     }
 
     #[test]

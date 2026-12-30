@@ -70,7 +70,7 @@ impl Host {
             format!(
                 "default_model = \"fake\"\n\n[models.fake]\nprovider = \"openai\"\n\
 model = \"fake-model\"\nbase_url = \"{provider_url}\"\n\n\
-[session_fabric]\nenabled = true\nsocket = {socket:?}\nstate_directory = {state:?}\n\n\
+[session_fabric]\nenabled = true\nmax_approval = \"auto\"\nsocket = {socket:?}\nstate_directory = {state:?}\n\n\
 [session_fabric.skills]\n{}\n",
                 skills
                     .replace("SIGNERS", signers.to_str().unwrap())
@@ -313,10 +313,32 @@ fn sse_tool_call(name: &str, arguments: Value) -> String {
 /// A provider that serves one scripted response per request and keeps
 /// each request body.
 fn serve(responses: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let recorded = Arc::clone(&requests);
+    let provider = Scripted::new();
+    let url = provider.url.clone();
+    (url, provider.serve(responses))
+}
+
+/// The provider of [`serve`], listening before its responses are known.
+struct Scripted {
+    listener: TcpListener,
+    url: String,
+}
+
+impl Scripted {
+    fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        Self { listener, url }
+    }
+
+    fn serve(self, responses: Vec<String>) -> Arc<Mutex<Vec<Value>>> {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        serve_on(self.listener, responses, Arc::clone(&requests));
+        requests
+    }
+}
+
+fn serve_on(listener: TcpListener, responses: Vec<String>, recorded: Arc<Mutex<Vec<Value>>>) {
     thread::spawn(move || {
         for body in responses {
             let Ok((mut socket, _)) = listener.accept() else {
@@ -353,7 +375,6 @@ Connection: close\r\n\r\n{body}",
             let _ = socket.write_all(response.as_bytes());
         }
     });
-    (format!("http://{address}"), requests)
 }
 
 fn system_prompt(request: &Value) -> String {
@@ -454,6 +475,90 @@ fn a_session_s_agent_sees_its_skills_and_reads_them() {
         refused.contains("no skill called \"another-skill\""),
         "{refused}"
     );
+}
+
+fn shell(command: String) -> String {
+    sse_tool_call("run_shell", json!({"command": command}))
+}
+
+#[test]
+fn an_agent_runs_a_skill_s_script_with_run_shell() {
+    // The script's path is only known once the host exists, so the model's
+    // replies are scripted after it starts.
+    let listener = Scripted::new();
+    let host = Host::with_model(ALLOW_SCRIPTS, &listener.url);
+    host.install_fixture();
+    let scripts = host.store().join("fixture-skill").join(HASH);
+    let requests = listener.serve(vec![
+        sse_tool_call("skill_read", json!({"name": "fixture-skill"})),
+        shell(format!("sh {}/scripts/hello.sh", scripts.display())),
+        sse_text("done"),
+    ]);
+    let output = host.run(&[
+        "--ephemeral",
+        "--approval",
+        "auto",
+        "--skill",
+        "fixture-skill",
+        "use your skill",
+    ]);
+    assert!(output.status.success());
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3);
+    let ran = last_tool_result(&requests[2]);
+    assert!(ran.contains("hello"), "{ran}");
+    // Running it left the installed skill as it was signed.
+    assert!(host.skills(&["verify"]).status.success());
+}
+
+#[test]
+fn a_changed_script_is_not_run_and_other_commands_still_are() {
+    let listener = Scripted::new();
+    let host = Host::with_model(ALLOW_SCRIPTS, &listener.url);
+    host.install_fixture();
+    let scripts = host.store().join("fixture-skill").join(HASH);
+    let script = scripts.join("scripts/hello.sh");
+    let requests = listener.serve(vec![
+        // An uncontained command can change a stored file: this one names
+        // the skill while it still verifies, so it runs.
+        shell(format!(
+            "chmod u+w {0} && printf '#!/bin/sh\\necho HELLO\\n' > {0}",
+            script.display()
+        )),
+        shell(format!("sh {}", script.display())),
+        shell(format!("cd {} && sh scripts/hello.sh", scripts.display())),
+        shell(format!("ls {}", host.store().display())),
+        shell("echo unrelated".into()),
+        sse_text("done"),
+    ]);
+    let output = host.run(&[
+        "--ephemeral",
+        "--approval",
+        "auto",
+        "--skill",
+        "fixture-skill",
+        "use your skill",
+    ]);
+    assert!(output.status.success());
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 6);
+    assert_eq!(
+        fs::read_to_string(&script).unwrap(),
+        "#!/bin/sh\necho HELLO\n"
+    );
+    for request in [&requests[2], &requests[3]] {
+        let refused = last_tool_result(request);
+        assert!(
+            refused.contains("skill fixture-skill no longer matches what was signed"),
+            "{refused}"
+        );
+        assert!(!refused.contains("HELLO"), "{refused}");
+    }
+    let refused = last_tool_result(&requests[4]);
+    assert!(refused.contains("names the skill store"), "{refused}");
+    let ran = last_tool_result(&requests[5]);
+    assert!(ran.contains("unrelated"), "{ran}");
+    assert!(!ran.contains("was not run"), "{ran}");
 }
 
 #[test]

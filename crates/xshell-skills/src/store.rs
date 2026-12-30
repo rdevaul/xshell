@@ -196,9 +196,15 @@ impl SkillStore {
         if incoming.exists() {
             remove_tree(&incoming)?;
         }
-        Ok(Self {
+        let store = Self {
             root: root.to_path_buf(),
-        })
+        };
+        // Versions installed before directories were sealed. Best effort:
+        // integrity rests on verification, and every load is checked.
+        for (name, hash) in store.versions().unwrap_or_default() {
+            let _ = set_directory_modes(&store.version_dir(&name, &hash), SEALED);
+        }
+        Ok(store)
     }
 
     pub fn root(&self) -> &Path {
@@ -301,6 +307,8 @@ impl SkillStore {
             let parent = self.root.join(&skill.name);
             fs::create_dir_all(&parent).map_err(|error| io("create", &parent, error))?;
             fs::rename(&copy, &target).map_err(|error| io("publish", &target, error))?;
+            // Sealed after the rename, which needs to write the directory.
+            set_directory_modes(&target, SEALED)?;
         }
 
         Ok(())
@@ -468,7 +476,9 @@ impl SkillStore {
         }
     }
 
-    fn version_dir(&self, name: &str, hash: &str) -> PathBuf {
+    /// Where a version's files are, whether or not it is installed. Nothing
+    /// is checked: load the version before using anything in it.
+    pub fn version_dir(&self, name: &str, hash: &str) -> PathBuf {
         self.root.join(name).join(hash)
     }
 
@@ -628,9 +638,40 @@ fn copy_file(from: &Path, to: &Path, limit: u64, executable: bool) -> Result<(),
     target.sync_all().map_err(|error| io("write", to, error))
 }
 
+/// The mode of an installed version's directories. Nothing may be added to
+/// a skill once it is installed: a file the manifest does not list makes the
+/// version fail its next check, and running a script can leave one behind
+/// (Python's `__pycache__`, for example). This stops accidents, not an
+/// uncontained command, which runs as the store's owner and can change the
+/// mode back; that is what the check before every use is for.
+const SEALED: u32 = 0o555;
+const UNSEALED: u32 = 0o700;
+
+/// Set the mode of `dir` and every directory under it. Links are not
+/// followed.
+fn set_directory_modes(dir: &Path, mode: u32) -> Result<(), SkillError> {
+    let metadata = fs::symlink_metadata(dir).map_err(|error| io("read", dir, error))?;
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    // Writable first, so a sealed directory can be listed and its children
+    // reached whatever mode it had; the final mode is set on the way out.
+    fs::set_permissions(dir, fs::Permissions::from_mode(UNSEALED))
+        .map_err(|error| io("set permissions on", dir, error))?;
+    for entry in fs::read_dir(dir).map_err(|error| io("list", dir, error))? {
+        let entry = entry.map_err(|error| io("list", dir, error))?;
+        set_directory_modes(&entry.path(), mode)?;
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(mode))
+        .map_err(|error| io("set permissions on", dir, error))
+}
+
 /// Remove a directory tree the store wrote. Its files are read-only, which
-/// does not stop their removal: that needs write access to the directory.
+/// does not stop their removal, but its directories are sealed, which does.
 fn remove_tree(dir: &Path) -> Result<(), SkillError> {
+    if dir.exists() {
+        set_directory_modes(dir, UNSEALED)?;
+    }
     match fs::remove_dir_all(dir) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -642,6 +683,42 @@ fn remove_tree(dir: &Path) -> Result<(), SkillError> {
 mod tests {
     use super::*;
     use crate::{RevokedKeys, TrustedSigners};
+
+    /// An installed version's directories take no new files, and can
+    /// still be removed.
+    #[test]
+    fn installed_directories_are_sealed_and_removable() {
+        let temporary = tempfile::TempDir::new().unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let signers =
+            TrustedSigners::parse(&fs::read_to_string(fixtures.join("allowed_signers")).unwrap())
+                .unwrap();
+        let revoked = RevokedKeys::default();
+        let trust = Trust {
+            signers: &signers,
+            revoked: &revoked,
+            now: SystemTime::now(),
+        };
+        let root = temporary.path().join("store");
+        let store = SkillStore::open(&root).unwrap();
+        store
+            .install(&fixtures.join("signed-by-skill-signer"), trust, None, false)
+            .unwrap();
+        let stored = store.current("fixture-skill", trust).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(stored.directory()), 0o555);
+        assert_eq!(mode(&stored.directory().join("scripts")), 0o555);
+        assert_eq!(mode(&stored.directory().join("scripts/hello.sh")), 0o555);
+        assert_eq!(mode(&stored.directory().join("SKILL.md")), 0o444);
+
+        // A version installed before sealing is sealed when the store opens.
+        fs::set_permissions(stored.directory(), fs::Permissions::from_mode(0o755)).unwrap();
+        let store = SkillStore::open(&root).unwrap();
+        assert_eq!(mode(stored.directory()), 0o555);
+
+        store.remove("fixture-skill", None).unwrap();
+        assert!(!stored.directory().exists());
+    }
 
     /// A source that changes between the check and the copy: what was
     /// copied is checked again, and not published.
