@@ -855,6 +855,28 @@ fn draw_art(frame: &mut Frame, top: isize, mark: &mut Mark, galaxy: &galaxy::Gal
             }
         }
     }
+    // Once coloured, a few rainbow pixels flicker at the shadow's outer
+    // edge, like the colour wipe's glitch.
+    if mark.colour() > 0.5 {
+        let frame = (mark.now() * 8.0) as i32;
+        for y in 0..logo::H {
+            for x in 0..logo::W {
+                let (sx, sy) = (x + 3, y + 2);
+                let ax = mark_x + sx;
+                if !casts(x, y) || sy >= logo::H || ax >= art_width {
+                    continue;
+                }
+                if sx < logo::W && drawn.px[sy * logo::W + sx].is_some() {
+                    continue;
+                }
+                let roll = logo::hash(x as i32 * 7 + 3, y as i32 * 11 + 5, frame);
+                if roll % 1000 < 60 {
+                    let hue = ((roll >> 10) % 360) as f32 / 360.0 + mark.now() / 10.0;
+                    px[sy * art_width + ax] = Some(rainbow(hue));
+                }
+            }
+        }
+    }
     for y in 0..logo::H {
         for x in 0..logo::W {
             if let Some(p) = drawn.px[y * logo::W + x] {
@@ -892,6 +914,21 @@ fn draw_art(frame: &mut Frame, top: isize, mark: &mut Mark, galaxy: &galaxy::Gal
             half_block(frame, x, y, upper, lower, depth);
         }
     }
+}
+
+/// A bright, fully saturated colour around the colour wheel.
+fn rainbow(hue: f32) -> [f32; 3] {
+    let h = hue.rem_euclid(1.0) * 6.0;
+    let x = 1.0 - (h % 2.0 - 1.0).abs();
+    let (r, g, b) = match h as u32 {
+        0 => (1.0, x, 0.0),
+        1 => (x, 1.0, 0.0),
+        2 => (0.0, 1.0, x),
+        3 => (0.0, x, 1.0),
+        4 => (x, 0.0, 1.0),
+        _ => (1.0, 0.0, x),
+    };
+    [r * 255.0, g * 255.0, b * 255.0]
 }
 
 fn half_block(frame: &mut Frame, x: isize, y: isize, upper: Px, lower: Px, depth: Depth) {

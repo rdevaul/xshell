@@ -77,11 +77,12 @@ fn dim() -> String {
 fn rule_colour() -> String {
     fg(34, 34, 42, 235)
 }
+/// The galaxy's gold (xterm 214), for `$`, approvals and their answers.
 fn gold() -> String {
-    fg(230, 194, 122, 179)
+    fg(255, 175, 0, 214)
 }
 fn tool_gold() -> String {
-    fg(168, 141, 92, 137)
+    gold()
 }
 fn hot_red() -> String {
     fg(255, 0, 95, 197)
@@ -146,6 +147,8 @@ static WORKING: AtomicBool = AtomicBool::new(false);
 static SPACED: AtomicBool = AtomicBool::new(false);
 static BARS: Mutex<Option<Bars>> = Mutex::new(None);
 static STATS: Mutex<Option<TurnStats>> = Mutex::new(None);
+/// Reply tokens and turn seconds over the session, for the average speed.
+static SESSION: Mutex<(u64, f64)> = Mutex::new((0, 0.0));
 /// When the last turn ended, for the dot's closing animation.
 static ENDED: Mutex<Option<Instant>> = Mutex::new(None);
 /// Whether the model bar's animation thread is running.
@@ -254,9 +257,10 @@ fn bars_text(columns: usize, rows: usize) -> String {
         )
     };
     format!(
-        "\x1b7\x1b[1;1H\x1b[2K{header}\x1b[2;1H\x1b[2K{rule}\x1b[{};1H\x1b[2K{rule}\x1b[{rows};1H{}\x1b[K\x1b8",
+        "\x1b7\x1b[1;1H\x1b[2K{}\x1b[2;1H\x1b[2K{rule}\x1b[{};1H\x1b[2K{rule}\x1b[{rows};1H{}\x1b[K\x1b8",
+        clip(&header, columns),
         rows - 1,
-        model_bar_line(&bars, columns),
+        clip(&model_bar_line(&bars, columns), columns),
     )
 }
 
@@ -288,13 +292,78 @@ pub(crate) fn echo_input(line: &str, prompt: &str) {
     let (columns, _) = size();
     let width = prompt.chars().count() + line.chars().count();
     let rows = width.div_ceil(columns.max(1)).max(1);
-    // The terminal's own text colour, bold, so its theme applies.
-    // A shell command's gold `$` takes the place of the `›`.
-    let styled_line = match line.strip_prefix('$') {
-        Some(rest) => format!("{MARGIN}\x1b[1m{}${RESET}\x1b[1m{rest}", gold()),
-        None => format!("{MARGIN}\x1b[1m›{RESET} \x1b[1m{line}"),
+    write_now(&format!(
+        "\x1b[0m\x1b[{rows}F{}\n",
+        input_lines(line, columns)
+    ));
+    // A blank line under the input, as above it.
+    SPACED.store(false, Ordering::Relaxed);
+}
+
+/// An entered input as the transcript shows it: a white bar in the
+/// keep-out margin on every row, a space, then the `›` (or a shell
+/// command's gold `$`) and the input in bold, wrapped inside the margin.
+fn input_lines(line: &str, columns: usize) -> String {
+    let bar = "\x1b[1m▌\x1b[0m ";
+    let (marker, text) = match line.strip_prefix('$') {
+        Some(rest) => (format!("\x1b[1m{}${RESET}", gold()), rest.to_owned()),
+        None => (format!("\x1b[1m›{RESET} "), line.to_owned()),
     };
-    write_now(&format!("\x1b[0m\x1b[{rows}F{styled_line}{RESET}\x1b[K\n"));
+    let marker_width = if line.starts_with('$') { 1 } else { 2 };
+    let room = columns.saturating_sub(MARGIN.len() + marker_width).max(10);
+    let chars: Vec<char> = text.chars().collect();
+    let mut rows = Vec::new();
+    for (index, chunk) in chars.chunks(room).enumerate() {
+        let chunk: String = chunk.iter().collect();
+        let lead = if index == 0 {
+            marker.clone()
+        } else {
+            " ".repeat(marker_width)
+        };
+        rows.push(format!("{bar}{lead}\x1b[1m{chunk}{RESET}\x1b[K"));
+    }
+    if rows.is_empty() {
+        rows.push(format!("{bar}{marker}\x1b[K"));
+    }
+    rows.push(String::new());
+    rows.join("\n")
+}
+
+/// Text that starts in the margin, wrapped so every continuation row starts
+/// in the margin too: nothing reaches the keep-out columns on the left.
+fn hang(text: &str, columns: usize) -> String {
+    let limit = columns.max(MARGIN.len() + 10);
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut column = 0;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            // Escape sequences take no room.
+            out.push(ch);
+            if chars.peek() == Some(&'[') {
+                for next in chars.by_ref() {
+                    out.push(next);
+                    if ('@'..='~').contains(&next) && next != '[' {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if ch == '\n' {
+            out.push(ch);
+            column = 0;
+            continue;
+        }
+        if column >= limit {
+            out.push('\n');
+            out.push_str(MARGIN);
+            column = MARGIN.len();
+        }
+        out.push(ch);
+        column += 1;
+    }
+    out
 }
 
 /// An agent turn is starting: the model bar says so and keeps time.
@@ -351,7 +420,7 @@ fn redraw_model_bar() {
     write_now(&format!(
         // Overwritten in place, then the rest of the row cleared: no flicker.
         "\x1b7\x1b[{rows};1H{}\x1b[K\x1b8",
-        model_bar_line(&bars, columns)
+        clip(&model_bar_line(&bars, columns), columns)
     ));
 }
 
@@ -378,6 +447,10 @@ pub(crate) fn turn_finished(failed: bool) {
     {
         stats.elapsed = stats.started.map(|started| started.elapsed());
         stats.failed = failed;
+        if let (Some(elapsed), Ok(mut session)) = (stats.elapsed, SESSION.lock()) {
+            session.0 += stats.output_tokens;
+            session.1 += elapsed.as_secs_f64();
+        }
     }
     if active() {
         redraw_model_bar();
@@ -452,15 +525,20 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
             stats.elapsed
         }
     });
-    let speed = stats
-        .as_ref()
-        .filter(|_| !working)
-        .and_then(|stats| {
-            let seconds = stats.elapsed?.as_secs_f64();
-            (stats.output_tokens > 0 && seconds >= 0.1)
-                .then(|| format!("{:.1} tok/s", stats.output_tokens as f64 / seconds))
-        })
-        .unwrap_or_default();
+    // Reply tokens per second over the whole session, the running turn
+    // included as its counts arrive.
+    let (mut tokens, mut seconds) = SESSION.lock().map_or((0, 0.0), |session| *session);
+    if working && let Some(stats) = &stats {
+        tokens += stats.output_tokens;
+        seconds += stats
+            .started
+            .map_or(0.0, |started| started.elapsed().as_secs_f64());
+    }
+    let speed = if tokens > 0 && seconds >= 0.1 {
+        format!("{:.1} tok/s", tokens as f64 / seconds)
+    } else {
+        String::new()
+    };
     let time = elapsed
         .map(|elapsed| format!("{:.1}s", elapsed.as_secs_f64()))
         .unwrap_or_default();
@@ -817,9 +895,12 @@ pub(crate) fn tool_request(tag: &str, summary: &str) -> String {
         Some(command) => format!("{}$ {RESET}{}{command}", tool_gold(), grey()),
         None => format!("{}{summary}", grey()),
     };
-    format!(
-        "{MARGIN}{}{tag}agent requests: {RESET}{summary}{RESET}",
-        dim()
+    hang(
+        &format!(
+            "{MARGIN}{}{tag}agent requests: {RESET}{summary}{RESET}",
+            grey()
+        ),
+        size().0,
     )
 }
 
@@ -829,11 +910,69 @@ pub(crate) fn approval_prompt(summary: &str, why: &str, answers: &str) -> String
     if !active() {
         return format!("Approve `{summary}`{why}? {answers} ");
     }
-    format!(
-        "{MARGIN}\x1b[1m{}Approve{RESET} `{summary}`{why}? \x1b[1m{}{answers}{RESET} ",
-        gold(),
-        gold()
-    )
+    let columns = size().0;
+    let mut prompt = hang(
+        &format!(
+            "{MARGIN}\x1b[1m{}Approve{RESET} `{summary}`{why}? \x1b[1m{}{answers}{RESET} ",
+            gold(),
+            gold()
+        ),
+        columns,
+    );
+    // Leave room on the last row for the answer, so it is typed inside the
+    // margin rather than wrapping to the far left.
+    let last_row: usize = prompt.rsplit('\n').next().map_or(0, visible_width);
+    if last_row + 4 > columns {
+        prompt.push('\n');
+        prompt.push_str(MARGIN);
+    }
+    prompt
+}
+
+/// `text` cut to fit `columns`, short of the last column so a bar never
+/// wraps (or scrolls the screen from its bottom row).
+fn clip(text: &str, columns: usize) -> String {
+    let limit = columns.saturating_sub(1);
+    let mut out = String::with_capacity(text.len());
+    let mut width = 0;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            out.push(ch);
+            for next in chars.by_ref() {
+                out.push(next);
+                if ('@'..='~').contains(&next) && next != '[' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if width >= limit {
+            continue;
+        }
+        out.push(ch);
+        width += 1;
+    }
+    out.push_str(RESET);
+    out
+}
+
+/// Columns `text` takes, escape sequences aside.
+fn visible_width(text: &str) -> usize {
+    let mut width = 0;
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) && next != '[' {
+                    break;
+                }
+            }
+            continue;
+        }
+        width += 1;
+    }
+    width
 }
 
 /// A tool result, as the design shows it: a dim label and grey output.
@@ -842,9 +981,10 @@ pub(crate) fn tool_result(formatted: &str) -> String {
         return formatted.to_owned();
     }
     let mut out = String::new();
-    for (index, line) in formatted.lines().enumerate() {
-        let colour = if index == 0 { dim() } else { grey() };
-        out.push_str(&format!("{MARGIN}{colour}{line}{RESET}\n"));
+    // One grey for the label and the output.
+    for line in formatted.lines() {
+        let colour = grey();
+        out.push_str(&hang(&format!("{MARGIN}{colour}{line}{RESET}\n"), size().0));
     }
     out
 }
@@ -939,9 +1079,8 @@ fn shape_reply(input: &[u8], at_line_start: &mut bool) -> (Vec<u8>, Vec<u8>) {
     (out, Vec::new())
 }
 
-/// Faint text in the terminal's own colour: replies, set back from the
-/// inputs.
-const FAINT: &str = "\x1b[0;2m";
+/// Replies: plain text in the terminal's own colour, easy to read.
+const FAINT: &str = "\x1b[0m";
 
 /// An SGR sequence with its colours removed, and a reset kept faint.
 fn uncoloured_sgr(parameters: &str) -> String {
@@ -1120,6 +1259,37 @@ mod tests {
             approval_prompt("$ ls", "", "[y/N/q]"),
             "Approve `$ ls`? [y/N/q] "
         );
+    }
+
+    #[test]
+    fn nothing_wraps_into_the_keep_out_columns() {
+        let long = format!("{MARGIN}{}", "x".repeat(50));
+        let wrapped = hang(&long, 20);
+        for row in wrapped.lines() {
+            assert!(row.starts_with(MARGIN), "{row:?}");
+            assert!(visible_width(row) <= 20, "{row:?}");
+        }
+        let coloured = hang(&format!("{MARGIN}\x1b[38;5;214mabc\x1b[0m"), 20);
+        assert_eq!(visible_width(&coloured), 5);
+    }
+
+    #[test]
+    fn inputs_carry_a_white_bar_and_a_space_before_the_marker() {
+        let shown = input_lines("hello there", 40);
+        let first = shown.lines().next().unwrap();
+        assert!(first.starts_with("\x1b[1m▌\x1b[0m \x1b[1m›"), "{first:?}");
+        let long = input_lines(&"y".repeat(100), 30);
+        let rows: Vec<&str> = long.lines().filter(|row| !row.is_empty()).collect();
+        assert!(rows.len() >= 4);
+        assert!(rows.iter().all(|row| row.starts_with("\x1b[1m▌")));
+        assert!(input_lines("$ls", 40).contains('$'));
+    }
+
+    #[test]
+    fn bars_never_reach_the_last_column() {
+        let clipped = clip(&format!("ab\x1b[1mcdef{RESET}gh"), 5);
+        assert_eq!(visible_width(&clipped), 4);
+        assert!(clipped.contains("\x1b[1m"));
     }
 
     #[test]

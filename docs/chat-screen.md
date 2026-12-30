@@ -29,14 +29,19 @@ tool approvals, interactive processes and sessions are as before. The code is
   terminal's own colour, so its theme and effects apply.
 - **Header bar**, on the top two rows: "xshell" in the brand gradient, the
   session and working directory, the classification on the right, and a rule.
-- **Transcript**, scrolling between the bars, set in two columns. Inputs are
-  bold in the terminal's own colour; the input being typed has a hot-red `›`.
-  Once a line starts with `$`, a gold `$` takes the place of the `›`, as it is
-  typed and in the transcript. Replies are faint in the terminal's own colour,
-  with the Markdown renderer's colours removed (its bold and italic stay), and
-  wrap two columns narrower. Tool requests are dim with the command's `$` in
-  gold; tool results grey. Approval prompts sit in the margin, with
-  "Approve" and the answers (`[y/N/q]`) in the same gold as `$`.
+- **Transcript**, scrolling between the bars. The two left columns are a
+  keep-out margin: nothing is written there except the white bar that marks
+  your inputs, and anything that wraps (tool lines, results, approval prompts,
+  long inputs) wraps back inside the margin. Each input is shown as a white bar,
+  a space, then the `›` (or a shell command's gold `$`) and the input in bold,
+  with a blank line above and below, so your messages can be found by looking
+  down the left edge. The input being typed has a hot-red `›`, and a leading
+  `$` turns gold in its place as it is typed. Replies are plain text in the
+  terminal's own colour, with the Markdown renderer's colours removed (bold
+  and italic stay), wrapped inside the margin. Tool requests and results are
+  one grey, the command's `$` in gold. Approval prompts sit in the margin, with
+  "Approve" and the answers (`[y/N/q]`) in the galaxy's gold (xterm 214), and
+  the answer is typed inside the margin.
 - **Model bar**, on the bottom two rows: a rule, then the model dot, directly
   under the prompt's `›` (red when ready, grey after a failed turn). When a
   turn starts the dot slides right and becomes a square, and a small galaxy

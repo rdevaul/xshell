@@ -233,6 +233,11 @@ impl Mark {
         }
     }
 
+    /// Seconds the mark has been animating.
+    pub fn now(&self) -> f32 {
+        self.now
+    }
+
     /// How coloured the mark is now, 0–1.
     pub fn colour(&self) -> f32 {
         self.colour

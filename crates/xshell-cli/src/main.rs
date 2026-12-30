@@ -379,7 +379,7 @@ async fn run() -> Result<()> {
     // The first few sessions say how to get help and how to leave.
     if take_help_hint() {
         println!(
-            "{}//help for commands; //quit or Ctrl-D to exit",
+            "{}//help for commands; //quit or Ctrl-D to exit\n",
             chat::MARGIN
         );
     }
