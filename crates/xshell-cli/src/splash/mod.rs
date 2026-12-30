@@ -15,8 +15,15 @@ use crate::config::{ModelProfile, XshellConfig};
 use anyhow::Result;
 use app::{Action, App, Chat, Field, Profile, Status, View};
 pub(crate) use logo::hash;
+pub(crate) use screen::Depth;
+
+/// The colour depth the environment points to: 24-bit unless it names one
+/// of the few terminals that show less, or says otherwise.
+pub(crate) fn colour_depth() -> Option<Depth> {
+    term::depth_from_env(|name| std::env::var(name).ok())
+}
 use logo::{Mark, Px, rgb};
-use screen::{Depth, Frame, Screen, Style};
+use screen::{Frame, Screen, Style};
 pub(crate) use screen::{Rgb, to_256};
 use std::path::Path;
 use std::sync::mpsc;
@@ -330,12 +337,11 @@ fn show(
 ) -> Result<Outcome> {
     let mut terminal = RawTerminal::enter()?;
     let report = terminal.query();
-    let depth =
-        term::depth_from_env(|name| std::env::var(name).ok()).unwrap_or(if report.truecolor {
-            Depth::Truecolor
-        } else {
-            Depth::Ansi256
-        });
+    let depth = colour_depth().unwrap_or(if report.truecolor {
+        Depth::Truecolor
+    } else {
+        Depth::Ansi256
+    });
     let own_background =
         std::env::var("XSHELL_WELCOME_BACKGROUND").map_or(true, |value| value != "terminal");
     let background = (own_background && depth != Depth::None).then_some(BACKGROUND);

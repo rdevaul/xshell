@@ -43,21 +43,12 @@ pub(crate) fn styled() -> bool {
 }
 
 fn truecolor() -> bool {
-    match std::env::var("XSHELL_COLOR_DEPTH").as_deref() {
-        Ok("256") => return false,
-        Ok("truecolor") | Ok("24bit") => return true,
-        _ => {}
-    }
-    std::env::var("COLORTERM").is_ok_and(|value| value == "truecolor" || value == "24bit")
-        || std::env::var("TERM_PROGRAM").is_ok_and(|program| {
-            matches!(
-                program.as_str(),
-                "iTerm.app" | "WezTerm" | "ghostty" | "vscode" | "WarpTerminal"
-            )
-        })
-        || std::env::var("TERM").is_ok_and(|term| {
-            term.contains("ghostty") || term.contains("kitty") || term.contains("direct")
-        })
+    // As on the welcome screen: 24-bit unless the terminal is one of the few
+    // that show less, or XSHELL_COLOR_DEPTH says otherwise.
+    matches!(
+        crate::splash::colour_depth(),
+        Some(crate::splash::Depth::Truecolor) | None
+    )
 }
 
 /// A foreground colour, as 24-bit or 256-colour SGR.

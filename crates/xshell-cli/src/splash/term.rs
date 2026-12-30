@@ -246,7 +246,10 @@ pub fn depth_from_env(var: impl Fn(&str) -> Option<String>) -> Option<Depth> {
             "iTerm.app" | "WezTerm" | "ghostty" | "vscode" | "Hyper" | "Tabby" | "WarpTerminal" => {
                 return Some(Depth::Truecolor);
             }
-            "Apple_Terminal" => return Some(Depth::Ansi256),
+            // Terminal.app shows 24-bit colour from macOS 26 (Darwin 25).
+            "Apple_Terminal" if darwin_major().is_some_and(|major| major < 25) => {
+                return Some(Depth::Ansi256);
+            }
             _ => {}
         }
     }
@@ -258,7 +261,29 @@ pub fn depth_from_env(var: impl Fn(&str) -> Option<String>) -> Option<Depth> {
     {
         return Some(Depth::Truecolor);
     }
-    None
+    // The few that still show only 256 colours: the Linux console and GNU
+    // screen. Everything else in use today shows 24-bit colour, whether or
+    // not it says so (over SSH, COLORTERM is not passed on).
+    if term == "linux" || term.starts_with("screen") {
+        return Some(Depth::Ansi256);
+    }
+    Some(Depth::Truecolor)
+}
+
+/// The Darwin kernel's major version, on macOS.
+fn darwin_major() -> Option<u32> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    // SAFETY: `utsname` is plain data; uname fills it or fails.
+    let mut name: libc::utsname = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid, writable `utsname`.
+    if unsafe { libc::uname(&mut name) } != 0 {
+        return None;
+    }
+    // SAFETY: uname writes a NUL-terminated release string.
+    let release = unsafe { std::ffi::CStr::from_ptr(name.release.as_ptr()) };
+    release.to_str().ok()?.split('.').next()?.parse().ok()
 }
 
 /// Decode keys; returns them and any incomplete sequence left over.
@@ -391,7 +416,19 @@ mod tests {
         );
         assert_eq!(depth_from_env(env(&[("TERM", "dumb")])), Some(Depth::None));
         assert_eq!(depth_from_env(env(&[("NO_COLOR", "1")])), Some(Depth::None));
-        assert_eq!(depth_from_env(env(&[("TERM", "xterm-256color")])), None);
+        // Unannounced (as over SSH): 24-bit, as nearly every terminal is.
+        assert_eq!(
+            depth_from_env(env(&[("TERM", "xterm-256color")])),
+            Some(Depth::Truecolor)
+        );
+        assert_eq!(
+            depth_from_env(env(&[("TERM", "linux")])),
+            Some(Depth::Ansi256)
+        );
+        assert_eq!(
+            depth_from_env(env(&[("TERM", "screen-256color")])),
+            Some(Depth::Ansi256)
+        );
     }
 
     #[test]

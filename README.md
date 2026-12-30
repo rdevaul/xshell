@@ -151,13 +151,6 @@ The script builds xshell, installs it to `~/.cargo/bin/xshell`, and ends with
 a line confirming the install. If `~/.cargo/bin` is not on your `PATH` yet, it
 prints the line to add to your shell's start-up file.
 
-Over SSH, terminals such as Termius do not announce 24-bit colour (SSH does
-not pass `COLORTERM` on), so xshell would fall back to 256 colours. When
-`COLORTERM` is not set, the script offers to add `export COLORTERM=truecolor`
-to your shell's start-up file; `./scripts/install.sh --truecolor` adds it
-without asking, `--no-truecolor` never does. `XSHELL_COLOR_DEPTH=truecolor`
-forces it for one run.
-
 Then run `xshell`. The first time, it opens a welcome screen that finds your
 model server and saves a profile for you (see
 [the welcome screen](docs/welcome-screen.md)); `xshell setup` opens it again

@@ -137,11 +137,10 @@ The screen looks the same in every terminal theme:
      WezTerm, Ghostty, VS Code and others; Apple Terminal gets 256),
      `VTE_VERSION` ≥ 3600 (GNOME Terminal, Ptyxis), `KITTY_WINDOW_ID`,
      `WT_SESSION`;
-  4. asking the terminal, for one that says nothing (over ssh, for example):
-     xshell sets a 24-bit background, asks for it back with DECRQSS, and ends
-     with DA1, which every terminal answers. The reply is waited for at most
-     150 ms and never reaches the key decoder. Without a 24-bit answer, 256
-     colours are used.
+  4. the few terminals that show only 256 colours: the Linux console, GNU
+     screen, and Terminal.app before macOS 26;
+  5. otherwise 24-bit, since nearly every terminal in use shows it, whether or
+     not it says so (over SSH, `COLORTERM` is not passed on).
 - **256 colours** (Termius, Apple Terminal): brand colours map to hand-picked
   entries (red 203, hot red 197, crimson 161, orange 208, gold 214), greys to the 232–255
   ramp, and the rest to the nearest cube colour.
