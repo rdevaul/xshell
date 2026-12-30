@@ -30,7 +30,7 @@ struct Star {
 const ORANGE: [f32; 3] = [255.0, 135.0, 0.0];
 const GOLD: [f32; 3] = [255.0, 175.0, 0.0];
 /// The glow behind the core: mostly dim white, a few duller gold (136).
-const GLOW_WHITE: [f32; 3] = [236.0, 234.0, 228.0];
+const GLOW_WHITE: [f32; 3] = [250.0, 248.0, 242.0];
 const GLOW_GOLD: [f32; 3] = [175.0, 135.0, 0.0];
 
 struct Companion {
@@ -299,7 +299,7 @@ impl Galaxy {
                     } else {
                         GLOW_WHITE
                     };
-                    let level = (0.28 + 0.62 * strength) * twinkle;
+                    let level = (0.28 + 0.72 * strength.powf(0.8)).min(1.0) * twinkle;
                     px[i] = Some(shade.map(|channel| channel * level));
                 }
                 continue;
@@ -317,7 +317,14 @@ impl Galaxy {
                 ),
                 // Gold: orange in the arms, gold in the bulge. Brightness
                 // scales it without washing it out.
-                _ => lerp(ORANGE, GOLD, w).map(|channel| channel * (0.3 + 0.7 * l.min(1.0))),
+                // The core glows white: stars blend toward white, and
+                // brighten, the nearer they are to the middle.
+                _ => {
+                    let core = (glow[i].powf(1.2) * 1.25).min(1.0);
+                    let gold = lerp(ORANGE, GOLD, w);
+                    let brightness = (0.3 + 0.7 * l.min(1.0)).max(core);
+                    lerp(gold, GLOW_WHITE, core).map(|channel| (channel * brightness).min(255.0))
+                }
             };
             px[i] = Some(colour);
         }
