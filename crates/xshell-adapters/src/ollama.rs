@@ -19,8 +19,9 @@ pub struct OllamaAdapter {
     /// Without it Ollama uses its own default (often 4K tokens) and cuts
     /// longer prompts without saying so.
     context_tokens: Option<usize>,
-    /// Set when the last response failed after it began. Ollama reports no
-    /// token counts, so this only says that a response went uncounted.
+    /// Set when the last response failed after it began. Ollama reports
+    /// token counts only on its final chunk, so this only says that a
+    /// response went uncounted.
     failed: Option<FailedResponse>,
 }
 
@@ -159,6 +160,12 @@ struct OllamaChunk {
     done: bool,
     #[serde(default)]
     done_reason: Option<String>,
+    /// Prompt tokens, on the final chunk.
+    #[serde(default)]
+    prompt_eval_count: Option<u64>,
+    /// Reply tokens, on the final chunk.
+    #[serde(default)]
+    eval_count: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -240,6 +247,7 @@ impl AgentAdapter for OllamaAdapter {
             let mut tool_argument_bytes = 0_usize;
             let mut done = false;
             let mut done_reason = None;
+            let mut usage = None;
             stream_lines(response, |line| {
                 if line.trim().is_empty() {
                     return Ok(());
@@ -261,6 +269,13 @@ impl AgentAdapter for OllamaAdapter {
                 if chunk.done {
                     done = true;
                     done_reason = chunk.done_reason;
+                    if chunk.prompt_eval_count.is_some() || chunk.eval_count.is_some() {
+                        usage = Some(xshell_core::TokenUsage {
+                            input: chunk.prompt_eval_count.unwrap_or(0),
+                            output: chunk.eval_count.unwrap_or(0),
+                            ..Default::default()
+                        });
+                    }
                 }
                 if !chunk.message.content.is_empty() {
                     content.push_str(&chunk.message.content);
@@ -304,6 +319,7 @@ impl AgentAdapter for OllamaAdapter {
                 content,
                 tool_calls,
                 finish_reason: done_reason,
+                usage,
                 ..Default::default()
             })
         }
@@ -321,6 +337,18 @@ mod tests {
     use crate::test_support::serve_once;
     use serde_json::json;
     use xshell_core::{ChatMessage, ChatRequest, ToolCall};
+
+    #[tokio::test]
+    async fn the_final_chunk_reports_token_counts() {
+        let body = concat!(
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"hi\"},\"done\":false}\n",
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,",
+            "\"done_reason\":\"stop\",\"prompt_eval_count\":120,\"eval_count\":7}\n"
+        );
+        let response = stream(body.into()).await.unwrap();
+        let usage = response.usage.expect("usage");
+        assert_eq!((usage.input, usage.output), (120, 7));
+    }
 
     #[test]
     fn context_tokens_are_sent_as_num_ctx() {

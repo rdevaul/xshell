@@ -104,6 +104,11 @@ requested \"{requested}\" was not applied"
                             finish_reason,
                             usage,
                         } => {
+                            if agent.is_none()
+                                && let Some(usage) = &usage
+                            {
+                                crate::chat::record_usage(usage);
+                            }
                             if agent.is_none() {
                                 if !renderer.received_delta() && !content.is_empty() {
                                     renderer.push(&content, &mut stdout)?;
@@ -558,6 +563,11 @@ impl TurnObserver for LocalObserver<'_> {
                 finish_reason,
                 usage,
             } => {
+                if agent.is_none()
+                    && let Some(usage) = &usage
+                {
+                    crate::chat::record_usage(usage);
+                }
                 let mut result = Ok(());
                 if agent.is_none() {
                     if !self.renderer.received_delta() && !content.is_empty() {

@@ -144,7 +144,17 @@ impl Helper for XshellHelper {}
 impl Hinter for XshellHelper {
     type Hint = String;
 }
-impl Highlighter for XshellHelper {}
+impl Highlighter for XshellHelper {
+    fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
+        &'s self,
+        prompt: &'p str,
+        default: bool,
+    ) -> std::borrow::Cow<'b, str> {
+        let _ = default;
+        crate::chat::highlight_prompt(prompt)
+            .map_or(std::borrow::Cow::Borrowed(prompt), std::borrow::Cow::Owned)
+    }
+}
 impl Validator for XshellHelper {}
 
 impl Completer for XshellHelper {

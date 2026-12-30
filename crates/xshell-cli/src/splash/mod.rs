@@ -54,6 +54,7 @@ const NAME: Rgb = Rgb(224, 112, 200);
 const GREEN: Rgb = Rgb(80, 220, 140);
 const AMBER: Rgb = Rgb(230, 180, 80);
 const RED: Rgb = Rgb(255, 59, 78);
+/// "xshell" when connected, as in the design.
 const GRADIENT: [Rgb; 6] = [
     Rgb(255, 59, 78),
     Rgb(255, 67, 120),
@@ -543,6 +544,20 @@ fn form_lines(app: &App) -> Vec<Line> {
 }
 
 fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, depth: Depth) {
+    // Which colour mode the terminal got, faintly, to tell terminals apart.
+    let mode = match depth {
+        Depth::Truecolor => "24-bit colour",
+        Depth::Ansi256 => "256 colours",
+        Depth::None => "no colour",
+    };
+    if frame.height > 2 && frame.width > mode.len() + 2 {
+        frame.text(
+            (frame.width - mode.len() - 1) as isize,
+            (frame.height - 1) as isize,
+            mode,
+            Style::fg(Rgb(70, 70, 76)),
+        );
+    }
     let online = app.online();
     let mut title = vec![span("Welcome to ", Style::fg(Rgb(166, 166, 166)))];
     if online {

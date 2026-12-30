@@ -2,6 +2,7 @@ mod approval_keys;
 mod attach;
 mod audit;
 mod backlog;
+mod chat;
 mod completion;
 mod config;
 mod control;
@@ -356,20 +357,18 @@ async fn run() -> Result<()> {
     refresh_session_completions(&mut sessions, &mut editor);
     refresh_shell_completions(&sessions, &mut editor);
 
+    // The chat's header bar; //status reports the rest.
+    print!(
+        "{}",
+        chat::header(&session_label(&sessions), &compact_path(&cwd))
+    );
     // The first few sessions say how to get help and how to leave.
     if take_help_hint() {
-        println!("xshell — //help for commands; //quit or Ctrl-D to exit");
+        println!("//help for commands; //quit or Ctrl-D to exit\n");
     }
-    if config_path.exists() {
-        println!("config: {}", config_path.display());
-    }
-    print_status(
-        agent.as_ref(),
-        &active_model,
-        &audit,
-        &sessions,
-        &cwd,
-        args.approval,
+    print!(
+        "{}",
+        chat::model_bar(&active_model.model, active_model.context_tokens)
     );
 
     resume_active_session(
@@ -417,13 +416,13 @@ async fn run() -> Result<()> {
                 xshell_session::SessionActivity::AgentTurn { .. } => " agent-active",
                 xshell_session::SessionActivity::InteractiveProcess { .. } => " interactive",
             });
-        let prompt = format!(
-            "[{}{} {} {}] › ",
-            session_label(&sessions),
-            activity,
-            active_model_label(&active_model),
-            compact_path(&cwd)
-        );
+        // The session, model and directory are in the header and model
+        // bar; the prompt names only a session that is busy.
+        let prompt = if activity.is_empty() {
+            chat::PROMPT.to_owned()
+        } else {
+            format!("[{}{activity}] › ", session_label(&sessions))
+        };
 
         let line = match if sticky_shell {
             editor.readline_with_initial(&prompt, ("$", ""))
@@ -948,6 +947,7 @@ async fn run() -> Result<()> {
                         continue;
                     }
                 };
+                chat::turn_started();
                 if sessions.enabled() {
                     // Pending attachments go with this message, whether or
                     // not the session host accepts it.
@@ -978,7 +978,14 @@ async fn run() -> Result<()> {
                             message: format!("{error:#}"),
                         });
                         eprintln!("xshell agent error: {}", crate::util::shown(&error));
+                        chat::turn_finished(true);
+                    } else {
+                        chat::turn_finished(false);
                     }
+                    print!(
+                        "\n{}",
+                        chat::model_bar(&active_model.model, active_model.context_tokens)
+                    );
                     continue;
                 }
                 let turn_policy = turn_policy_for(
@@ -1002,7 +1009,14 @@ async fn run() -> Result<()> {
                         message: format!("{error:#}"),
                     });
                     eprintln!("xshell agent error: {}", crate::util::shown(&error));
+                    chat::turn_finished(true);
+                } else {
+                    chat::turn_finished(false);
                 }
+                print!(
+                    "\n{}",
+                    chat::model_bar(&active_model.model, active_model.context_tokens)
+                );
             }
             InputRoute::StickyShell(_) => {
                 unreachable!("sticky shell routes are normalized before dispatch")

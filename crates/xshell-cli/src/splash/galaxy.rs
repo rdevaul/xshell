@@ -69,9 +69,9 @@ impl Galaxy {
         }
         let pitch = 11.0f32.to_radians();
         let r0 = 0.12;
-        for i in 0..980 {
+        for i in 0..720 {
             let r = r0 + (-(1.0 - rng.next() * 0.96).ln() * 0.27).min(0.88);
-            let field = rng.next() < 0.3;
+            let field = rng.next() < 0.2;
             let spur = !field && rng.next() < 0.15;
             let arm = (i % ARMS) as f32 * TAU / ARMS as f32
                 + if spur {
@@ -269,7 +269,8 @@ impl Galaxy {
             let edge = ((y.min(H - 1 - y) as f32 + 0.5) / 3.0).min(1.0)
                 * ((x.min(W - 1 - x) as f32 + 0.5) / 3.0).min(1.0);
             let l = light[i].min(1.0) * (1.0 - absorb[i]) * LEVEL * edge;
-            if l < 0.07 {
+            // Dim stars are dropped, so the disc reads as stars, not a haze.
+            if l < 0.1 {
                 continue;
             }
             let w = if light[i] > 0.0 {
@@ -283,6 +284,7 @@ impl Galaxy {
                     [0.0; 3],
                     1.0 - (l * 1.6).min(1.0),
                 ),
+                // The design's gold: the arms' warm tone, the bulge's paler one.
                 _ => lerp(
                     [l * 255.0, l * 255.0 * 0.84, l * 255.0 * 0.56],
                     [(l * 290.0).min(255.0), (l * 240.0).min(255.0), l * 160.0],

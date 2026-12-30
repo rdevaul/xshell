@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
 impl Rgb {
@@ -242,8 +242,9 @@ pub fn sgr(style: &Style, depth: Depth) -> String {
 const BRAND_256: &[(Rgb, u8)] = &[
     (Rgb(255, 59, 78), 203),   // red
     (Rgb(255, 79, 176), 205),  // pink
-    (Rgb(224, 112, 200), 205), // model-name pink
-    (Rgb(255, 107, 138), 204), // focus pink
+    (Rgb(224, 112, 200), 170), // model name
+    (Rgb(255, 107, 138), 204), // focus
+    (Rgb(255, 79, 143), 204),  // current prompt
     (Rgb(168, 85, 247), 135),  // purple
     (Rgb(255, 138, 61), 209),  // orange
     (Rgb(80, 220, 140), 78),   // online green
@@ -255,30 +256,74 @@ pub fn to_256(rgb: Rgb) -> u8 {
     if let Some((_, index)) = BRAND_256.iter().find(|(brand, _)| *brand == rgb) {
         return *index;
     }
-    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
-    let level = |value: u8| -> usize {
-        LEVELS
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, level)| (i32::from(**level) - i32::from(value)).abs())
-            .map_or(0, |(index, _)| index)
-    };
-    let distance = |a: Rgb, b: Rgb| -> i32 {
-        let d = |x: u8, y: u8| (i32::from(x) - i32::from(y)).pow(2);
-        d(a.0, b.0) + d(a.1, b.1) + d(a.2, b.2)
-    };
-    let (r, g, b) = (level(rgb.0), level(rgb.1), level(rgb.2));
-    let cube = Rgb(LEVELS[r], LEVELS[g], LEVELS[b]);
-    let cube_index = 16 + 36 * r + 6 * g + b;
-    let mean = (u32::from(rgb.0) + u32::from(rgb.1) + u32::from(rgb.2)) / 3;
-    let grey_step = ((mean.saturating_sub(3)) / 10).min(23) as u8;
-    let grey_value = 8 + 10 * grey_step;
-    let grey = Rgb(grey_value, grey_value, grey_value);
-    if distance(rgb, grey) < distance(rgb, cube) {
-        232 + grey_step
-    } else {
-        cube_index as u8
+    // A coloured source keeps its hue: the grey ramp is not a candidate, and
+    // a difference in hue counts for more than one in brightness. Plain
+    // nearest-colour turns dim golds and reds grey.
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<Rgb, u8>> =
+            std::cell::RefCell::default();
     }
+    if let Some(index) = CACHE.with(|cache| cache.borrow().get(&rgb).copied()) {
+        return index;
+    }
+    let chroma = rgb.0.max(rgb.1).max(rgb.2) - rgb.0.min(rgb.1).min(rgb.2);
+    let coloured = chroma >= 16;
+    let index = (16..=255u8)
+        // A coloured source never lands on a grey, in the ramp or the cube.
+        .filter(|index| {
+            let Rgb(r, g, b) = table_256(*index);
+            !coloured || !(r == g && g == b)
+        })
+        .min_by_key(|index| perceived_distance(rgb, table_256(*index)))
+        .unwrap_or(16);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() > 8192 {
+            cache.clear();
+        }
+        cache.insert(rgb, index);
+    });
+    index
+}
+
+/// The colour of entry 16–255 of the 256-colour table.
+pub fn table_256(index: u8) -> Rgb {
+    const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    if index >= 232 {
+        let grey = 8 + 10 * (index - 232);
+        return Rgb(grey, grey, grey);
+    }
+    let cube = index.saturating_sub(16);
+    Rgb(
+        LEVELS[usize::from(cube / 36)],
+        LEVELS[usize::from(cube / 6 % 6)],
+        LEVELS[usize::from(cube % 6)],
+    )
+}
+
+/// Brightness difference plus three times the difference in colour (luma
+/// and two colour-difference axes), plus a weight on the difference in hue
+/// angle for coloured sources: the cube cannot be both dim and saturated, so
+/// a dim gold should land on a dark gold, not a dull rose or a grey of
+/// similar brightness.
+fn perceived_distance(a: Rgb, b: Rgb) -> i64 {
+    let split = |c: Rgb| {
+        let (r, g, b) = (i64::from(c.0), i64::from(c.1), i64::from(c.2));
+        let y = (299 * r + 587 * g + 114 * b) / 1000;
+        (y, r - y, b - y)
+    };
+    let (ya, ra, ba) = split(a);
+    let (yb, rb, bb) = split(b);
+    let mut distance = (ya - yb).pow(2) + 3 * ((ra - rb).pow(2) + (ba - bb).pow(2));
+    if ra.abs() + ba.abs() >= 16 && rb.abs() + bb.abs() > 0 {
+        let angle = |r: i64, b: i64| (b as f64).atan2(r as f64);
+        let mut turn = (angle(ra, ba) - angle(rb, bb)).abs();
+        if turn > std::f64::consts::PI {
+            turn = std::f64::consts::TAU - turn;
+        }
+        distance += (20_000.0 * turn * turn) as i64;
+    }
+    distance
 }
 
 #[cfg(test)]
@@ -308,6 +353,16 @@ mod tests {
                 assert!(!sequence.contains(&format!(";{theme};")));
             }
             assert!(!sequence.contains(";9"), "{sequence}");
+        }
+    }
+
+    #[test]
+    fn dim_golds_stay_gold_in_256_colours() {
+        for level in [0.3f32, 0.5, 0.8, 1.0] {
+            let gold = Rgb::from_f32([255.0 * level, 214.0 * level, 143.0 * level]);
+            let mapped = table_256(to_256(gold));
+            assert!(mapped.0 > mapped.2, "{gold:?} -> {mapped:?}");
+            assert!(to_256(gold) < 232, "{gold:?} went grey");
         }
     }
 
