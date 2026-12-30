@@ -5,7 +5,26 @@
 #
 # It checks for Rust first, says how to get it if it is missing, and ends by
 # confirming the install and saying whether ~/.cargo/bin is on your PATH.
+#
+# Over SSH a terminal's 24-bit colour is not announced (SSH does not pass
+# COLORTERM on), so xshell falls back to 256 colours. When COLORTERM is not
+# set, the script offers to add `export COLORTERM=truecolor` to the shell's
+# start-up file; --truecolor adds it without asking.
+#
+#   ./scripts/install.sh --truecolor
 set -euo pipefail
+
+truecolor=ask
+for argument in "$@"; do
+    case "$argument" in
+    --truecolor) truecolor=yes ;;
+    --no-truecolor) truecolor=no ;;
+    *)
+        echo "unknown option: $argument (expected --truecolor or --no-truecolor)" >&2
+        exit 2
+        ;;
+    esac
+done
 
 cd "$(dirname "$0")/.."
 
@@ -39,16 +58,34 @@ fi
 echo
 echo "✓ xshell $("$bin/xshell" --version | awk '{print $2}') installed to $bin/xshell"
 
+case "${SHELL##*/}" in
+zsh) rc="$HOME/.zshrc" ;;
+bash) rc="$HOME/.bashrc" ;;
+*) rc="" ;;
+esac
+
+# 24-bit colour for terminals that do not announce it over SSH.
+colour_line='export COLORTERM=truecolor'
+if [ -z "${COLORTERM:-}" ] && [ -n "$rc" ] && ! grep -qsF "$colour_line" "$rc"; then
+    if [ "$truecolor" = ask ] && [ -r /dev/tty ]; then
+        echo
+        echo "  This terminal does not say it shows 24-bit colour (common over SSH)."
+        printf "  Add '%s' to %s so xshell uses full colour? [y/N] " "$colour_line" "$rc"
+        read -r answer </dev/tty || answer=""
+        case "$answer" in y | Y | yes) truecolor=yes ;; *) truecolor=no ;; esac
+    fi
+    if [ "$truecolor" = yes ]; then
+        printf '\n# 24-bit colour (added by the xshell installer)\n%s\n' "$colour_line" >>"$rc"
+        echo "  ✓ Added to $rc (open a new terminal for it to apply)"
+    fi
+fi
+
 case ":$PATH:" in
 *":$bin:"*)
     echo "  Run: xshell"
     ;;
 *)
-    case "${SHELL##*/}" in
-    zsh) rc="$HOME/.zshrc" ;;
-    bash) rc="$HOME/.bashrc" ;;
-    *) rc="your shell's start-up file" ;;
-    esac
+    [ -n "$rc" ] || rc="your shell's start-up file"
     echo
     echo "  $bin is not on your PATH yet. Add it with:"
     echo
