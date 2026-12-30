@@ -22,9 +22,9 @@ pub(crate) const PROMPT: &str = "  › ";
 pub(crate) const MARGIN: &str = "  ";
 
 const RESET: &str = "\x1b[0m";
-/// The design's background and text colours.
+/// The design's background. Text keeps the terminal's own colour, so its
+/// theme and effects apply.
 const BACKGROUND: &str = "#0b0b0e";
-const FOREGROUND: &str = "#d8d8d8";
 
 /// Whether to style output: standard output is a terminal and colour is
 /// not turned off.
@@ -187,9 +187,7 @@ pub(crate) fn enter(session: &str, cwd: &str, model: &str, window: Option<usize>
     // The design's colours as the terminal's own background and text, so
     // everything printed sits on them, and a clear screen in them.
     if std::env::var("XSHELL_WELCOME_BACKGROUND").map_or(true, |value| value != "terminal") {
-        out.push_str(&format!(
-            "\x1b]11;{BACKGROUND}\x1b\\\x1b]10;{FOREGROUND}\x1b\\"
-        ));
+        out.push_str(&format!("\x1b]11;{BACKGROUND}\x1b\\"));
     }
     out.push_str("\x1b[0m\x1b[2J");
     out.push_str(&frame_text());
@@ -203,9 +201,7 @@ fn leave() {
     }
     WORKING.store(false, Ordering::Relaxed);
     let (_, rows) = size();
-    write_now(&format!(
-        "\x1b[r\x1b[{rows};1H\x1b[0m\x1b]111\x1b\\\x1b]110\x1b\\\n"
-    ));
+    write_now(&format!("\x1b[r\x1b[{rows};1H\x1b[0m\x1b]111\x1b\\\n"));
 }
 
 fn write_now(text: &str) {
@@ -270,7 +266,8 @@ pub(crate) fn before_prompt(first: bool) {
         }
         return;
     }
-    let mut out = frame_text();
+    let mut out = String::from(RESET);
+    out.push_str(&frame_text());
     if !first && !SPACED.swap(false, Ordering::Relaxed) {
         out.push('\n');
     }
@@ -286,14 +283,13 @@ pub(crate) fn echo_input(line: &str, prompt: &str) {
     let (columns, _) = size();
     let width = prompt.chars().count() + line.chars().count();
     let rows = width.div_ceil(columns.max(1)).max(1);
+    // The terminal's own text colour, bold, so its theme applies.
+    // A shell command's gold `$` takes the place of the `›`.
     let styled_line = match line.strip_prefix('$') {
-        Some(rest) => format!("\x1b[1m{}${RESET}{}{rest}", gold(), white()),
-        None => format!("{}{line}", white()),
+        Some(rest) => format!("{MARGIN}\x1b[1m{}${RESET}\x1b[1m{rest}", gold()),
+        None => format!("{MARGIN}\x1b[1m›{RESET} \x1b[1m{line}"),
     };
-    write_now(&format!(
-        "\x1b[{rows}F{MARGIN}\x1b[1m{}›{RESET} {styled_line}{RESET}\x1b[K\n",
-        white()
-    ));
+    write_now(&format!("\x1b[0m\x1b[{rows}F{styled_line}{RESET}\x1b[K\n"));
 }
 
 /// An agent turn is starting: the model bar says so and keeps time.
@@ -311,7 +307,7 @@ pub(crate) fn turn_started() {
     std::thread::spawn(|| {
         while WORKING.load(Ordering::Relaxed) && active() {
             redraw_model_bar();
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(100));
         }
     });
 }
@@ -451,7 +447,7 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
         _ => (0, short(used)),
     };
     let model: String = bars.model.chars().take(24).collect();
-    let left_width = MARGIN.len() + 2 + model.chars().count() + 2 + 9 + 1 + 10 + 1 + 6;
+    let left_width = MARGIN.len() + 3 + model.chars().count() + 2 + 9 + 1 + 10 + 1 + 6;
     let right_width = 12 + 1 + 11;
     let gap = columns.saturating_sub(left_width + right_width + 2);
     if !styled() {
@@ -466,23 +462,19 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
         );
     }
     let dot = if failed {
-        fg(85, 85, 92, 240)
+        format!("{}●{RESET} ", fg(85, 85, 92, 240))
     } else if working {
-        // While the model works the dot walks the brand colours.
-        let step = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_millis() / 250)
-            % 3;
-        match step {
-            0 => fg(255, 0, 95, 197),
-            1 => fg(215, 0, 95, 161),
-            _ => fg(255, 135, 0, 208),
-        }
+        thinking_dot(
+            stats
+                .as_ref()
+                .and_then(|stats| stats.started)
+                .map_or(0.0, |started| started.elapsed().as_secs_f32()),
+        )
     } else {
-        fg(255, 59, 78, 203)
+        format!("{}●{RESET} ", fg(255, 59, 78, 203))
     };
     let mut line = format!(
-        "{MARGIN}{dot}●{RESET} {}{model}{RESET}  {}{}{RESET} {}{}{RESET} {}{time:>6}{RESET}",
+        "{MARGIN}{dot} {}{model}{RESET}  {}{}{RESET} {}{}{RESET} {}{time:>6}{RESET}",
         white(),
         grey(),
         cell(status, 9),
@@ -502,6 +494,65 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
         ));
     }
     line
+}
+
+/// The thinking dot: the design's tiny spiral galaxy, two braille cells
+/// wide, turning while the model works. Its stars walk the brand colours,
+/// and now and then one cell glitches red or blue.
+fn thinking_dot(seconds: f32) -> String {
+    // The design's stars: a tilted two-armed spiral.
+    let mut seed: u32 = 0x0d07;
+    let mut next = || {
+        seed = seed.wrapping_add(0x6D2B_79F5);
+        let mut t = seed;
+        t = (t ^ (t >> 15)).wrapping_mul(1 | t);
+        t = (t.wrapping_add((t ^ (t >> 7)).wrapping_mul(61 | t))) ^ t;
+        (t ^ (t >> 14)) as f32 / 4_294_967_296.0
+    };
+    let tilt: f32 = -0.42;
+    let (tilt_sin, tilt_cos) = tilt.sin_cos();
+    let mut dots = [0u8; 16];
+    for i in 0..46 {
+        let r = 0.15 + next().powf(0.9) * 0.85;
+        let theta = (i % 2) as f32 * std::f32::consts::PI + r * 4.6 + (next() - 0.5) * 0.7;
+        let angle = theta + seconds * 2.2;
+        let (x, y) = (r * angle.cos(), r * angle.sin() * 0.45);
+        let (x, y) = (x * tilt_cos - y * tilt_sin, x * tilt_sin + y * tilt_cos);
+        let (column, row) = (2.0 + x * 2.0, 2.0 + y * 4.0);
+        if (0.0..4.0).contains(&column) && (0.0..4.0).contains(&row) {
+            let at = row as usize * 4 + column as usize;
+            dots[at] = dots[at].saturating_add(1);
+        }
+    }
+    // Braille: dots (column, row) in a 2×4 cell to bits.
+    const BITS: [[u32; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
+    let colours = [(255, 0, 95, 197), (215, 0, 95, 161), (255, 135, 0, 208)];
+    let step = (seconds * 4.0) as usize;
+    let glitch = ((seconds * 10.0) as u32).is_multiple_of(23);
+    let mut out = String::new();
+    for cell in 0..2 {
+        let mut bits = 0u32;
+        for row in 0..4 {
+            for column in 0..2 {
+                if dots[row * 4 + cell * 2 + column] > 0 {
+                    bits |= BITS[column][row];
+                }
+            }
+        }
+        let (r, g, b, fallback) = if glitch && cell == step % 2 {
+            if step % 4 < 2 {
+                (255, 60, 80, 203)
+            } else {
+                (90, 140, 255, 69)
+            }
+        } else {
+            colours[(step + cell) % colours.len()]
+        };
+        let ch = char::from_u32(0x2800 + bits.max(0x01)).unwrap_or('⠁');
+        out.push_str(&format!("{}{ch}", fg(r, g, b, fallback)));
+    }
+    out.push_str(RESET);
+    out
 }
 
 /// The tool request line, as the design shows it: dim, with a shell
@@ -554,16 +605,33 @@ impl Write for Out {
         if !active() {
             return self.inner.write(buffer);
         }
-        let mut out = Vec::with_capacity(buffer.len() + 8);
-        for &byte in buffer {
+        let mut out = Vec::with_capacity(buffer.len() + 16);
+        let mut index = 0;
+        while index < buffer.len() {
+            let byte = buffer[index];
             if self.at_line_start && byte != b'\n' {
                 out.extend_from_slice(MARGIN.as_bytes());
+                out.extend_from_slice(FAINT.as_bytes());
                 self.at_line_start = false;
+            }
+            // The renderer's styling, without its colours.
+            if byte == 0x1b
+                && buffer.get(index + 1) == Some(&b'[')
+                && let Some(length) = buffer[index + 2..]
+                    .iter()
+                    .position(|byte| (0x40..=0x7e).contains(byte))
+                && buffer[index + 2 + length] == b'm'
+            {
+                let parameters = String::from_utf8_lossy(&buffer[index + 2..index + 2 + length]);
+                out.extend_from_slice(uncoloured_sgr(&parameters).as_bytes());
+                index += 2 + length + 1;
+                continue;
             }
             out.push(byte);
             if byte == b'\n' {
                 self.at_line_start = true;
             }
+            index += 1;
         }
         self.inner.write_all(&out)?;
         Ok(buffer.len())
@@ -572,6 +640,69 @@ impl Write for Out {
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
     }
+}
+
+/// Faint text in the terminal's own colour: replies, set back from the
+/// inputs.
+const FAINT: &str = "\x1b[0;2m";
+
+/// An SGR sequence with its colours removed, and a reset kept faint.
+fn uncoloured_sgr(parameters: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut parts = parameters.split(';').peekable();
+    let mut reset = parameters.is_empty();
+    while let Some(part) = parts.next() {
+        match part {
+            "" | "0" => reset = true,
+            "38" | "48" | "58" => {
+                // An extended colour: 5;n or 2;r;g;b.
+                match parts.next() {
+                    Some("5") => {
+                        parts.next();
+                    }
+                    Some("2") => {
+                        parts.next();
+                        parts.next();
+                        parts.next();
+                    }
+                    _ => {}
+                }
+            }
+            "39" | "49" => {}
+            colour
+                if colour.parse::<u16>().is_ok_and(|code| {
+                    (30..=37).contains(&code)
+                        || (40..=47).contains(&code)
+                        || (90..=97).contains(&code)
+                        || (100..=107).contains(&code)
+                }) => {}
+            // Normal intensity would undo the faint text.
+            "22" => {
+                reset = true;
+            }
+            other => kept.push(other),
+        }
+    }
+    let mut out = String::new();
+    if reset {
+        out.push_str(FAINT);
+    }
+    if !kept.is_empty() {
+        out.push_str(&format!("\x1b[{}m", kept.join(";")));
+    }
+    out
+}
+
+/// The line being typed, as the editor shows it: once it starts with `$`,
+/// the `$` turns gold and takes the place of the `›`. The text is drawn
+/// two columns left, over the `› `, and two spaces after it bring the
+/// cursor back to where the editor expects it.
+pub(crate) fn highlight_input(line: &str) -> Option<String> {
+    if !active() {
+        return None;
+    }
+    let rest = line.strip_prefix('$')?;
+    Some(format!("\x1b[2D\x1b[1m{}${RESET}{rest}  ", gold()))
 }
 
 /// The prompt as the editor shows it: the current input's `›` in hot red
@@ -617,6 +748,35 @@ mod tests {
         assert!(bar.contains("qwen3:8b") && bar.contains("ready"), "{bar}");
         assert!(bar.contains("9.2K/128K"), "{bar}");
         assert!(bar.contains('━'), "{bar}");
+    }
+
+    #[test]
+    fn replies_keep_styling_but_not_colours() {
+        assert_eq!(uncoloured_sgr("1;32"), "\x1b[1m");
+        assert_eq!(uncoloured_sgr("0"), FAINT);
+        assert_eq!(uncoloured_sgr(""), FAINT);
+        assert_eq!(uncoloured_sgr("38;5;42;3"), "\x1b[3m");
+        assert_eq!(uncoloured_sgr("38;2;1;2;3"), "");
+        assert_eq!(uncoloured_sgr("22"), FAINT);
+    }
+
+    #[test]
+    fn the_thinking_dot_is_two_braille_cells() {
+        for step in 0..40 {
+            let dot = thinking_dot(step as f32 * 0.1);
+            let cells: Vec<char> = dot
+                .chars()
+                .filter(|ch| ('\u{2800}'..='\u{28ff}').contains(ch))
+                .collect();
+            assert_eq!(cells.len(), 2, "{dot:?}");
+        }
+        assert_ne!(thinking_dot(0.0), thinking_dot(0.7), "it turns");
+    }
+
+    #[test]
+    fn the_shell_dollar_is_drawn_only_in_the_frame() {
+        assert!(!active());
+        assert_eq!(highlight_input("$ls"), None);
     }
 
     #[test]

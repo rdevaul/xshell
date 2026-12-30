@@ -145,6 +145,19 @@ impl Hinter for XshellHelper {
     type Hint = String;
 }
 impl Highlighter for XshellHelper {
+    fn highlight<'l>(&self, line: &'l str, pos: usize) -> std::borrow::Cow<'l, str> {
+        let _ = pos;
+        crate::chat::highlight_input(line)
+            .map_or(std::borrow::Cow::Borrowed(line), std::borrow::Cow::Owned)
+    }
+
+    /// Redraw on every change while the chat frame is drawn, so a leading
+    /// `$` turns gold as it is typed.
+    fn highlight_char(&self, line: &str, pos: usize, kind: rustyline::highlight::CmdKind) -> bool {
+        let _ = (line, pos, kind);
+        crate::chat::active()
+    }
+
     fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
         &'s self,
         prompt: &'p str,

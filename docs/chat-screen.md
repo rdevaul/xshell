@@ -23,19 +23,23 @@ tool approvals, interactive processes and sessions are as before. The code is
   ● qwen3:8b  ready     38.4 tok/s   3.2s            ━━━───────── 10.2K/128K
 ```
 
-- **Colours.** The terminal takes the design's background (`#0b0b0e`) and text
-  colour (`#d8d8d8`) for the session, set with OSC 11 and OSC 10 and put back
-  (OSC 111, 110) on exit. `XSHELL_WELCOME_BACKGROUND=terminal` keeps the
-  terminal's own.
+- **Colours.** The terminal takes the design's background (`#0b0b0e`) for the
+  session, set with OSC 11 and put back (OSC 111) on exit;
+  `XSHELL_WELCOME_BACKGROUND=terminal` keeps the terminal's own. Text keeps the
+  terminal's own colour, so its theme and effects apply.
 - **Header bar**, on the top two rows: "xshell" in the brand gradient, the
   session and working directory, the classification on the right, and a rule.
-- **Transcript**, scrolling between the bars, set in two columns. Each input is
-  shown again as a white `›` line once entered, a shell command's `$` in gold;
-  the input being typed has a hot-red `›`. Replies wrap two columns narrower.
-  Tool requests are dim with the command's `$` in gold; tool results grey.
+- **Transcript**, scrolling between the bars, set in two columns. Inputs are
+  bold in the terminal's own colour; the input being typed has a hot-red `›`.
+  Once a line starts with `$`, a gold `$` takes the place of the `›`, as it is
+  typed and in the transcript. Replies are faint in the terminal's own colour,
+  with the Markdown renderer's colours removed (its bold and italic stay), and
+  wrap two columns narrower. Tool requests are dim with the command's `$` in
+  gold; tool results grey.
 - **Model bar**, on the bottom two rows: a rule, then the model dot (red when
-  ready, walking the brand colours while the model works, grey after a failed
-  turn), the model, its status, reply tokens per second over the last turn,
+  ready, grey after a failed turn; while the model works, a tiny spiral galaxy
+  two braille cells wide turning in the brand colours, glitching red or blue
+  now and then), the model, its status, reply tokens per second over the last turn,
   the turn's time (counting while it runs), and a gauge of how much of the
   context window (`context_tokens`) the last request filled, from the token
   counts the provider reported. Ollama reports them on its final chunk
@@ -55,6 +59,5 @@ is not drawn either.
 
 ## Not built yet
 
-From the design: the model dot turning into a small glitching galaxy while the
-model works, live tokens per second during a turn, and the model's reasoning
-streamed in dim italic.
+From the design: live tokens per second during a turn, and the model's
+reasoning streamed in dim italic.
