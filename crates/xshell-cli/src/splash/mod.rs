@@ -752,8 +752,7 @@ fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, 
         View::Connected => {
             lines.extend(status_lines(app));
             lines.push(Line::Gap);
-            // Ctrl-D quits (Ctrl-C does too).
-            let mut pairs = vec![("ctrl-d", "quit"), ("c", "recheck")];
+            let mut pairs = vec![("ctrl-c", "quit"), ("c", "recheck")];
             if app.profiles.len() > 1 {
                 pairs.push(("m", "models"));
             }
@@ -1198,7 +1197,7 @@ mod tests {
             "{shown}"
         );
         assert!(shown.contains("● qwen3:8b"));
-        assert!(shown.contains("ctrl-d quit   c recheck   a add model   r resume   ⏎ new chat"));
+        assert!(shown.contains("ctrl-c quit   c recheck   a add model   r resume   ⏎ new chat"));
     }
 
     #[test]
