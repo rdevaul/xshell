@@ -775,8 +775,18 @@ pub(crate) async fn run_agent_turn(
         &[],
     ))?;
     let mut observer = LocalObserver::new(audit, render_options, cwd);
+    // Ctrl-C cancels this turn rather than ending xshell: the turn stops at
+    // its next safe point and the prompt comes back.
+    let cancellation = observer.cancellation.clone();
+    let interrupt = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            crate::chat::notice("cancelling the turn (Ctrl-C)");
+            cancellation.cancel();
+        }
+    });
     let outcome =
         xshell_execution::run_agent_turn(agent, history, message, cwd, policy, &mut observer).await;
+    interrupt.abort();
     observer.finish(outcome)
 }
 

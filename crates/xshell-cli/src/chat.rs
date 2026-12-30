@@ -1109,6 +1109,25 @@ fn visible_width(text: &str) -> usize {
     width
 }
 
+/// A note from xshell itself, in the margin and grey. The line is cleared
+/// first, so a `^C` the terminal echoed there goes.
+pub(crate) fn notice(text: &str) {
+    if active() {
+        write_now(&format!("\r\x1b[K{TOOL_INDENT}{}{text}{RESET}\n", grey()));
+    } else {
+        eprintln!("\r\nxshell: {text}");
+    }
+}
+
+/// A turn ended in an error (a cancelled turn included).
+pub(crate) fn agent_error(text: &str) {
+    if active() {
+        write_now(&format!("{TOOL_INDENT}{}{text}{RESET}\n", grey()));
+    } else {
+        eprintln!("xshell agent error: {text}");
+    }
+}
+
 /// An approval was answered: two blank rows under it.
 pub(crate) fn after_approval() {
     AWAITING.store(false, Ordering::Relaxed);

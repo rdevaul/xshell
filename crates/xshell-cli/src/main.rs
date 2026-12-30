@@ -998,7 +998,7 @@ async fn run() -> Result<()> {
                         let _ = audit.append_execution(AuditEvent::AgentError {
                             message: format!("{error:#}"),
                         });
-                        eprintln!("xshell agent error: {}", crate::util::shown(&error));
+                        chat::agent_error(&crate::util::shown(&error));
                         chat::turn_finished(true);
                     } else {
                         chat::turn_finished(false);
@@ -1025,7 +1025,7 @@ async fn run() -> Result<()> {
                     let _ = audit.append(AuditEvent::AgentError {
                         message: format!("{error:#}"),
                     });
-                    eprintln!("xshell agent error: {}", crate::util::shown(&error));
+                    chat::agent_error(&crate::util::shown(&error));
                     chat::turn_finished(true);
                 } else {
                     chat::turn_finished(false);

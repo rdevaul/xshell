@@ -76,6 +76,10 @@ every prompt, so a full-screen program run through the PTY (`vim`, `less`,
 `top`) that resets the scroll region leaves the frame whole by the next
 prompt.
 
+**Ctrl-C during a turn** cancels the turn (it stops at its next safe point)
+and the prompt comes back; it no longer ends xshell with the terminal still
+in the frame's colours.
+
 `XSHELL_PLAIN_CHAT=1` leaves the terminal as it is: no frame, no background,
 plain prompt. Without a terminal, or with `NO_COLOR` or `TERM=dumb`, the frame
 is not drawn either.
