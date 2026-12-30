@@ -260,7 +260,7 @@ fn watch_size() {
 /// rows are cleared, and the scroll region and the bar drawn for the new
 /// size; the cursor goes back where it was.
 fn redraw_after_resize((old_columns, _): (usize, usize), (columns, rows): (usize, usize)) {
-    if rows < 7 {
+    if rows < 8 {
         return;
     }
     // The blank row, the rule and the bar, each wrapped onto more rows if
@@ -269,12 +269,12 @@ fn redraw_after_resize((old_columns, _): (usize, usize), (columns, rows): (usize
         .saturating_sub(1)
         .div_ceil(columns.max(1))
         .max(1);
-    let stale = (1 + 3 * per_line).min(rows - 1);
+    let stale = (2 + 3 * per_line).min(rows - 1);
     let mut out = String::from("\x1b7\x1b[0m\x1b[r");
     for row in rows + 1 - stale..=rows {
         out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
     }
-    out.push_str(&format!("\x1b[1;{}r", rows - 4));
+    out.push_str(&format!("\x1b[1;{}r", rows - 5));
     out.push_str(&bars_text(columns, rows));
     out.push_str("\x1b8");
     write_now(&out);
@@ -301,15 +301,15 @@ fn write_now(text: &str) {
 /// transcript.
 fn frame_text() -> String {
     let (columns, rows) = size();
-    if rows < 7 {
+    if rows < 8 {
         return String::new();
     }
     // The transcript region starts at the top row: lines scrolled off a
     // region that starts lower are dropped, not kept in the scrollback.
     // A blank row between the transcript and the bar pads the input.
-    let mut out = format!("\x1b[1;{}r", rows - 4);
+    let mut out = format!("\x1b[1;{}r", rows - 5);
     out.push_str(&bars_text(columns, rows));
-    out.push_str(&format!("\x1b[{};1H", rows - 4));
+    out.push_str(&format!("\x1b[{};1H", rows - 5));
     out
 }
 
@@ -379,8 +379,8 @@ fn header_line(columns: usize) -> String {
     clip(&header, columns)
 }
 
-/// The bottom four rows: a blank row, the header, a rule, and the model
-/// bar.
+/// The bottom five rows: two blank rows under the input, the header, a
+/// rule, and the model bar.
 fn bars_text(columns: usize, rows: usize) -> String {
     let bars = BARS
         .lock()
@@ -389,7 +389,8 @@ fn bars_text(columns: usize, rows: usize) -> String {
         .unwrap_or_default();
     let rule = format!("{}{}{RESET}", rule_colour(), "─".repeat(columns));
     format!(
-        "\x1b7\x1b[{};1H\x1b[2K\x1b[{};1H{}\x1b[K\x1b[{};1H\x1b[2K{}\x1b[{rows};1H{}\x1b[K\x1b8",
+        "\x1b7\x1b[{};1H\x1b[2K\x1b[{};1H\x1b[2K\x1b[{};1H{}\x1b[K\x1b[{};1H\x1b[2K{}\x1b[{rows};1H{}\x1b[K\x1b8",
+        rows - 4,
         rows - 3,
         rows - 2,
         header_line(columns),
@@ -564,7 +565,7 @@ fn closing() -> bool {
 
 fn redraw_model_bar() {
     let (columns, rows) = size();
-    if rows < 7 {
+    if rows < 8 {
         return;
     }
     let bars = BARS
@@ -1355,16 +1356,16 @@ fn uncoloured_sgr(parameters: &str) -> String {
     out
 }
 
-/// The line being typed, as the editor shows it: once it starts with `$`,
-/// the `$` turns gold and takes the place of the `›`. The text is drawn
-/// two columns left, over the `› `, and two spaces after it bring the
-/// cursor back to where the editor expects it.
+/// The line being typed, as the editor shows it: a leading `$` in gold.
+/// The text stays exactly where the editor puts it (each character in its
+/// own column), so the cursor sits right after it; the transcript line
+/// shows the gold `$` in place of the `›` once the input is entered.
 pub(crate) fn highlight_input(line: &str) -> Option<String> {
     if !active() {
         return None;
     }
     let rest = line.strip_prefix('$')?;
-    Some(format!("\x1b[2D\x1b[1m{}${RESET}{rest}  ", gold()))
+    Some(format!("\x1b[1m{}${RESET}{rest}", gold()))
 }
 
 /// The prompt as the editor shows it: the current input's `›` in hot red
