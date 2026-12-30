@@ -17,10 +17,13 @@ The code is in `crates/xshell-cli/src/splash/`.
    every launch:
 
    ```text
-   ● qwen3:8b  ·  gpu-box (Ollama)
-   Online · 18 ms · 40K context of 128K · thinking · tools
+   ● qwen3:8b
+   Online · 18 ms · 40K context of 128K · thinking · tools · gpu-box (Ollama)
    http://100.101.7.3:11434
    ```
+
+   The dot is the chat's: red when the model answers, grey while checking or
+   when it does not.
 
    The window shown first is the one xshell will use (`context_tokens`, else
    what the server runs the model with); the second is the most the model

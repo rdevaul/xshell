@@ -53,9 +53,9 @@ const DIM: Rgb = Rgb(120, 120, 120);
 const KEY: Rgb = Rgb(215, 215, 215);
 const PINK: Rgb = Rgb(255, 0, 95);
 const NAME: Rgb = Rgb(255, 0, 95);
-const GREEN: Rgb = Rgb(80, 220, 140);
 const AMBER: Rgb = Rgb(230, 180, 80);
 const RED: Rgb = Rgb(255, 59, 78);
+const DOT_GREY: Rgb = Rgb(85, 85, 92);
 /// "xshell" when connected: red into xterm 197 and 161.
 const GRADIENT: [Rgb; 6] = [
     Rgb(255, 59, 78),
@@ -442,31 +442,35 @@ fn status_lines(app: &App) -> Vec<Line> {
     let Some(profile) = &app.profile else {
         return Vec::new();
     };
+    // The chat's model dot: red when the model answers, grey otherwise.
     let (dot, kind) = match &app.status {
-        Status::Checking => (AMBER, None),
+        Status::Checking => (DOT_GREY, None),
         Status::Online {
             missing: false,
             kind,
             ..
-        } => (GREEN, Some(*kind)),
-        Status::Online { kind, .. } => (AMBER, Some(*kind)),
-        Status::Offline(_) => (RED, None),
+        } => (RED, Some(*kind)),
+        Status::Online { kind, .. } => (DOT_GREY, Some(*kind)),
+        Status::Offline(_) => (DOT_GREY, None),
     };
+    // The server goes last on the status line.
     let server = kind.map_or_else(
-        || format!("  ·  {}", profile.name),
-        |kind| format!("  ·  {} ({})", profile.name, kind.label()),
+        || profile.name.clone(),
+        |kind| format!("{} ({})", profile.name, kind.label()),
     );
     let mut lines = vec![Line::Text(vec![
         span("●", Style::fg(dot)),
         span(" ", Style::default()),
         span(profile.model.clone(), Style::fg(NAME).bold()),
-        span(server, Style::fg(GREY)),
     ])];
     let status = match &app.status {
         Status::Checking => format!("Checking {}…", profile.base_url),
-        Status::Offline(reason) => format!("Offline · {reason}"),
+        Status::Offline(reason) => format!("Offline · {reason} · {server}"),
         Status::Online { missing: true, .. } => {
-            format!("Online · the server has no model {}", profile.model)
+            format!(
+                "Online · the server has no model {} · {server}",
+                profile.model
+            )
         }
         Status::Online { latency, info, .. } => {
             let mut parts = vec!["Online".to_owned(), format!("{} ms", latency.as_millis())];
@@ -492,6 +496,7 @@ fn status_lines(app: &App) -> Vec<Line> {
                     parts.push(name.into());
                 }
             }
+            parts.push(server);
             parts.join(" · ")
         }
     };
@@ -1008,10 +1013,12 @@ mod tests {
         );
         let shown = text(&frame);
         assert!(
-            shown.contains("Online · 18 ms · 40K context of 128K · thinking · tools"),
+            shown.contains(
+                "Online · 18 ms · 40K context of 128K · thinking · tools · gpu-box (Ollama)"
+            ),
             "{shown}"
         );
-        assert!(shown.contains("qwen3:8b  ·  gpu-box (Ollama)"));
+        assert!(shown.contains("● qwen3:8b"));
         assert!(shown.contains("ctrl-c quit   c recheck   a add model   r resume   ⏎ new chat"));
     }
 
