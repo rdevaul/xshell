@@ -157,6 +157,20 @@ impl Galaxy {
         self.growth() > 0.0
     }
 
+    /// How much the galaxy veils the mark, 0–1: as it grows in it sits in
+    /// front of the mark, then fades back behind it over a few seconds.
+    pub fn veil(&self) -> f32 {
+        if self.still || self.fading.is_some() {
+            return 0.0;
+        }
+        let Some(start) = self.grow_from else {
+            return 0.0;
+        };
+        let t = ((self.now - start - 1.2) / 3.0).clamp(0.0, 1.0);
+        let fade = 1.0 - t * t * (3.0 - 2.0 * t);
+        0.75 * fade * self.growth().min(1.0)
+    }
+
     fn growth(&self) -> f32 {
         let ease = |x: f32| {
             let x = x.clamp(0.0, 1.0);
@@ -191,8 +205,8 @@ impl Galaxy {
         self.draw_with_front().0
     }
 
-    /// The pixels, and which of them are disc stars on the near side, in
-    /// front of the mark: the disc passes in front of the x and behind it.
+    /// The pixels, and which of them are coloured specks on the near side,
+    /// in front of the mark: they pass in front of the x and behind it.
     pub fn draw_with_front(&self) -> (Vec<Px>, Vec<bool>) {
         let mut front = vec![false; W * H];
         let px = self.draw_pixels(&mut front);
@@ -231,10 +245,12 @@ impl Galaxy {
             }
             let (x, y, depth) = self.project(star.x, star.y, star.z, spin);
             let Some(at) = put(x, y) else { continue };
-            if !star.bulge && depth > 0.06 && star.brightness > 0.3 {
+            // Only the coloured specks orbit in front of the mark; the rest
+            // of the galaxy stays behind it.
+            if star.tint.is_some() && depth > 0.0 {
                 front[at] = true;
             }
-            let twinkle = if (i * 31 + self.frame * 7).is_multiple_of(29) {
+            let twinkle = if (i * 31 + self.frame / 3 * 7).is_multiple_of(29) {
                 0.55
             } else {
                 1.0

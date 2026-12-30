@@ -27,8 +27,13 @@ tool approvals, interactive processes and sessions are as before. The code is
   session, set with OSC 11 and put back (OSC 111) on exit;
   `XSHELL_WELCOME_BACKGROUND=terminal` keeps the terminal's own. Text keeps the
   terminal's own colour, so its theme and effects apply.
-- **Header bar**, on the top two rows: "xshell" in the brand gradient, the
-  session and working directory, the classification on the right, and a rule.
+- **Header**, at the top of the transcript when the chat starts: "xshell" in
+  the brand gradient, the session and working directory, the classification
+  on the right, and a rule. It scrolls away with the transcript: the
+  transcript's scroll region starts at the top row, because lines scrolled
+  off a region that starts lower are dropped instead of kept in the
+  terminal's scrollback. Everything stays in the scrollback, so the mouse
+  wheel reads back while a reply is still streaming.
 - **Transcript**, scrolling between the bars. The two left columns are a
   keep-out margin: nothing is written there except the white bar that marks
   your inputs, and anything that wraps (tool lines, results, approval prompts,
@@ -53,16 +58,20 @@ tool approvals, interactive processes and sessions are as before. The code is
   over the session (the running turn included as its counts arrive),
   the turn's time (counting while it runs), and a gauge of how much of the
   context window (`context_tokens`) the last request filled, from the token
-  counts the provider reported. Ollama reports them on its final chunk
+  counts the provider reported, plus an estimate (four bytes to a token)
+  for the input just sent and the reply as it streams, so it moves at once. Ollama reports them on its final chunk
   (`prompt_eval_count`, `eval_count`), which the Ollama adapter now reads.
 - **Help hint**, for the first ten sessions: `//help for commands; //quit or
   Ctrl-D to exit`.
 - `//status` reports everything the old start-up block printed (configuration,
   session service, approval mode, audit).
 
-The bars are drawn again before every prompt, so a resize, or a full-screen
-program run through the PTY (`vim`, `less`, `top`) that resets the scroll
-region, leaves the frame whole by the next prompt.
+When the window is resized, once the size settles the screen is pushed into
+the scrollback (nothing is lost) and the bar, scroll region and the line being
+typed are drawn again for the new size. The bar is also drawn again before
+every prompt, so a full-screen program run through the PTY (`vim`, `less`,
+`top`) that resets the scroll region leaves the frame whole by the next
+prompt.
 
 `XSHELL_PLAIN_CHAT=1` leaves the terminal as it is: no frame, no background,
 plain prompt. Without a terminal, or with `NO_COLOR` or `TERM=dumb`, the frame

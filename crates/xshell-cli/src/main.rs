@@ -968,7 +968,7 @@ async fn run() -> Result<()> {
                         continue;
                     }
                 };
-                chat::turn_started();
+                chat::turn_started(message.len());
                 if sessions.enabled() {
                     // Pending attachments go with this message, whether or
                     // not the session host accepts it.

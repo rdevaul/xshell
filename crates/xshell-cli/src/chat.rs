@@ -144,7 +144,18 @@ struct TurnStats {
     output_tokens: u64,
     /// The last request's prompt and reply: what the context held.
     context_tokens: u64,
+    /// Text added since that count (the new input, the reply as it
+    /// streams), in bytes: about four to a token.
+    unreported_bytes: u64,
     failed: bool,
+}
+
+impl TurnStats {
+    /// What the context holds now: the last reported count, plus an
+    /// estimate for what has been added since.
+    fn context_now(&self) -> u64 {
+        self.context_tokens + self.unreported_bytes / 4
+    }
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -202,10 +213,55 @@ pub(crate) fn enter(session: &str, cwd: &str, model: &str, window: Option<usize>
     if std::env::var("XSHELL_WELCOME_BACKGROUND").map_or(true, |value| value != "terminal") {
         out.push_str(&format!("\x1b]11;{BACKGROUND}\x1b\\"));
     }
-    out.push_str("\x1b[0m\x1b[2J");
+    out.push_str("\x1b[0m\x1b[2J\x1b[H");
+    out.push_str(&header_text(size().0));
     out.push_str(&frame_text());
     write_now(&out);
+    watch_size();
     FrameGuard
+}
+
+/// Redraw the frame when the window changes size. The terminal reflows
+/// what is on screen, bars included, so once the size has settled the
+/// screen is pushed up into the scrollback (nothing is lost) and the bars
+/// and scroll region are drawn again for the new size; the line editor
+/// redraws the line being typed on its own.
+fn watch_size() {
+    std::thread::spawn(|| {
+        let mut drawn = size();
+        while active() {
+            std::thread::sleep(Duration::from_millis(120));
+            let now = size();
+            if now == drawn {
+                continue;
+            }
+            // Wait for the drag to settle.
+            std::thread::sleep(Duration::from_millis(180));
+            if size() != now || !active() {
+                continue;
+            }
+            drawn = now;
+            redraw_after_resize(now);
+        }
+    });
+}
+
+fn redraw_after_resize((_, rows): (usize, usize)) {
+    let mut out = format!("\x1b[0m\x1b[r\x1b[{rows};1H");
+    out.push_str(&"\n".repeat(rows));
+    out.push_str("\x1b[H\x1b[2J");
+    out.push_str(&frame_text());
+    write_now(&out);
+    // The line being typed was cleared with the screen: draw it again where
+    // the editor expects it, at the foot of the transcript.
+    if !WORKING.load(Ordering::Relaxed)
+        && let Ok(line) = TYPING.lock()
+        && let Some(line) = line.as_ref()
+    {
+        let shown = highlight_input(line).unwrap_or_else(|| line.clone());
+        let prompt = highlight_prompt(PROMPT).unwrap_or_else(|| PROMPT.to_owned());
+        write_now(&format!("\r{prompt}{shown}"));
+    }
 }
 
 fn leave() {
@@ -230,20 +286,28 @@ fn frame_text() -> String {
     if rows < 6 {
         return String::new();
     }
-    let mut out = format!("\x1b[3;{}r", rows - 2);
+    // The transcript region starts at the top row: lines scrolled off a
+    // region that starts lower are dropped, not kept in the scrollback.
+    let mut out = format!("\x1b[1;{}r", rows - 2);
     out.push_str(&bars_text(columns, rows));
     out.push_str(&format!("\x1b[{};1H", rows - 2));
     out
 }
 
-fn bars_text(columns: usize, rows: usize) -> String {
+/// The header: "xshell", where the chat is, the classification on the
+/// right, and a rule. Printed once at the top of the transcript, where it
+/// scrolls away like the rest, so the transcript keeps its scrollback.
+fn header_text(columns: usize) -> String {
     let bars = BARS
         .lock()
         .ok()
         .and_then(|bars| bars.clone())
         .unwrap_or_default();
-    let rule = format!("{}{}{RESET}", rule_colour(), "─".repeat(columns));
-    // Header: "xshell", where the chat is, and the classification on the right.
+    let rule = format!(
+        "{}{}{RESET}",
+        rule_colour(),
+        "─".repeat(columns.saturating_sub(1))
+    );
     let place = format!("{}  {}", bars.session, bars.cwd);
     let label = "Unclassified";
     let used = MARGIN.len() + 6 + 3 + place.chars().count();
@@ -262,10 +326,21 @@ fn bars_text(columns: usize, rows: usize) -> String {
             fg(166, 166, 166, 248)
         )
     };
+    format!("{}\n{rule}\n\n", clip(&header, columns))
+}
+
+/// The model bar on the bottom two rows: a rule, then the bar.
+fn bars_text(columns: usize, rows: usize) -> String {
+    let bars = BARS
+        .lock()
+        .ok()
+        .and_then(|bars| bars.clone())
+        .unwrap_or_default();
+    let rule = format!("{}{}{RESET}", rule_colour(), "─".repeat(columns));
     format!(
-        "\x1b7\x1b[1;1H\x1b[2K{}\x1b[2;1H\x1b[2K{rule}\x1b[{};1H\x1b[2K{rule}\x1b[{rows};1H{}\x1b[K\x1b8",
-        clip(&header, columns),
+        "\x1b7\x1b[{};1H\x1b[2K{}\x1b[{rows};1H{}\x1b[K\x1b8",
         rows - 1,
+        clip(&rule, columns),
         clip(&model_bar_line(&bars, columns), columns),
     )
 }
@@ -281,6 +356,9 @@ pub(crate) fn before_prompt(first: bool) {
         return;
     }
     AT_LINE_START.store(true, Ordering::Relaxed);
+    if let Ok(mut typing) = TYPING.lock() {
+        *typing = Some(String::new());
+    }
     let mut out = String::from(RESET);
     out.push_str(&frame_text());
     if !first && !SPACED.swap(false, Ordering::Relaxed) {
@@ -292,6 +370,9 @@ pub(crate) fn before_prompt(first: bool) {
 /// Show the input just entered as a white `›` line, as the design draws
 /// earlier inputs: the shell's `$` in gold.
 pub(crate) fn echo_input(line: &str, prompt: &str) {
+    if let Ok(mut typing) = TYPING.lock() {
+        *typing = None;
+    }
     if !active() || line.contains('\n') || line.is_empty() {
         return;
     }
@@ -373,10 +454,14 @@ fn hang(text: &str, columns: usize) -> String {
 }
 
 /// An agent turn is starting: the model bar says so and keeps time.
-pub(crate) fn turn_started() {
+pub(crate) fn turn_started(input_bytes: usize) {
     if let Ok(mut stats) = STATS.lock() {
+        // The context carries over; the new input counts at once.
+        let before = stats.as_ref().map_or(0, TurnStats::context_now);
         *stats = Some(TurnStats {
             started: Some(Instant::now()),
+            context_tokens: before,
+            unreported_bytes: input_bytes as u64,
             ..TurnStats::default()
         });
     }
@@ -437,6 +522,16 @@ pub(crate) fn record_usage(usage: &xshell_core::TokenUsage) {
     {
         stats.output_tokens += usage.output;
         stats.context_tokens = usage.input + usage.cache_read + usage.cache_write + usage.output;
+        stats.unreported_bytes = 0;
+    }
+}
+
+/// Reply text arrived: the context grows as it streams.
+pub(crate) fn record_text(bytes: usize) {
+    if let Ok(mut stats) = STATS.lock()
+        && let Some(stats) = stats.as_mut()
+    {
+        stats.unreported_bytes += bytes as u64;
     }
 }
 
@@ -548,7 +643,7 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
     let time = elapsed
         .map(|elapsed| format!("{:.1}s", elapsed.as_secs_f64()))
         .unwrap_or_default();
-    let used = stats.as_ref().map_or(0, |stats| stats.context_tokens);
+    let used = stats.as_ref().map_or(0, TurnStats::context_now);
     let (full, numbers) = match bars.window {
         Some(window) if window > 0 => {
             let full = if used == 0 {
@@ -1133,6 +1228,16 @@ fn uncoloured_sgr(parameters: &str) -> String {
         out.push_str(&format!("\x1b[{}m", kept.join(";")));
     }
     out
+}
+
+/// The line being typed, as the editor last drew it.
+static TYPING: Mutex<Option<String>> = Mutex::new(None);
+
+/// The editor drew `line`; kept to draw it again after a resize.
+pub(crate) fn typing(line: &str) {
+    if let Ok(mut typing) = TYPING.lock() {
+        *typing = Some(line.to_owned());
+    }
 }
 
 /// The line being typed, as the editor shows it: once it starts with `$`,

@@ -382,7 +382,8 @@ impl Mark {
         }
         if !still {
             // Static: denser while the mark is still black and white.
-            let frame = (now * 7.0) as i32;
+            // Static changes four times a second: easy on the eyes.
+            let frame = (now * 4.0) as i32;
             let lit: Vec<bool> = px.iter().map(Option::is_some).collect();
             for y in 0..H {
                 for x in 0..W {
@@ -441,7 +442,8 @@ impl Mark {
             for row in 0..ROWS {
                 for col in 0..W {
                     let p = px[row * 2 * W + col].or(px[(row * 2 + 1) * W + col]);
-                    let h1 = hash(col as i32, row as i32, g.frame);
+                    // Glitch glyphs hold for two frames.
+                    let h1 = hash(col as i32, row as i32, g.frame / 2);
                     if let Some(p) = p
                         && h1 % 1000 < g.density
                     {
@@ -451,7 +453,7 @@ impl Mark {
                         ));
                         continue;
                     }
-                    let h2 = hash(col as i32 + 997, row as i32, g.frame);
+                    let h2 = hash(col as i32 + 997, row as i32, g.frame / 2);
                     if p.is_none() && bursting && h2 % 1000 < g.density {
                         let tint =
                             lerp(palette(col as f32 / W as f32 * 0.6 + phase), [0.0; 3], 0.45);

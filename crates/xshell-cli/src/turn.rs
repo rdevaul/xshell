@@ -93,6 +93,7 @@ requested \"{requested}\" was not applied"
                     match event {
                         ExecutionEvent::TextDelta { text } => {
                             if agent.is_none() {
+                                crate::chat::record_text(text.len());
                                 renderer.push(&text, &mut stdout)?;
                             }
                         }
@@ -555,10 +556,12 @@ impl TurnObserver for LocalObserver<'_> {
         let tag = agent_tag(agent.as_deref());
         let result: Result<()> = match event {
             ExecutionEvent::TextDelta { .. } if agent.is_some() => Ok(()),
-            ExecutionEvent::TextDelta { text } => self
-                .renderer
-                .push(&text, &mut stdout)
-                .context("could not render agent response"),
+            ExecutionEvent::TextDelta { text } => {
+                crate::chat::record_text(text.len());
+                self.renderer
+                    .push(&text, &mut stdout)
+                    .context("could not render agent response")
+            }
             ExecutionEvent::AgentResponse {
                 content,
                 tool_call_count,

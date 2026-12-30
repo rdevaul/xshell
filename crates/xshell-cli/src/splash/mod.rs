@@ -907,28 +907,36 @@ fn draw_art(frame: &mut Frame, top: isize, mark: &mut Mark, galaxy: &galaxy::Gal
         )
     };
     let galaxy_px = px.clone();
-    // A soft drop shadow down and right of the mark, in two steps: darker
-    // gold over the galaxy, near-black over bare sky, the outer step fainter.
-    // Only the letter casts it, not the static around it.
+    // A drop shadow down and to the left of the mark, in two steps: over
+    // the galaxy the stars darken toward a deep gold, over bare sky a dark
+    // gold shows (black would not show on the near-black background). The
+    // outer step is fainter. Only the letter casts it, not the static.
     let casts =
         |x: usize, y: usize| drawn.px[y * logo::W + x].is_some_and(|p| p[0] + p[1] + p[2] > 150.0);
-    for (step, (behind_keep, sky)) in [
-        (2usize, (0.6f32, [8.0f32, 8.0, 10.0])),
-        (1, (0.3, [4.0, 4.0, 6.0])),
+    // Where the mark's pixel (x, y) lands moved `dx` left and `dy` down, in
+    // the art, unless the mark itself is there.
+    let shadow_at = |x: usize, y: usize, dx: usize, dy: usize| -> Option<usize> {
+        let (sy, ax) = (y + dy, (mark_x + x).checked_sub(dx)?);
+        if sy >= logo::H || ax >= art_width {
+            return None;
+        }
+        let covered =
+            ax >= mark_x && ax - mark_x < logo::W && drawn.px[sy * logo::W + ax - mark_x].is_some();
+        (!covered).then_some(sy * art_width + ax)
+    };
+    for (step, behind_keep, sky) in [
+        (2usize, 0.5f32, [34.0f32, 23.0, 2.0]),
+        (1, 0.22, [58.0, 38.0, 4.0]),
     ] {
         for y in 0..logo::H {
             for x in 0..logo::W {
-                let (sx, sy) = (x + step, y + step);
-                if !casts(x, y) || sx >= logo::W + mark_x.min(2) || sy >= logo::H {
+                if !casts(x, y) {
                     continue;
                 }
-                let ax = mark_x + sx;
-                if ax >= art_width || (sx < logo::W && drawn.px[sy * logo::W + sx].is_some()) {
+                let Some(at) = shadow_at(x, y, step, step) else {
                     continue;
-                }
-                let at = sy * art_width + ax;
+                };
                 px[at] = Some(match px[at] {
-                    // Darker, and pulled toward a deep gold.
                     Some(behind) => {
                         let dark = behind.map(|channel| channel * behind_keep);
                         logo::lerp(dark, [90.0, 58.0, 0.0].map(|c| c * behind_keep), 0.35)
@@ -941,21 +949,19 @@ fn draw_art(frame: &mut Frame, top: isize, mark: &mut Mark, galaxy: &galaxy::Gal
     // Once coloured, a few rainbow pixels flicker at the shadow's outer
     // edge, like the colour wipe's glitch.
     if mark.colour() > 0.5 {
-        let frame = (mark.now() * 8.0) as i32;
+        let frame = (mark.now() * 4.0) as i32;
         for y in 0..logo::H {
             for x in 0..logo::W {
-                let (sx, sy) = (x + 3, y + 2);
-                let ax = mark_x + sx;
-                if !casts(x, y) || sy >= logo::H || ax >= art_width {
+                if !casts(x, y) {
                     continue;
                 }
-                if sx < logo::W && drawn.px[sy * logo::W + sx].is_some() {
+                let Some(at) = shadow_at(x, y, 3, 2) else {
                     continue;
-                }
+                };
                 let roll = logo::hash(x as i32 * 7 + 3, y as i32 * 11 + 5, frame);
                 if roll % 1000 < 35 {
                     let hue = ((roll >> 10) % 360) as f32 / 360.0 + mark.now() / 10.0;
-                    px[sy * art_width + ax] = Some(rainbow(hue));
+                    px[at] = Some(rainbow(hue));
                 }
             }
         }
@@ -967,7 +973,19 @@ fn draw_art(frame: &mut Frame, top: isize, mark: &mut Mark, galaxy: &galaxy::Gal
             }
         }
     }
-    // The near side of the disc passes in front of the x.
+    // As the galaxy grows in it veils the x, then fades back behind it.
+    let veil = if wide { galaxy.veil() } else { 0.0 };
+    if veil > 0.01 {
+        for y in 0..logo::H {
+            for x in 0..logo::W {
+                let at = y * art_width + mark_x + x;
+                if let (Some(mark_px), Some(star)) = (drawn.px[y * logo::W + x], galaxy_px[at]) {
+                    px[at] = Some(logo::lerp(mark_px, star, veil));
+                }
+            }
+        }
+    }
+    // The coloured specks on the near side of the disc pass in front of the x.
     for (at, near) in front.iter().enumerate() {
         if *near && let Some(star) = galaxy_px[at] {
             px[at] = Some(star);

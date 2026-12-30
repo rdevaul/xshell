@@ -105,13 +105,17 @@ seconds.
 When the model answers, colour takes over behind a ragged, red/blue-split edge
 that pans across in 1.6 seconds, and pans back out if the model stops
 answering. The palette loops red → hot red (xterm 197) → crimson (161) → orange (208), drifting once every
-24 seconds. A golden spiral galaxy after Andromeda (M31) grows in behind the
+24 seconds. The letter casts a two-step drop shadow down and to the left (dark
+gold over bare sky, deeper gold over the galaxy), with a few rainbow pixels
+flickering at its edge once coloured. A golden spiral galaxy after Andromeda (M31) grows in behind the
 mark from the core outward, in true 3D: a thin disc of stars on two tightly
 wound arms tilted 65° from face-on, a fat bulge, a dust lane on the near side,
 and the companions M32 and M110. It turns once every two minutes.
 
 The screen draws at 20 frames a second and writes only the cells that changed:
-about half a percent of a core. It redraws whole after a resize and draws at
+under 1% of one core and about 50 KB/s to the terminal at 120×40 (release
+build, measured), and 5 MB resident. The chat screen draws nothing at an idle
+prompt. It redraws whole after a resize and draws at
 any size down to 1 × 1, dropping the mark, then the version lines, when the
 terminal is too short.
 
