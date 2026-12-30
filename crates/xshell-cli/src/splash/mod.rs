@@ -824,20 +824,34 @@ fn draw_art(frame: &mut Frame, top: isize, mark: &mut Mark, galaxy: &galaxy::Gal
     } else {
         vec![None; art_width * logo::H]
     };
-    // A shadow one pixel down and right of the mark.
-    for y in 0..logo::H {
-        for x in 0..logo::W {
-            let (sx, sy) = (x + 1, y + 1);
-            if drawn.px[y * logo::W + x].is_none() || sx >= logo::W || sy >= logo::H {
-                continue;
-            }
-            if drawn.px[sy * logo::W + sx].is_some() {
-                continue;
-            }
-            let at = sy * art_width + mark_x + sx;
-            // A light shadow: only what is behind darkens, a little.
-            if let Some(behind) = px[at] {
-                px[at] = Some(behind.map(|channel| channel * 0.6));
+    // A soft drop shadow down and right of the mark, in two steps: darker
+    // gold over the galaxy, near-black over bare sky, the outer step fainter.
+    // Only the letter casts it, not the static around it.
+    let casts =
+        |x: usize, y: usize| drawn.px[y * logo::W + x].is_some_and(|p| p[0] + p[1] + p[2] > 150.0);
+    for (step, (behind_keep, sky)) in [
+        (2usize, (0.6f32, [8.0f32, 8.0, 10.0])),
+        (1, (0.3, [4.0, 4.0, 6.0])),
+    ] {
+        for y in 0..logo::H {
+            for x in 0..logo::W {
+                let (sx, sy) = (x + step, y + step);
+                if !casts(x, y) || sx >= logo::W + mark_x.min(2) || sy >= logo::H {
+                    continue;
+                }
+                let ax = mark_x + sx;
+                if ax >= art_width || (sx < logo::W && drawn.px[sy * logo::W + sx].is_some()) {
+                    continue;
+                }
+                let at = sy * art_width + ax;
+                px[at] = Some(match px[at] {
+                    // Darker, and pulled toward a deep gold.
+                    Some(behind) => {
+                        let dark = behind.map(|channel| channel * behind_keep);
+                        logo::lerp(dark, [90.0, 58.0, 0.0].map(|c| c * behind_keep), 0.35)
+                    }
+                    None => sky,
+                });
             }
         }
     }
