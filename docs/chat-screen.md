@@ -35,13 +35,15 @@ tool approvals, interactive processes and sessions are as before. The code is
   typed and in the transcript. Replies are faint in the terminal's own colour,
   with the Markdown renderer's colours removed (its bold and italic stay), and
   wrap two columns narrower. Tool requests are dim with the command's `$` in
-  gold; tool results grey.
+  gold; tool results grey. Approval prompts sit in the margin, with
+  "Approve" and the answers (`[y/N/q]`) in the same gold as `$`.
 - **Model bar**, on the bottom two rows: a rule, then the model dot, directly
   under the prompt's `›` (red when ready, grey after a failed turn). When a
   turn starts the dot slides right and becomes a square, and a small galaxy
-  in colour pixels spirals out of it, five cells wide, with a few dim glyphs
-  at its front; it turns while the model works and folds back the same way
-  when the reply lands. The model, status and time sit in fixed cells and
+  in colour pixels spirals out of it, four cells wide, with a few dim glyphs
+  at its front; it turns while the model works, folds back the same way in
+  800 ms when the reply lands, and leaves a gold echo of glyphs that fades
+  quickly. The model, status and time sit in fixed cells and
   never move. Then the model, its status, reply tokens per second over the last turn,
   the turn's time (counting while it runs), and a gauge of how much of the
   context window (`context_tokens`) the last request filled, from the token

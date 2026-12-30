@@ -383,9 +383,10 @@ fn confirm_daemon_tool(
         GateReason::Policy => " (the approval policy requires approval)".to_owned(),
         GateReason::ToolDeclared => " (the tool requires approval)".to_owned(),
     };
-    let prompt = format!(
-        "Approve `{}`{why}? [y+Enter/N/q] ",
-        escape_for_prompt(&tools::summary(call))
+    let prompt = crate::chat::approval_prompt(
+        &escape_for_prompt(&tools::summary(call)),
+        &why,
+        "[y+Enter/N/q]",
     );
     // F20: keys typed while the agent worked, or in flight when the prompt
     // appeared, must not answer it. See `approval_keys` for the rules.
@@ -968,9 +969,13 @@ pub(crate) fn confirm_tool(call: &ToolCall, reason: GateReason) -> Result<Approv
         // is discarded rather than taken as the answer.
         crate::approval_keys::discard_line_typeahead()?;
         print!(
-            "{}Approve `{}`{why}? [y/N/q] ",
+            "{}{}",
             prompt_reset(),
-            escape_for_prompt(&tools::summary(call))
+            crate::chat::approval_prompt(
+                &escape_for_prompt(&tools::summary(call)),
+                &why,
+                "[y/N/q]"
+            )
         );
         io::stdout()
             .flush()

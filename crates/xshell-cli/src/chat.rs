@@ -270,6 +270,7 @@ pub(crate) fn before_prompt(first: bool) {
         }
         return;
     }
+    AT_LINE_START.store(true, Ordering::Relaxed);
     let mut out = String::from(RESET);
     out.push_str(&frame_text());
     if !first && !SPACED.swap(false, Ordering::Relaxed) {
@@ -332,7 +333,9 @@ fn closing() -> bool {
         .lock()
         .ok()
         .and_then(|ended| *ended)
-        .is_some_and(|ended| ended.elapsed().as_secs_f32() < SPIRAL_SECONDS + SQUARE_SECONDS)
+        .is_some_and(|ended| {
+            ended.elapsed().as_secs_f32() < END_SPIRAL_SECONDS + END_SQUARE_SECONDS + ECHO_SECONDS
+        })
 }
 
 fn redraw_model_bar() {
@@ -520,15 +523,20 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
 /// Cells the thinking galaxy spans; each is two half-block pixels. The
 /// dot sits in the first, under the prompt's `›`, and the galaxy opens to
 /// its right.
-const DOT_CELLS: usize = 5;
+const DOT_CELLS: usize = 4;
 /// Seconds for the dot to slide right and become a square.
-const SQUARE_SECONDS: f32 = 0.35;
+const SQUARE_SECONDS: f32 = 0.25;
 /// Seconds for the galaxy to spiral out of the square (and back in).
-const SPIRAL_SECONDS: f32 = 1.2;
+const SPIRAL_SECONDS: f32 = 0.9;
 /// How fast the galaxy turns.
-const GALAXY_SPEED: f32 = 1.0;
+const GALAXY_SPEED: f32 = 1.4;
 /// How often the glyphs at the spiral's front change, per second.
-const GLYPH_RATE: f32 = 7.0;
+const GLYPH_RATE: f32 = 9.0;
+/// The ending: spiral back in, then back to the dot, 800 ms in all.
+const END_SPIRAL_SECONDS: f32 = 0.6;
+const END_SQUARE_SECONDS: f32 = 0.2;
+/// Then a gold echo of glyphs, fading quickly.
+const ECHO_SECONDS: f32 = 0.45;
 /// Single-width glyphs at the spiral's front.
 const GLYPHS: &[char] = &[
     'ｦ', 'ｱ', 'ｲ', 'ｳ', 'ｴ', 'ｵ', 'ｶ', 'ｷ', 'ｸ', 'ｹ', 'ｺ', 'ｻ', 'ｼ', 'ｽ', 'ｾ', 'ｿ', 'ﾀ', 'ﾁ', 'ﾂ',
@@ -547,6 +555,8 @@ enum Stage {
     Spiral(f32),
     /// The whole galaxy, turning.
     Thinking,
+    /// After the turn, back at the dot: a gold echo of glyphs fading, 0 to 1.
+    Echo(f32),
 }
 
 fn ease(x: f32) -> f32 {
@@ -571,12 +581,16 @@ fn stage(working: bool, seconds: f32, ended: Option<Instant>) -> Stage {
         return Stage::Ready;
     };
     let after = ended.elapsed().as_secs_f32();
-    if after < SPIRAL_SECONDS {
-        return Stage::Spiral(ease(1.0 - after / SPIRAL_SECONDS));
+    if after < END_SPIRAL_SECONDS {
+        return Stage::Spiral(ease(1.0 - after / END_SPIRAL_SECONDS));
     }
-    let square = after - SPIRAL_SECONDS;
-    if square < SQUARE_SECONDS {
-        return Stage::Square(1.0 - square / SQUARE_SECONDS);
+    let square = after - END_SPIRAL_SECONDS;
+    if square < END_SQUARE_SECONDS {
+        return Stage::Square(1.0 - square / END_SQUARE_SECONDS);
+    }
+    let echo = square - END_SQUARE_SECONDS;
+    if echo < ECHO_SECONDS {
+        return Stage::Echo(echo / ECHO_SECONDS);
     }
     Stage::Ready
 }
@@ -623,6 +637,23 @@ fn dot_cells(stage: Stage, seconds: f32, failed: bool) -> String {
                 } else if shown {
                     let fade = ((reach - distance * 0.9) * 3.0 + 0.4).min(1.0);
                     *cell = pixel_cell(pixels[0][column], pixels[1][column], fade);
+                }
+            }
+        }
+        Stage::Echo(progress) => {
+            let colour = if failed { (85, 85, 92) } else { red };
+            cells[0] = format!("{}●{RESET}", rgb_fg(colour));
+            // A few gold glyphs to the right, fading fast and a little
+            // further out each moment.
+            let fade = (1.0 - progress).powi(2);
+            let frame = (progress * 6.0) as i32;
+            for (column, cell) in cells.iter_mut().enumerate().skip(1) {
+                let roll = crate::splash_hash(column as i32 * 13 + 7, frame) % 100;
+                if roll < 55 {
+                    let glyph = GLYPHS
+                        [crate::splash_hash(column as i32 * 29, frame) as usize % GLYPHS.len()];
+                    let gold = [255.0, 175.0, 0.0].map(|channel: f32| channel * fade);
+                    *cell = format!("{}{glyph}{RESET}", rgb_fg(to_rgb(gold)));
                 }
             }
         }
@@ -792,6 +823,19 @@ pub(crate) fn tool_request(tag: &str, summary: &str) -> String {
     )
 }
 
+/// An approval prompt: in the transcript's margin, with "Approve" and the
+/// answers in the same gold as the shell's `$`.
+pub(crate) fn approval_prompt(summary: &str, why: &str, answers: &str) -> String {
+    if !active() {
+        return format!("Approve `{summary}`{why}? {answers} ");
+    }
+    format!(
+        "{MARGIN}\x1b[1m{}Approve{RESET} `{summary}`{why}? \x1b[1m{}{answers}{RESET} ",
+        gold(),
+        gold()
+    )
+}
+
 /// A tool result, as the design shows it: a dim label and grey output.
 pub(crate) fn tool_result(formatted: &str) -> String {
     if !active() {
@@ -809,14 +853,18 @@ pub(crate) fn tool_result(formatted: &str) -> String {
 /// frame is drawn.
 pub(crate) struct Out {
     inner: std::io::Stdout,
-    at_line_start: bool,
 }
+
+/// Whether the reply's output is at the start of a line, across writers.
+static AT_LINE_START: AtomicBool = AtomicBool::new(true);
+/// An escape sequence the renderer has begun but not finished writing:
+/// `write!` sends `\x1b[`, the codes and the `m` in separate writes.
+static PENDING: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 impl Out {
     pub(crate) fn new() -> Self {
         Self {
             inner: std::io::stdout(),
-            at_line_start: true,
         }
     }
 }
@@ -826,33 +874,16 @@ impl Write for Out {
         if !active() {
             return self.inner.write(buffer);
         }
-        let mut out = Vec::with_capacity(buffer.len() + 16);
-        let mut index = 0;
-        while index < buffer.len() {
-            let byte = buffer[index];
-            if self.at_line_start && byte != b'\n' {
-                out.extend_from_slice(MARGIN.as_bytes());
-                out.extend_from_slice(FAINT.as_bytes());
-                self.at_line_start = false;
-            }
-            // The renderer's styling, without its colours.
-            if byte == 0x1b
-                && buffer.get(index + 1) == Some(&b'[')
-                && let Some(length) = buffer[index + 2..]
-                    .iter()
-                    .position(|byte| (0x40..=0x7e).contains(byte))
-                && buffer[index + 2 + length] == b'm'
-            {
-                let parameters = String::from_utf8_lossy(&buffer[index + 2..index + 2 + length]);
-                out.extend_from_slice(uncoloured_sgr(&parameters).as_bytes());
-                index += 2 + length + 1;
-                continue;
-            }
-            out.push(byte);
-            if byte == b'\n' {
-                self.at_line_start = true;
-            }
-            index += 1;
+        let mut input = PENDING
+            .lock()
+            .map(|mut pending| std::mem::take(&mut *pending))
+            .unwrap_or_default();
+        input.extend_from_slice(buffer);
+        let mut at_line_start = AT_LINE_START.load(Ordering::Relaxed);
+        let (out, pending) = shape_reply(&input, &mut at_line_start);
+        AT_LINE_START.store(at_line_start, Ordering::Relaxed);
+        if let Ok(mut held) = PENDING.lock() {
+            *held = pending;
         }
         self.inner.write_all(&out)?;
         Ok(buffer.len())
@@ -861,6 +892,51 @@ impl Write for Out {
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
     }
+}
+
+/// A reply as the frame shows it: each line set in by the margin and
+/// faint, the renderer's colours removed. Returns what to write and any
+/// unfinished escape sequence to hold for the next write.
+fn shape_reply(input: &[u8], at_line_start: &mut bool) -> (Vec<u8>, Vec<u8>) {
+    let mut out = Vec::with_capacity(input.len() + 16);
+    let mut index = 0;
+    while index < input.len() {
+        let byte = input[index];
+        // The margin comes first on a line, before any styling.
+        if *at_line_start && byte != b'\n' {
+            out.extend_from_slice(MARGIN.as_bytes());
+            out.extend_from_slice(FAINT.as_bytes());
+            *at_line_start = false;
+        }
+        if byte == 0x1b {
+            let rest = &input[index..];
+            let finished = rest.len() >= 2
+                && (rest[1] != b'[' || rest[2..].iter().any(|byte| (0x40..=0x7e).contains(byte)));
+            if !finished {
+                return (out, rest.to_vec());
+            }
+            if rest[1] == b'[' {
+                let end = 2 + rest[2..]
+                    .iter()
+                    .position(|byte| (0x40..=0x7e).contains(byte))
+                    .unwrap_or(0);
+                if rest[end] == b'm' {
+                    let parameters = String::from_utf8_lossy(&rest[2..end]);
+                    out.extend_from_slice(uncoloured_sgr(&parameters).as_bytes());
+                } else {
+                    out.extend_from_slice(&rest[..=end]);
+                }
+                index += end + 1;
+                continue;
+            }
+        }
+        out.push(byte);
+        if byte == b'\n' {
+            *at_line_start = true;
+        }
+        index += 1;
+    }
+    (out, Vec::new())
 }
 
 /// Faint text in the terminal's own colour: replies, set back from the
@@ -999,12 +1075,16 @@ mod tests {
         assert!(matches!(stage(false, 10.0, just_ended), Stage::Spiral(reach) if reach > 0.9));
         // The ready dot sits in the first cell, under the prompt's `›`.
         let ready = plain(dot_cells(Stage::Ready, 0.0, false));
-        assert_eq!(ready, "●    ");
+        assert_eq!(ready, "●   ");
         // It slides right as it becomes a square.
-        assert_eq!(plain(dot_cells(Stage::Square(1.0), 0.0, false)), "  ■  ");
+        assert_eq!(plain(dot_cells(Stage::Square(1.0), 0.0, false)), "  ■ ");
         for step in 0..40 {
             let seconds = step as f32 * 0.1;
-            for stage in [Stage::Spiral(step as f32 / 40.0), Stage::Thinking] {
+            for stage in [
+                Stage::Spiral(step as f32 / 40.0),
+                Stage::Thinking,
+                Stage::Echo(step as f32 / 40.0),
+            ] {
                 let shown = plain(dot_cells(stage, seconds, false));
                 assert_eq!(shown.chars().count(), DOT_CELLS, "{shown:?}");
             }
@@ -1013,6 +1093,32 @@ mod tests {
             dot_cells(Stage::Thinking, 2.0, false),
             dot_cells(Stage::Thinking, 2.6, false),
             "it turns"
+        );
+    }
+
+    #[test]
+    fn colour_codes_split_across_writes_are_still_removed() {
+        // As `write!(output, "\x1b[{}m{text}\x1b[0m", codes)` sends it.
+        let mut at_line_start = true;
+        let mut pending = Vec::new();
+        let mut shown = Vec::new();
+        for piece in ["\x1b[", "1;32", "m", "1.", "\x1b[0m", " item\n"] {
+            let mut input = std::mem::take(&mut pending);
+            input.extend_from_slice(piece.as_bytes());
+            let (out, held) = shape_reply(&input, &mut at_line_start);
+            shown.extend(out);
+            pending = held;
+        }
+        let shown = String::from_utf8(shown).unwrap();
+        assert!(!shown.contains("32"), "{shown:?}");
+        assert_eq!(shown, format!("  {FAINT}\x1b[1m1.{FAINT} item\n"));
+    }
+
+    #[test]
+    fn approval_prompts_are_unchanged_without_the_frame() {
+        assert_eq!(
+            approval_prompt("$ ls", "", "[y/N/q]"),
+            "Approve `$ ls`? [y/N/q] "
         );
     }
 
