@@ -54,7 +54,10 @@ tool approvals, interactive processes and sessions are as before. The code is
   "Approve" and the answers (`[y/N/q]`) in the galaxy's gold (xterm 214), and
   the answer is typed inside the margin.
 - **While the model works**, "xshell" on the bottom row glitches, through a
-  few glyphs, into a small colour-pixel galaxy as wide as the word, which turns
+  few gold glyphs, into a box as wide as the word: a small turning galaxy and
+  a flowing gradient (red to gold, with purple pixels fading in and out) that
+  fade into each other every few seconds, pixels easing rather than
+  switching, with now and then a gold glyph glowing up and fading. It runs
   until the reply lands; it then glitches back in 800 ms and leaves a gold echo
   of glyphs. While an approval waits for an answer, the galaxy blends (with a few gold
   glyphs) into a grey bar with a gold glow sweeping back and forth; approved,

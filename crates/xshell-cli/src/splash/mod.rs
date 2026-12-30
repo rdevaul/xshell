@@ -53,8 +53,8 @@ pub fn wanted(forced: bool) -> bool {
 }
 
 const BACKGROUND: Rgb = Rgb(11, 11, 14);
-const GREY: Rgb = Rgb(140, 140, 140);
-const DIM: Rgb = Rgb(120, 120, 120);
+const GREY: Rgb = Rgb(144, 140, 135);
+const DIM: Rgb = Rgb(124, 120, 115);
 const KEY: Rgb = Rgb(215, 215, 215);
 /// One red for the screen's text, as on the chat's bottom row (#e10f32;
 /// xterm 160 in 256 colours).
@@ -707,7 +707,7 @@ fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, 
         );
     }
     let online = app.online();
-    let mut title = vec![span("Welcome to ", Style::fg(Rgb(166, 166, 166)))];
+    let mut title = vec![span("Welcome to ", Style::fg(Rgb(170, 166, 161)))];
     if online {
         title.extend(red_spans("xshell"));
     } else {
@@ -724,7 +724,7 @@ fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, 
         )]),
         Line::Text(vec![span(
             "per aspera ad astra",
-            Style::fg(Rgb(130, 130, 130)).italic(),
+            Style::fg(Rgb(134, 130, 125)).italic(),
         )]),
         Line::Gap,
     ];
@@ -736,7 +736,7 @@ fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, 
             )]));
             lines.push(Line::Text(vec![span(
                 "Would you like to configure a model?",
-                Style::fg(Rgb(170, 170, 170)),
+                Style::fg(Rgb(174, 170, 165)),
             )]));
             lines.push(Line::Gap);
             let mut pairs = vec![("esc", "skip")];

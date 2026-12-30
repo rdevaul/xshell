@@ -60,7 +60,8 @@ fn fg(r: u8, g: u8, b: u8, fallback: u8) -> String {
     }
 }
 
-/// The design's text colours, with 256-colour entries.
+/// The design's text colours, with 256-colour entries; the greys lean a
+/// hair warm.
 /// The terminal's own text colour: where the design says white, the
 /// person's theme decides (a warm foreground stays warm).
 fn white() -> String {
@@ -70,10 +71,10 @@ fn text() -> String {
     fg(216, 216, 216, 252)
 }
 fn grey() -> String {
-    fg(140, 140, 148, 245)
+    fg(146, 142, 137, 245)
 }
 fn dim() -> String {
-    fg(110, 110, 118, 242)
+    fg(115, 111, 107, 242)
 }
 fn rule_colour() -> String {
     fg(34, 34, 42, 235)
@@ -357,12 +358,12 @@ fn header_line(columns: usize) -> String {
     let header = if used + label.len() + 3 <= columns {
         format!(
             "{lead}{}{place}{RESET}{}{}{label}{RESET}",
-            fg(166, 166, 166, 248),
+            fg(170, 166, 161, 248),
             " ".repeat(columns - used - label.len() - 2),
-            fg(74, 74, 82, 239),
+            fg(80, 76, 73, 239),
         )
     } else {
-        format!("{lead}{}{place}{RESET}", fg(166, 166, 166, 248))
+        format!("{lead}{}{place}{RESET}", fg(170, 166, 161, 248))
     };
     clip(&header, columns)
 }
@@ -825,8 +826,6 @@ const NAME_COLUMN: usize = 2 + 6 + 3;
 const DOT_CELLS: usize = 6;
 /// Seconds for "xshell" to glitch into the galaxy.
 const GLITCH_IN_SECONDS: f32 = 0.6;
-/// How fast the galaxy turns.
-const GALAXY_SPEED: f32 = 1.4;
 /// How often the glitch glyphs change, per second.
 const GLYPH_RATE: f32 = 9.0;
 /// The ending: the galaxy glitches back into "xshell", 800 ms in all.
@@ -911,7 +910,7 @@ fn dot_cells(stage: Stage, seconds: f32, failed: bool) -> String {
             // Each cell flips between its letter, a glyph and the galaxy,
             // more of them galaxy as `amount` grows; glyphs show most in
             // the middle of the change.
-            let pixels = galaxy_pixels(seconds);
+            let pixels = thinking_pixels(seconds);
             // A turn cancelled at an approval glitches back from the scanner.
             let from_scanner = ENDED_WAITING.load(Ordering::Relaxed);
             let bar = scanner(seconds);
@@ -932,12 +931,7 @@ fn dot_cells(stage: Stage, seconds: f32, failed: bool) -> String {
                 })
                 .collect()
         }
-        Stage::Thinking => {
-            let pixels = galaxy_pixels(seconds);
-            (0..DOT_CELLS)
-                .map(|cell| pixel_cell(pixels[0][cell], pixels[1][cell], 1.0))
-                .collect()
-        }
+        Stage::Thinking => vec![thinking_cells(seconds)],
         Stage::Echo(progress) => {
             // A few gold glyphs over the letters, fading fast.
             let fade = (1.0 - progress).powi(2);
@@ -990,7 +984,7 @@ fn scanner_cells(seconds: f32) -> String {
 /// The galaxy blended `toward` the scanner (0 galaxy, 1 scanner), with a
 /// few gold glyphs flickering through the middle of the change.
 fn blend_cells(seconds: f32, toward: f32) -> String {
-    let pixels = galaxy_pixels(seconds);
+    let pixels = thinking_pixels(seconds);
     let bar = scanner(seconds);
     let frame = (seconds * GLYPH_RATE) as i32;
     let glyphs = 0.3 * (1.0 - (2.0 * toward - 1.0).abs());
@@ -1024,11 +1018,63 @@ fn pixel_cell(top: Option<[f32; 3]>, bottom: Option<[f32; 3]>, fade: f32) -> Str
     }
 }
 
-/// The galaxy's pixels: a small tilted two-armed spiral, two pixels high
-/// and `DOT_CELLS` wide. Each star takes its own brand colour and fades
-/// toward the rim; each frame a few stars drop out, or slip a pixel and
-/// split red or blue, after the design's speckled galaxy.
-fn galaxy_pixels(seconds: f32) -> [[Option<[f32; 3]>; DOT_CELLS]; 2] {
+/// Smooth value noise in -1..1 along `x`, one stream per `seed`.
+fn noise(x: f32, seed: i32) -> f32 {
+    let cell = x.floor();
+    let f = x - cell;
+    let value = |at: f32| (crate::splash_hash(at as i32, seed) % 2000) as f32 / 1000.0 - 1.0;
+    let (a, b) = (value(cell), value(cell + 1.0));
+    a + (b - a) * (f * f * (3.0 - 2.0 * f))
+}
+
+/// The thinking colours, looped: xshell's red, a brighter red, a deep red,
+/// orange, gold.
+fn flow_colour(t: f32) -> [f32; 3] {
+    const STOPS: [[f32; 3]; 6] = [
+        [225.0, 15.0, 50.0],
+        [255.0, 0.0, 60.0],
+        [180.0, 10.0, 40.0],
+        [255.0, 135.0, 0.0],
+        [255.0, 175.0, 0.0],
+        [225.0, 15.0, 50.0],
+    ];
+    let t = t.rem_euclid(1.0) * (STOPS.len() - 1) as f32;
+    let index = (t as usize).min(STOPS.len() - 2);
+    super_lerp(STOPS[index], STOPS[index + 1], t - index as f32)
+}
+
+/// The thinking box's pixels: a gradient flowing along the box at a speed
+/// that wanders and sometimes reverses, with purple pixels fading in and
+/// out at random. Two pixels high and `DOT_CELLS` wide.
+fn flow_pixels(seconds: f32) -> BoxPixels {
+    const PURPLE: [f32; 3] = [150.0, 60.0, 225.0];
+    const DEEP_PURPLE: [f32; 3] = [95.0, 30.0, 160.0];
+    // The flow's position: steady drift plus a slow random wander, so its
+    // speed changes and now and then it runs backwards.
+    let phase = 0.1 * seconds + 0.75 * noise(seconds * 0.4, 11);
+    let purple = super_lerp(PURPLE, DEEP_PURPLE, 0.5 + 0.5 * noise(seconds, 56));
+    let mut pixels = [[SKY; DOT_CELLS]; 2];
+    for (row, line) in pixels.iter_mut().enumerate() {
+        for (cell, pixel) in line.iter_mut().enumerate() {
+            let base = flow_colour(cell as f32 * 0.09 + row as f32 * 0.04 - phase);
+            let k = (noise(seconds * 0.7 + cell as f32 * 3.1 + row as f32 * 7.7, 55) * 1.6 - 0.6)
+                .clamp(0.0, 1.0);
+            *pixel = super_lerp(base, purple, k);
+        }
+    }
+    pixels
+}
+
+/// How fast the galaxy turns.
+const GALAXY_SPEED: f32 = 1.4;
+/// Seconds for the galaxy and the flow to fade into each other and back.
+const MERGE_PERIOD: f32 = 7.0;
+
+/// The galaxy: a small tilted two-armed spiral, two pixels high and
+/// `DOT_CELLS` wide, each star in its own colour. A pixel's brightness
+/// follows the light falling on it, so stars fade in and out of cells
+/// rather than switching.
+fn galaxy_soft(seconds: f32) -> BoxPixels {
     const COLUMNS: usize = DOT_CELLS;
     const ROWS: usize = 2;
     // The design's stars.
@@ -1041,7 +1087,6 @@ fn galaxy_pixels(seconds: f32) -> [[Option<[f32; 3]>; DOT_CELLS]; 2] {
         (t ^ (t >> 14)) as f32 / 4_294_967_296.0
     };
     let (tilt_sin, tilt_cos) = (-0.42f32).sin_cos();
-    let frame = (seconds * 10.0) as i32;
     let mut light = [0.0f32; COLUMNS * ROWS];
     let mut colour = [[0.0f32; 3]; COLUMNS * ROWS];
     let mut add = |column: f32, row: f32, level: f32, rgb: [f32; 3]| {
@@ -1054,58 +1099,109 @@ fn galaxy_pixels(seconds: f32) -> [[Option<[f32; 3]>; DOT_CELLS]; 2] {
         }
     };
     let centre = (COLUMNS as f32 / 2.0, ROWS as f32 / 2.0);
-    // The core: the red dot, a little paler.
+    // The core, a little paler than the red.
     add(
         centre.0 - 0.5,
         centre.1 - 0.5,
         1.0,
-        super_lerp([255.0, 30.0, 55.0], [255.0, 210.0, 220.0], 0.4),
+        super_lerp([225.0, 15.0, 50.0], [255.0, 210.0, 220.0], 0.4),
     );
     let angle = seconds * GALAXY_SPEED;
     for i in 0..46i32 {
         let r = 0.15 + next().powf(0.9) * 0.85;
         let theta = (i % 2) as f32 * std::f32::consts::PI + r * 4.6 + (next() - 0.5) * 0.7;
         let hue = next();
-        // Speckle: a few stars each frame drop out, or slip a pixel and
-        // split red or blue.
-        let roll = (crate::splash_hash(i, frame) % 1000) as f32 / 1000.0;
-        if roll < 0.03 {
-            continue;
-        }
-        let slip = if roll < 0.06 {
-            -1.0
-        } else if roll < 0.09 {
-            1.0
-        } else {
-            0.0
-        };
         let a = theta + angle * (1.0 + 0.2 * (1.0 - r));
         let (x, y) = (r * a.cos(), r * a.sin() * 0.6);
         let (x, y) = (x * tilt_cos - y * tilt_sin, x * tilt_sin + y * tilt_cos);
-        let rgb = if slip < 0.0 {
-            [255.0, 30.0, 55.0]
-        } else if slip > 0.0 {
-            [90.0, 140.0, 255.0]
-        } else {
-            brand(hue * 0.6 + seconds / 24.0)
-        };
         add(
-            centre.0 + x * (COLUMNS as f32 / 2.0) + slip,
+            centre.0 + x * (COLUMNS as f32 / 2.0),
             centre.1 + y * (ROWS as f32 / 2.0) * 1.2,
             0.5 + 0.5 * (1.0 - r),
-            rgb,
+            flow_colour(hue * 0.6 + seconds / 24.0),
         );
     }
-    let mut pixels = [[None; DOT_CELLS]; 2];
+    let mut pixels = [[SKY; DOT_CELLS]; 2];
     for (row, line) in pixels.iter_mut().enumerate() {
         for (column, pixel) in line.iter_mut().enumerate() {
             let at = row * COLUMNS + column;
-            if light[at] > 0.2 {
-                *pixel = Some(colour[at].map(|channel| channel / light[at]));
+            if light[at] > 0.0 {
+                let star = colour[at].map(|channel| channel / light[at]);
+                *pixel = super_lerp(SKY, star, (light[at] / 0.7).min(1.0));
             }
         }
     }
     pixels
+}
+
+/// The thinking box's pixels: the galaxy and the purple-flecked flow,
+/// fading into each other and back every `MERGE_PERIOD` seconds.
+fn thinking_pixels(seconds: f32) -> [[Option<[f32; 3]>; DOT_CELLS]; 2] {
+    let galaxy = galaxy_soft(seconds);
+    let flow = flow_pixels(seconds);
+    let k = 0.5 + 0.5 * (std::f32::consts::TAU * seconds / MERGE_PERIOD).sin();
+    let mut pixels = [[None; DOT_CELLS]; 2];
+    for (row, line) in pixels.iter_mut().enumerate() {
+        for (cell, pixel) in line.iter_mut().enumerate() {
+            *pixel = Some(super_lerp(galaxy[row][cell], flow[row][cell], k));
+        }
+    }
+    pixels
+}
+
+/// The thinking box as last drawn, and when: each frame eases toward the
+/// next, so pixels fade on and off instead of switching.
+static EASED: Mutex<Option<(f32, BoxPixels)>> = Mutex::new(None);
+
+/// Two rows of `DOT_CELLS` pixel colours.
+type BoxPixels = [[[f32; 3]; DOT_CELLS]; 2];
+
+fn eased_pixels(seconds: f32) -> BoxPixels {
+    let target = thinking_pixels(seconds).map(|line| line.map(|pixel| pixel.unwrap_or(SKY)));
+    let Ok(mut eased) = EASED.lock() else {
+        return target;
+    };
+    let shown = match *eased {
+        Some((then, previous)) if (0.0..1.0).contains(&(seconds - then)) => {
+            // About a tenth of a second to settle, whatever the frame rate.
+            let step = 1.0 - (-(seconds - then) / 0.12).exp();
+            let mut shown = previous;
+            for (row, line) in shown.iter_mut().enumerate() {
+                for (cell, pixel) in line.iter_mut().enumerate() {
+                    *pixel = super_lerp(*pixel, target[row][cell], step);
+                }
+            }
+            shown
+        }
+        _ => target,
+    };
+    *eased = Some((seconds, shown));
+    shown
+}
+
+/// The thinking box: the galaxy and the flow fading into each other, with
+/// now and then a gold glyph glowing up over a cell and fading back.
+fn thinking_cells(seconds: f32) -> String {
+    let pixels = eased_pixels(seconds);
+    (0..DOT_CELLS)
+        .map(|cell| {
+            let (top, bottom) = (pixels[0][cell], pixels[1][cell]);
+            let sparkle =
+                (noise(seconds * 1.6 + cell as f32 * 5.3, 77) * 2.2 - 1.5).clamp(0.0, 1.0);
+            if sparkle <= 0.05 {
+                return pixel_cell(Some(top), Some(bottom), 1.0);
+            }
+            let glyph = GLYPHS[crate::splash_hash(cell as i32 * 31, (seconds * 4.0) as i32)
+                as usize
+                % GLYPHS.len()];
+            let shine = super_lerp(top, [255.0, 175.0, 0.0], sparkle);
+            format!(
+                "{}{}{glyph}{RESET}",
+                rgb_fg(to_rgb(shine)),
+                rgb_bg(to_rgb(bottom))
+            )
+        })
+        .collect()
 }
 
 /// Any colour as a foreground, 24-bit or the nearest 256-colour entry.
@@ -1131,21 +1227,6 @@ fn super_lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
         a[1] + (b[1] - a[1]) * t,
         a[2] + (b[2] - a[2]) * t,
     ]
-}
-
-/// The brand palette, looping red → hot red (197) → crimson (161) →
-/// orange (208), as the welcome screen's mark uses it.
-fn brand(t: f32) -> [f32; 3] {
-    const STOPS: [[f32; 3]; 5] = [
-        [255.0, 30.0, 55.0],
-        [255.0, 0.0, 60.0],
-        [225.0, 15.0, 50.0],
-        [255.0, 135.0, 0.0],
-        [255.0, 30.0, 55.0],
-    ];
-    let t = t.rem_euclid(1.0) * 4.0;
-    let index = (t as usize).min(3);
-    super_lerp(STOPS[index], STOPS[index + 1], t - index as f32)
 }
 
 /// The tool request line, as the design shows it: dim, with a shell
