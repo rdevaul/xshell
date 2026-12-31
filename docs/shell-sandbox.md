@@ -3,8 +3,10 @@
 **Status:** proposed, with the decisions of 23 November recorded in §11.
 Stage C1 is implemented: the model, the operator's bounds, root resolution
 and the runner seam. Nothing enforces containment yet, so a daemon refuses
-to create a session that asks for an isolated shell.
-**Updated:** 23 November 2026
+to create a session that asks for an isolated shell. §9 (overlays, filtered networks,
+ephemeral subagent environments, containers and virtual machines) is a later
+proposal of 31 December and is not part of those decisions.
+**Updated:** 31 December 2026
 
 ## 1. Summary
 
@@ -24,7 +26,9 @@ users' sessions the roots that user may work in.
 
 macOS comes first, using a generated sandbox profile. Linux follows with the
 same model. A stronger tier that runs commands in a container or lightweight
-virtual machine fits behind the same seam and is sketched in §9.
+virtual machine is proposed in §9, together with overlay writes, a filtered
+network and ephemeral environments for subagents. It needs a wider seam
+(§9.5).
 
 | Part | LoE (engineer-days) |
 |---|---|
@@ -69,7 +73,7 @@ later require one.
 |---|---|---|
 | `ambient` | Commands run with the daemon account's full authority. Today's behaviour, and the default | Exists |
 | `isolated` | The platform confines file access to declared roots and applies the session's network setting | This design |
-| `external` | Commands run in a container or virtual machine with its own boundary | Sketched in §9 |
+| `external` | Commands run in a container or virtual machine with its own boundary | Proposed in §9 |
 
 ### 3.2 What a session declares
 
@@ -556,42 +560,294 @@ containment declaration per server.
   root that contains the path, and the sensitive-path and blocked-path
   rules apply as before.
 
-## 9. A stronger tier: containers and virtual machines
+## 9. A stronger tier: overlays, filtered networks, containers and virtual machines
 
-A sandbox profile shares the host's kernel and file system. For work that
-should not see the host at all, such as untrusted repositories or FutureShell
-tasks that must return only declared artifacts, the `external` level runs
-commands in a container or a lightweight virtual machine.
+**Status of this section:** proposed on 31 December 2026. Nothing in it is
+built, and it has not had the review §3 to §8 had. It also records how this
+tier fits the proposed per-user executor design (§9.8).
 
-The same model carries over: roots become mounts into the guest, `read_only`
-grants become read-only mounts or are replaced by a prepared image, and
-`network` becomes the guest's network setting. An `external` runner
-implements the same trait; its `command` is the invocation that executes in
-the guest.
+### 9.1 What this tier adds
 
-Candidates to evaluate, not yet chosen:
+A sandbox profile limits what a command may open. It cannot do three things
+that sessions and subagents need:
+
+1. **Overlay writes.** Commands see the session's roots, but what they write
+   lands in a separate layer. The host's files change only when someone
+   applies that layer.
+2. **A network that reaches the Internet and nothing nearer.** No services
+   on this machine, no local network.
+3. **A throwaway environment for one subagent**, gone when the subagent
+   returns.
+
+A fourth property is the `external` level itself: commands run under a
+kernel that is not the host's.
+
+These do not all need a virtual machine. On Linux the first three come from
+namespaces, which share the host's kernel and so are still `isolated`. On
+macOS none of them is available from the sandbox profile, so all three need a
+Linux guest.
+
+| Runner | Level | Overlay | Filtered network | Toolchain |
+|---|---|---|---|---|
+| macOS sandbox profile (C2) | `isolated` | No | No: all, this machine, or nothing | The host's |
+| Linux namespaces (C5, extended) | `isolated` | Yes | Yes | The host's, read-only |
+| Linux guest on macOS | `external` | Yes | Yes | The image's, Linux |
+| MicroVM on Linux | `external` | Yes | Yes | The image's |
+
+A session asks for what it needs. A host whose runner cannot enforce all of
+it refuses the session, as everywhere else in this design.
+
+### 9.2 Changes to the model
+
+**Writes.** `IsolatedShell` gains `writes`: `direct` (the default, and
+today's meaning) or `overlay`. It applies to every root of the session. One
+setting per session keeps one answer to "what would applying this session
+change"; a setting per root can follow if a session needs an overlaid
+source tree beside a directly written output directory.
+
+**Network becomes a set, not a ladder.** `none < loopback < full` cannot
+express "Internet but not this machine". The session names what its
+commands may reach:
+
+| Name | Reaches |
+|---|---|
+| `host` | Services listening on this machine |
+| `lan` | Private, link-local and unique-local addresses |
+| `internet` | Every other address, and name resolution |
+
+The existing names stay as shorthand: `none` is the empty set, `loopback`
+is `host`, and `full` is all three. `max_network` becomes a set in the same
+way, and a request must be a subset of it. This changes a type C1 already
+shipped (`ShellNetwork`), so it needs a session protocol and state-format
+bump.
+
+In an environment with its own network namespace or its own kernel,
+commands always have a loopback interface of their own. Test suites that
+bind local ports then need no grant at all, and `host` is needed only to
+reach a service outside the environment.
+
+**The `external` level.** `ShellContainment` gains `External`, carrying the
+same fields as `Isolated` plus the name of an operator-defined image.
+`minimum` accepts `"external"`.
+
+**Presets carry all of it,** and one may be named as the default:
+
+```toml
+[session_fabric.shell]
+default_preset = "workspace"
+
+[session_fabric.shell.presets.workspace]
+roots = ["."]                  # the session's working directory
+writes = "overlay"
+network = ["internet"]
+```
+
+A preset root of `.` means the working directory the session is created in.
+It is the one relative root allowed, and it is checked against
+`allowed_roots` when the session is created, since the operator did not
+choose the directory.
+
+### 9.3 Overlays
+
+- **Where the layer lives.** In a directory owned by the account the
+  commands run as, outside every root and grant, and so out of the
+  commands' reach. It belongs to whatever starts the commands. It is not in
+  the daemon's state directory: with per-user executors the daemon runs
+  under another account and must not hold a person's file contents (§9.8).
+- **Lifetime.** The layer lasts as long as the session. An ephemeral
+  session's layer is removed with it. A durable session's layer persists,
+  and the session cannot be restored without it.
+- **What a person can do with it.** `//changes` lists the paths added,
+  changed and removed, and can show a bounded diff. `//apply [PATH…]` copies
+  them to the host. `//discard [PATH…]` drops them.
+- **Applying is an action.** It writes a person's real files, so it is
+  requested through the daemon, checked path by path against the
+  sensitive-path and blocked-path rules, and recorded in the audit log with
+  the paths written. The agent has no tool for it in the first version.
+- **Everything in the session sees the merged view.** The file tools read
+  and write through the same environment as `run_shell`. Otherwise
+  `read_file` would show the host's copy of a file the agent had just
+  changed. For the same reason an overlay session implies `user_commands`:
+  a person's `$` commands run inside too.
+- **Discarding is not undoing.** A layer holds file changes. A `git push`,
+  an email or a deleted cloud resource has already happened.
+
+### 9.4 Filtering the network
+
+The runner gives the environment no direct interface. Traffic leaves through
+a user-space network stack that the runner starts outside the environment,
+and that process decides each connection:
+
+- The decision is made on the destination address at connect time, never on
+  a name, so a public name that resolves to a private address is refused.
+- Without `host`, the host's own addresses are refused. Without `lan`, the
+  private IPv4 ranges, link-local addresses (which include the cloud
+  metadata address), carrier-grade NAT space, and IPv6 unique-local and
+  link-local addresses are refused.
+- Name resolution is done by that process, and only when `internet` or
+  `lan` is granted.
+
+Filtering by host name stays out of scope (§11), but this process is where
+it would go.
+
+The rule of §4.2 holds: with `internet` granted, anything a command can
+read, it can send.
+
+### 9.5 The environment's lifetime
+
+Starting a namespace costs milliseconds; starting a guest costs seconds.
+Either way an overlay may be mounted only once, so two commands of one
+session (an interactive program and a `run_shell` call) must join the same
+environment.
+
+- An environment is created with the session's first command and ended with
+  the session. A durable session's environment is rebuilt from its layer
+  after a restart; processes do not survive.
+- Each command is started inside it and supervised as now.
+- Ending the environment ends every process in it. This closes the `setsid`
+  gap of §4.4.
+
+`ShellRunner::command` describes one command and has nowhere to keep this.
+The seam needs `open`, `close` and the overlay operations as well. §9.8
+says where they should live.
+
+### 9.6 Subagents in an ephemeral environment
+
+Today a subagent inherits its session's containment and runs its commands
+beside its parent's. With this tier a subagent can get an environment of its
+own:
+
+- **Asking.** `delegate_task` gains `isolation`: `shared` (today's
+  behaviour) or `ephemeral`. The operator can require it with
+  `[session_fabric.shell] subagents = "ephemeral"`.
+- **What the subagent gets.** A new overlay on top of what its parent sees,
+  a network set that is a subset of its parent's, no secrets unless the call
+  names some of the parent's, and its own process space.
+- **What comes back.** The subagent's text result, as now, and a bounded
+  list of the paths it changed. Its layer is then removed. A later version
+  may let the parent merge that layer into its own; a subagent's changes
+  never reach the host directly.
+- **A read-only subagent can run commands.** `read_only` today removes
+  `run_shell`. With an ephemeral overlay it can be given the tool: it can
+  build and run tests, and nothing it writes outlasts it.
+- **Cost.** Under namespaces a subagent's environment is new. Under a guest
+  it is a new overlay and process namespace inside the session's guest, not
+  a second guest.
+
+An ambient session cannot offer `ephemeral`; the call is refused.
+
+### 9.7 Creating a contained session
+
+```text
+//new NAME --shell PRESET [--network SET] [--writes overlay] [--root DIR]… [--no-secrets]
+//new NAME --contained          # the operator's default_preset
+```
+
+The preset supplies every value. Each option may only narrow it: a smaller
+network set, `overlay` where the preset says `direct`, roots inside the
+preset's roots, fewer secrets. An option that would widen the preset
+refuses the session. It is not ignored and it is not narrowed. `xshell run`
+takes the same options.
+
+### 9.8 Fit with per-user executors
+
+The proposed per-user executor design moves the starting of commands out of
+`xshelld` into a process that runs as the session's owner, and says
+containment is enforced there. This tier fits that split: the daemon keeps
+policy, approval, model credentials and audit, and only execution goes
+inside the environment. Its stages E4 and E5 (file tools, the working
+directory and interactive programs through the executor) are the wider seam
+§9.5 asks for, and should be built once.
+
+Points where the two designs must be reconciled:
+
+1. **The executor is stateless; an environment is not.** The executor
+   handles one command per connection and ends it when the connection
+   closes. An environment outlives a command. The same rule extends
+   cleanly: the daemon holds one connection open per environment, closing
+   it ends the environment, and each command's own connection names the
+   environment by a handle the executor issued.
+2. **Named secrets.** §4.5 has the daemon put secret values in a command's
+   environment. The executor accepts only a fixed list of variables from the
+   daemon and promises that the daemon's environment never reaches a
+   command. Secrets need their own field in the request, accepted only for a
+   contained session, with the names in the executor's audit record.
+3. **Who resolves roots.** §3.3 has the daemon expand `~` for its own
+   account and canonicalize each root. Under another account the daemon may
+   be unable to enter the directory, and `~` must mean the owner's home. The
+   executor resolves and reports; the daemon checks the reported path
+   against the bounds and its protected paths, in the same order the
+   executor design requires for file tools.
+4. **Where the layer lives.** With the owner, managed by the executor
+   (§9.3). `//apply` is decided and recorded by the daemon and carried out
+   by the executor, which records it too.
+5. **The containment claim is only as good as the executor.** The executor
+   design says a person who replaces their own executor gains nothing. With
+   containment that stops being true of the *agent*: a command in an
+   ambient session runs under the same account as the executor, can stop
+   it, and can bind the owner's socket itself. The daemon's peer check then
+   passes, and that person's later "contained" sessions run uncontained
+   while the audit log says `isolated`. A contained command cannot do this,
+   because it cannot reach the socket. So:
+   - a host that relies on containment sets `minimum = "isolated"`, and the
+     high-security profile should require that;
+   - the level the daemon records should be marked as reported by the
+     executor until a launcher the owner's account cannot replace (the
+     executor design's privileged tier) starts the environment.
+6. **Approval.** Contained commands cannot reach the daemon's socket or the
+   client (§4.3). This narrows the executor design's self-approval question
+   for contained sessions, since the commands are no longer covered by the
+   daemon's descendant check.
+7. **One code path.** If environments live in the executor, a same-account
+   home-lab host needs the executor for a contained session. That is an
+   argument for the executor design's "one code path" answer, and for
+   putting the C2 and C5 enforcement code in the executor from the start.
+
+### 9.9 Candidates
+
+Not yet chosen:
 
 | Platform | Option | Notes |
 |---|---|---|
+| Linux | bubblewrap, with overlayfs in a user namespace and a user-space network stack such as pasta | No daemon, no image, no privilege. Some distributions restrict unprivileged user namespaces; the self-test must detect that |
+| Linux | Rootless Podman | Adds image management; needed only if the host's toolchain should not be used |
+| Linux | Firecracker or a similar microVM | A real `external` boundary; needs KVM access and images |
 | macOS | Apple's `container` tool and Containerization framework | One lightweight VM per container; needs a recent macOS on Apple silicon |
-| macOS | Virtualization.framework through Lima or a small helper | A long-lived Linux VM with shared directories |
-| Linux | bubblewrap or rootless Podman | Namespaces, no VM |
-| Linux | Firecracker or a similar microVM | A real VM boundary, at the cost of image management |
+| macOS | Virtualization.framework through a small helper | A long-lived Linux guest with shared directories; the helper needs the virtualization entitlement |
 
-What changes compared with `isolated`:
+On a macOS host the guest is Linux, so the toolchain is the image's. That
+suits reproducible builds and does not suit work that needs macOS tools.
+File sharing into a guest has its own semantics and speed, and an overlay
+whose lower layer is a shared host directory needs testing on each
+candidate.
 
-- Commands run on Linux in the guest even on a macOS host, so the toolchain
-  is the image's, not the host's. That suits reproducible builds and does not
-  suit work that needs macOS tools.
-- Start-up cost and state: a guest per command is slow, so the runner would
-  keep one per session, which then has state between commands. That needs a
-  lifecycle (start with the first command, stop with the session) much like
-  the MCP bridge's per-session server instances.
-- File sharing has its own semantics and speed; writes in a root must still
-  be attributable to the session.
+### 9.10 Stages and open questions
 
-This is a separate piece of work with its own design. The point here is only
-that C1's seam and containment model do not have to change to admit it.
+Not yet estimated.
+
+| # | Stage | Depends on |
+|---|---|---|
+| X1 | Network as a set; `writes`; presets with `default_preset`; `//new --shell` and narrowing options | C4 |
+| X2 | Linux namespace runner with overlay and filtered network; environment lifetime; file tools through the environment | C5, and E4 if built in the executor |
+| X3 | `//changes`, `//apply`, `//discard`, with audit | X2 |
+| X4 | Ephemeral subagents | X2 |
+| X5 | `external`: a Linux guest on macOS, images, the same tests | X2 |
+
+Open:
+
+1. **Host changes under an overlay.** Changing a lower directory while an
+   overlay is mounted on it is undefined for overlayfs, and a person will
+   edit their files while a session runs. `//apply` also needs to know when
+   the host's copy changed after the session's. A snapshot or clone of the
+   root as the lower layer avoids both at the cost of space.
+2. **Size of a layer.** A build can write gigabytes. A quota per session
+   and what happens when it is reached are not designed.
+3. **Whether the agent may apply.** A tool gated like `run_shell`, or a
+   person's action only.
+4. **Images.** Who builds them, how they are pinned, and how a session's
+   audit record names one.
+5. **Ordering against the executor work.** Building X2 in the daemon first
+   and moving it later means doing the lifetime and file-tool work twice.
 
 ## 10. Tasks and estimates
 
