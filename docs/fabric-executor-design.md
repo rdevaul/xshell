@@ -3,7 +3,7 @@
 **Status:** proposed. Stage E1 (the executor, its protocol and the relay) is
 implemented in `crates/xshell-executor` and is not yet used by `xshelld`;
 nothing else is built.
-**Updated:** 31 December 2026
+**Updated:** 31 December 2026. The decisions of that date are in §11.
 
 ## 1. Summary
 
@@ -82,7 +82,7 @@ enforced, because enforcement is in the daemon.
 **What it does not protect.**
 
 - The user's own files and credentials. The agent acts as the user.
-- **Self-approval (open, §11).** The agent's commands and the client that
+- **Self-approval (accepted for now, §11).** The agent's commands and the client that
   answers approval prompts run under the same account. Today the daemon
   refuses control connections from its own descendants (F27), and the
   per-turn approval key is the stronger control. With an executor, the
@@ -133,17 +133,39 @@ cannot parse, or that is too large, is refused without running anything.
 
 ## 5. How the daemon reaches an executor
 
-The executor listens on `<rendezvous>/<uid>.sock`. The rendezvous directory
-is created once by setup, owned by the service account, world-writable with
-the sticky bit, like `/tmp`: anyone may create their socket there and nobody
-may remove another's. The socket itself is connectable by anyone, because a
-person cannot grant access to one other account without sharing a group with
-it. Access is decided by the peer check in §3, not by the file's mode.
+Where an executor listens depends on the profile. In both layouts the
+socket itself is connectable by anyone, because a person cannot grant access
+to one other account without sharing a group with it. Access is decided by
+the peer check in §3, not by the file's mode.
 
-Another account can create `<uid>.sock` first. The daemon then finds the
-wrong account serving it and refuses, so this denies service to that person
-but cannot run anything or receive any request. Setup can close this by
-creating one subdirectory per person (§11).
+**Home lab: one shared directory.** The executor listens on
+`<rendezvous>/<uid>.sock`. The directory is world-writable with the sticky
+bit, like `/tmp`: anyone may create their socket there and nobody may remove
+another's. Another account can create `<uid>.sock` first. The daemon then
+finds the wrong account serving it and refuses, so this can deny service to
+that person but cannot run anything or receive any request. That is accepted
+for a home lab, where the accounts on the machine are the owner's own.
+
+**High security: one subdirectory per person.** The executor listens on
+`<rendezvous>/<uid>/executor.sock`. The rendezvous directory is not writable
+by anyone but its owner, and each person's subdirectory is owned by that
+person and writable only by them, so no other account can occupy the name.
+The subdirectory is created when the person is enabled (below), which is the
+one step that needs root, since it creates a directory for one account
+inside a directory that account cannot write.
+
+**Enabling a person.** `xshelld adduser USER` (the name is provisional) is
+run once per person on a high-security host. It:
+
+1. creates the person's rendezvous subdirectory, owned by them;
+2. adds their account to `[session_fabric] client_uids`;
+3. adds their account to the accounts `xshell-auditd` serves, for the
+   executor's own record (§8);
+4. prints how to start their executor at login.
+
+It changes nothing else, and running it again for the same person is
+harmless. A matching `deluser` removes the three entries. A home-lab
+deployment does not need it.
 
 **The relay.** `run_shell` today builds a command line and supervises the
 process it starts. The seam between the two is `ShellRunner`
@@ -240,27 +262,38 @@ protocol, so nothing above it changes. It is deliberately not first: it adds
 privileged code, and a compromised daemon could then act as any permitted
 account at any time.
 
-## 11. Open questions
+## 11. Decisions and what stays open
 
-1. **Self-approval.** The approval key held by the submitting client is the
-   control. Should high security also require that approvals come from a
-   connection that is not a descendant of the owner's executor? The
-   executor can report its descendants, but a replaced executor could lie,
-   so this raises the bar without closing the hole. A stronger answer is an
-   approver the agent's account cannot reach: a second device, or a second
-   account.
-2. **Rendezvous layout.** One shared sticky directory is simple and allows
-   the denial of service in §5. Per-person subdirectories created by setup
-   close it, at the cost of setup needing to know every person in advance.
-3. **Headless and detached runs.** They need the owner's executor running
-   while no one is logged in: lingering on Linux, a login agent on macOS
-   that only exists in a login session. Is "the run fails with a clear
-   message when its owner has no executor" acceptable for the first tier?
-4. **What a same-account deployment does.** Home-lab keeps one account. It
-   can use the executor (harmless, and the same code path) or keep today's
-   direct spawn. One code path is easier to keep correct.
-5. **Environment list.** The fixed list in §4 is a first guess and needs
-   checking against what the tools and common toolchains expect.
+Decided on 31 December 2026:
+
+1. **Self-approval is accepted for now.** The per-turn approval key held by
+   the submitting client is the control. The design keeps room for a
+   stronger approver that the agent's account cannot reach, a second device
+   or a second account: an approval is already a separate request carrying
+   its own key, so who may send one can be narrowed later without changing
+   how a turn runs.
+2. **Rendezvous layout by profile.** One shared sticky directory for home
+   lab; one subdirectory per person for high security, created by the
+   one-time enabling step (§5).
+3. **No executor, no run.** A turn whose owner has no executor running
+   fails with a message saying so. Nothing starts an executor on demand in
+   this tier.
+4. **One code path.** A home-lab deployment uses the executor too, with the
+   daemon and the person as the same account. Once E2 to E5 are in, the
+   daemon's own direct spawning is removed rather than kept as a second
+   path.
+5. **The environment list in §4 stands** as a starting point.
+
+Still open:
+
+- **What a second approver looks like** (decision 1): its protocol, and
+  whether high security should require it.
+- **Starting an executor for someone who is not logged in** (decision 3):
+  lingering on Linux, and whatever macOS allows outside a login session.
+  The privileged tier in §10 is the other answer.
+- **The same-account transition** (decision 4): an existing home-lab
+  install has no executor running. Upgrading must either start one for it
+  or say clearly why turns stopped.
 
 ## 12. The high-security profile
 
@@ -269,6 +302,9 @@ it starts and refuses to start if any fails, naming each one:
 
 - It is not root, and no entry in `client_uids` is its own account.
 - `client_uids` is not empty.
+- The rendezvous directory is the per-person layout: it is not writable by
+  any account but its owner, and each listed client has a subdirectory that
+  only that client can write.
 - Auditing is enabled and required, and the account serving the audit
   socket is neither the service account nor any client account.
 - The approval ceiling is not `auto-sensitive`, and `auto` is accepted only
@@ -293,7 +329,8 @@ depend on the wizard having run.
 | E5 | Interactive programs and completion through the executor | E1 |
 | E6 | The executor's own audit record | E1 |
 | E7 | The high-security profile's start-up checks | E3, E4, E6 |
-| E8 | Setup: accounts, services, the rendezvous directory, profiles | E7 |
+| E8 | Setup: accounts, services, the rendezvous directory, profiles, and enabling a person (`adduser`) | E7 |
+| E9 | Remove the daemon's direct spawning, once every deployment uses an executor | E2, E4, E5 |
 
 **Trying E1 by hand.** As the person, with `SERVICE_UID` the account the
 relay will run under:
@@ -315,4 +352,6 @@ command leaves running is ended when the command exits; handing such
 processes on as jobs, as the ambient runner does, is part of E2.
 
 E1 and E2 can merge without changing any existing deployment: with no
-executor configured the ambient runner is used as now.
+executor configured the ambient runner is used as now. That is a transition
+only. Home lab moves to the executor as well, and E9 removes the direct
+path (§11, decision 4).
