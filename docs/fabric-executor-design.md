@@ -1,7 +1,8 @@
 # Per-user executors: design and staged plan
 
 **Status:** proposed. Stage E1 (the executor, its protocol and the relay) is
-being implemented alongside this document; nothing else is built.
+implemented in `crates/xshell-executor` and is not yet used by `xshelld`;
+nothing else is built.
 **Updated:** 31 December 2026
 
 ## 1. Summary
@@ -293,6 +294,25 @@ depend on the wizard having run.
 | E6 | The executor's own audit record | E1 |
 | E7 | The high-security profile's start-up checks | E3, E4, E6 |
 | E8 | Setup: accounts, services, the rendezvous directory, profiles | E7 |
+
+**Trying E1 by hand.** As the person, with `SERVICE_UID` the account the
+relay will run under:
+
+```sh
+xshell-executor serve --socket /tmp/xshell-exec/$(id -u).sock --service-uid SERVICE_UID
+```
+
+As that service account, with `OWNER_UID` the person's:
+
+```sh
+xshell-executor relay --socket /tmp/xshell-exec/OWNER_UID.sock \
+    --expect-uid OWNER_UID --cwd /some/directory 'id -u; pwd'
+```
+
+The command prints the person's uid, not the service account's, and runs in
+a directory the service account may be unable to enter. In E1 whatever a
+command leaves running is ended when the command exits; handing such
+processes on as jobs, as the ambient runner does, is part of E2.
 
 E1 and E2 can merge without changing any existing deployment: with no
 executor configured the ambient runner is used as now.
