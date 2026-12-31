@@ -392,6 +392,7 @@ pub fn audit_compaction(report: &xshell_execution::CompactionReport) -> xshell_a
         },
         tokens_before: report.tokens_before,
         tokens_after: report.tokens_after,
+        agent: None,
     }
 }
 

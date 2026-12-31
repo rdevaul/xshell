@@ -11,15 +11,17 @@ use crate::tools;
 use anyhow::{Context, Result, bail};
 use rustyline::Editor;
 use rustyline::history::DefaultHistory;
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use xshell_adapters::AgentAdapter;
 use xshell_audit::AuditEvent;
 use xshell_core::{ChatMessage, ToolCall};
 use xshell_execution::{
     ApprovalAnswer, ApprovalDecision, ApprovalSource, Approver, CancellationFlag, ExecutionEvent,
-    GateReason, Tool, TurnObserver, TurnPolicy, tool_summary,
+    GateReason, SharedApprover, Tool, TurnObserver, TurnPolicy, tool_summary,
 };
 use xshell_session::{SessionEventKind, SessionSnapshot};
 use xshell_view::{AgentRenderer, RenderOptions, escape_for_prompt, sanitize_terminal_text};
@@ -128,11 +130,16 @@ requested \"{requested}\" was not applied"
                                 reasoning,
                                 finish_reason,
                                 usage: usage.map(Into::into),
+                                agent: agent.clone(),
                             })?;
                         }
                         ExecutionEvent::AutoContinued { reason, prompt } => {
                             print_auto_continue(&reason);
-                            audit.append_execution(AuditEvent::AutoContinued { reason, prompt })?;
+                            audit.append_execution(AuditEvent::AutoContinued {
+                                reason,
+                                prompt,
+                                agent: agent.clone(),
+                            })?;
                         }
                         ExecutionEvent::WaitingForJobs { jobs } => {
                             eprintln!("{}", format_waiting_for_jobs(&jobs));
@@ -237,7 +244,9 @@ client, so it cannot be approved from here. Answer n to deny the call or q to en
                         }
                         ExecutionEvent::HistoryCompacted { report } => {
                             print_compaction(&report);
-                            audit.append_execution(xshell_session::audit_compaction(&report))?;
+                            audit.append_execution(
+                                xshell_session::audit_compaction(&report).with_agent(agent.clone()),
+                            )?;
                         }
                         ExecutionEvent::ProviderRetry {
                             attempt,
@@ -254,6 +263,7 @@ client, so it cannot be approved from here. Answer n to deny the call or q to en
                             audit.append_execution(AuditEvent::CredentialRefreshed {
                                 profile,
                                 reason,
+                                agent: agent.clone(),
                             })?;
                         }
                         ExecutionEvent::SubagentStarted {
@@ -499,33 +509,72 @@ pub(crate) struct LocalObserver<'a> {
     pub(crate) renderer: AgentRenderer,
     pub(crate) cwd: &'a Path,
     pub(crate) cancellation: CancellationFlag,
-    /// Whether the most recent `ToolDecision` approved execution, so the
-    /// read-only policy note is printed only for tools that actually ran.
-    pub(crate) last_approved: bool,
-    /// Whether the most recent tool call went through an approval prompt;
-    /// the automatic-policy note is only printed when it did not.
-    pub(crate) last_prompted: bool,
+    /// Calls approved without a prompt, by scoped id, so the read-only
+    /// policy note is printed only for tools that ran on the policy's say.
+    /// Kept per call: subagents that run at the same time interleave.
+    pub(crate) approved_unprompted: HashSet<String>,
     /// First error raised while rendering or auditing. The engine's observer
     /// interface is infallible, so failures are captured here and surfaced
     /// after the turn returns.
     pub(crate) failure: Option<anyhow::Error>,
-    /// The subagent whose approval `approve` is about to ask for, so the
-    /// prompt can name it.
-    pub(crate) approval_agent: Option<String>,
+    /// Puts the prompts, for the root agent and for subagents that run at
+    /// the same time.
+    pub(crate) approver: Arc<TerminalApprover>,
+}
+
+/// Puts approval prompts to the person at this terminal, one at a time.
+pub(crate) struct TerminalApprover {
+    /// The subagent whose approval is about to be asked for, so the prompt
+    /// can name it.
+    agent: Mutex<Option<String>>,
+    cancellation: CancellationFlag,
+    /// The first error reading an answer; the turn is cancelled with it.
+    failure: Mutex<Option<anyhow::Error>>,
+}
+
+#[async_trait::async_trait]
+impl SharedApprover for TerminalApprover {
+    async fn approve(&self, call: &ToolCall, reason: GateReason) -> ApprovalAnswer {
+        let agent = self
+            .agent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(agent) = agent {
+            print!("{}", agent_tag(Some(&agent)));
+        }
+        let decision = match confirm_tool(call, reason) {
+            Ok(decision) => decision,
+            Err(error) => {
+                let mut failure = self
+                    .failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                failure.get_or_insert(error);
+                self.cancellation.cancel();
+                ApprovalDecision::AbortTurn
+            }
+        };
+        ApprovalAnswer::new(decision, ApprovalSource::new(Approver::Interactive))
+    }
 }
 
 impl<'a> LocalObserver<'a> {
     fn new(audit: &'a mut AuditRuntime, render_options: RenderOptions, cwd: &'a Path) -> Self {
+        let cancellation = CancellationFlag::default();
         Self {
             audit,
             render_options,
             renderer: AgentRenderer::new(render_options),
             cwd,
-            cancellation: CancellationFlag::default(),
-            last_approved: false,
-            last_prompted: false,
+            cancellation: cancellation.clone(),
+            approved_unprompted: HashSet::new(),
             failure: None,
-            approval_agent: None,
+            approver: Arc::new(TerminalApprover {
+                agent: Mutex::new(None),
+                cancellation,
+                failure: Mutex::new(None),
+            }),
         }
     }
 
@@ -544,7 +593,13 @@ impl<'a> LocalObserver<'a> {
             .finish(&mut io::stdout())
             .context("could not render agent response");
         self.record(flush);
-        match (outcome, self.failure) {
+        let prompt_failure = self
+            .approver
+            .failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        match (outcome, self.failure.or(prompt_failure)) {
             (_, Some(error)) => Err(error),
             (Err(error), None) => Err(error),
             (Ok(()), None) => Ok(()),
@@ -610,19 +665,22 @@ impl TurnObserver for LocalObserver<'_> {
                     reasoning,
                     finish_reason,
                     usage: usage.map(Into::into),
+                    agent: agent.clone(),
                 }))
             }
             ExecutionEvent::AutoContinued { reason, prompt } => {
                 print_auto_continue(&reason);
-                self.audit
-                    .append(AuditEvent::AutoContinued { reason, prompt })
+                self.audit.append(AuditEvent::AutoContinued {
+                    reason,
+                    prompt,
+                    agent: agent.clone(),
+                })
             }
             ExecutionEvent::WaitingForJobs { jobs } => {
                 eprintln!("{}", format_waiting_for_jobs(&jobs));
                 Ok(())
             }
             ExecutionEvent::ToolRequested { call } => {
-                self.last_prompted = false;
                 println!(
                     "\n{}",
                     crate::chat::tool_request(&tag, &escape_for_prompt(&tool_summary(&call)))
@@ -635,8 +693,11 @@ impl TurnObserver for LocalObserver<'_> {
             }
             // The prompt itself is issued from `approve`; nothing to echo.
             ExecutionEvent::ApprovalRequested { call, target, .. } => {
-                self.last_prompted = true;
-                self.approval_agent = agent;
+                *self
+                    .approver
+                    .agent
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = agent;
                 print_approval_preview(&call, target.as_deref());
                 Ok(())
             }
@@ -646,7 +707,9 @@ impl TurnObserver for LocalObserver<'_> {
                 basis,
                 approval,
             } => {
-                self.last_approved = decision == ApprovalDecision::Approve;
+                if decision == ApprovalDecision::Approve && approval.is_none() {
+                    self.approved_unprompted.insert(call_id.clone());
+                }
                 self.audit.append(xshell_session::audit_tool_decision(
                     &call_id,
                     approval_decision_name(decision),
@@ -666,8 +729,7 @@ impl TurnObserver for LocalObserver<'_> {
             } => {
                 // Only for tools that are read-only: not run_shell, and not
                 // delegate_task, whose subagent made its own decisions.
-                if self.last_approved
-                    && !self.last_prompted
+                if self.approved_unprompted.remove(&call_id)
                     && Tool::from_name(&name).is_some_and(Tool::is_read_only)
                 {
                     println!(
@@ -692,7 +754,8 @@ impl TurnObserver for LocalObserver<'_> {
             }
             ExecutionEvent::HistoryCompacted { report } => {
                 print_compaction(&report);
-                self.audit.append(xshell_session::audit_compaction(&report))
+                self.audit
+                    .append(xshell_session::audit_compaction(&report).with_agent(agent.clone()))
             }
             ExecutionEvent::ProviderRetry {
                 attempt,
@@ -706,9 +769,13 @@ impl TurnObserver for LocalObserver<'_> {
                 );
                 Ok(())
             }
-            ExecutionEvent::CredentialRefreshed { profile, reason } => self
-                .audit
-                .append(AuditEvent::CredentialRefreshed { profile, reason }),
+            ExecutionEvent::CredentialRefreshed { profile, reason } => {
+                self.audit.append(AuditEvent::CredentialRefreshed {
+                    profile,
+                    reason,
+                    agent: agent.clone(),
+                })
+            }
             ExecutionEvent::SubagentStarted {
                 agent,
                 task,
@@ -748,17 +815,11 @@ impl TurnObserver for LocalObserver<'_> {
     }
 
     async fn approve(&mut self, call: &ToolCall, reason: GateReason) -> ApprovalAnswer {
-        if let Some(agent) = self.approval_agent.take() {
-            print!("{}", agent_tag(Some(&agent)));
-        }
-        let decision = match confirm_tool(call, reason) {
-            Ok(decision) => decision,
-            Err(error) => {
-                self.record(Err(error));
-                ApprovalDecision::AbortTurn
-            }
-        };
-        ApprovalAnswer::new(decision, ApprovalSource::new(Approver::Interactive))
+        self.approver.approve(call, reason).await
+    }
+
+    fn shared_approver(&self) -> Option<Arc<dyn SharedApprover>> {
+        Some(Arc::clone(&self.approver) as Arc<dyn SharedApprover>)
     }
 }
 
@@ -808,15 +869,22 @@ pub(crate) fn turn_policy_for(
     active: &ActiveModel,
     limits: xshell_execution::TurnLimits,
 ) -> TurnPolicy {
-    base.clone().with_limits(limits).with_compaction(
-        &session_default
-            .for_model(xshell_execution::ModelBudget {
-                max_history_bytes: active.max_history_bytes,
-                context_tokens: active.context_tokens,
-                reserve_output_tokens: active.reserve_output_tokens,
-            })
-            .unless_server_compacts(active.anthropic.compacts_on_server()),
-    )
+    // Subagents that run at the same time each need an adapter of their
+    // own, built from the same model as this turn's.
+    let model = active.clone();
+    let factory: xshell_execution::ModelFactory = Arc::new(move || build_adapter(&model, true));
+    base.clone()
+        .with_model_factory(factory)
+        .with_limits(limits)
+        .with_compaction(
+            &session_default
+                .for_model(xshell_execution::ModelBudget {
+                    max_history_bytes: active.max_history_bytes,
+                    context_tokens: active.context_tokens,
+                    reserve_output_tokens: active.reserve_output_tokens,
+                })
+                .unless_server_compacts(active.anthropic.compacts_on_server()),
+        )
 }
 
 /// The model's output hit the provider's token limit; the turn ends there.

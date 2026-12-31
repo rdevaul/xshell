@@ -67,7 +67,11 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 //
 // Version 45 adds `recap` on `SessionDescriptor`. The minimum stays: an
 // older client ignores the field, and an older daemon sends none.
-pub const SESSION_PROTOCOL_VERSION: u32 = 45;
+//
+// Version 46 adds `max_parallel_subagents` on `TurnLimits`. The minimum
+// stays: an older daemon ignores the limit and runs a response's subagents
+// one after another, which no limit forbids.
+pub const SESSION_PROTOCOL_VERSION: u32 = 46;
 /// The protocol that added renaming a session.
 pub const RENAME_PROTOCOL_VERSION: u32 = 44;
 

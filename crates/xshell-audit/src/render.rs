@@ -193,8 +193,17 @@ fn turn_usage(usage: &Value) -> String {
         .join(", ")
 }
 
-/// One line saying what the event records.
+/// One line saying what the event records. A record about a subagent
+/// starts with its name.
 pub fn summary(event: &AuditEvent) -> String {
+    let text = event_summary(event);
+    match event.agent() {
+        Some(agent) => format!("[{}] {text}", one_line(agent, 40)),
+        None => text,
+    }
+}
+
+fn event_summary(event: &AuditEvent) -> String {
     const TEXT: usize = 160;
     match event {
         AuditEvent::SessionStarted {
@@ -270,6 +279,7 @@ pub fn summary(event: &AuditEvent) -> String {
             reasoning,
             finish_reason,
             usage,
+            agent: _,
         } => {
             let mut notes = Vec::new();
             if *partial {
@@ -457,6 +467,7 @@ pub fn summary(event: &AuditEvent) -> String {
             kind,
             tokens_before,
             tokens_after,
+            agent: _,
         } => {
             let mut text = format!(
                 "by {}{}: {messages_before} -> {messages_after} messages, {bytes_before} -> \
@@ -471,7 +482,9 @@ pub fn summary(event: &AuditEvent) -> String {
             }
             text
         }
-        AuditEvent::CredentialRefreshed { profile, reason } => {
+        AuditEvent::CredentialRefreshed {
+            profile, reason, ..
+        } => {
             format!(
                 "profile {} ({})",
                 one_line(profile, 40),
