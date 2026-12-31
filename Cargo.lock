@@ -2170,6 +2170,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "xshell-executor"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "xshell-platform",
+]
+
+[[package]]
 name = "xshell-flow"
 version = "0.2.0"
 dependencies = [
