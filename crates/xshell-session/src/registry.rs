@@ -285,6 +285,7 @@ close one to create another",
             tools: creation.tools,
             shell: creation.shell,
             skills,
+            recap: None,
         };
         // A new session's store is empty, so history from the client may not
         // reference any image yet.
@@ -406,10 +407,13 @@ close one to create another",
         operation_id: &str,
         route: &str,
     ) -> Result<()> {
+        // Work starting is activity: the session is not idle (docs/recap.md).
+        let now = timestamp_ms()?;
         let record = self
             .sessions
-            .get(session_id)
+            .get_mut(session_id)
             .with_context(|| format!("unknown session {session_id:?}"))?;
+        record.snapshot.descriptor.last_active_at_unix_ms = now;
         if record.snapshot.descriptor.persistence != PersistenceMode::Durable {
             return Ok(());
         }
@@ -477,6 +481,73 @@ close one to create another",
             let descriptor = descriptor_with_status(record);
             registry.in_flight.remove(session_id);
             Ok(descriptor)
+        })
+    }
+
+    /// Rename the session `session_id`, which `client_id` must be attached
+    /// to. Names stay unique on the host.
+    pub fn rename(
+        &mut self,
+        client_id: &str,
+        session_id: &str,
+        name: String,
+    ) -> Result<SessionDescriptor> {
+        validate_name(&name)?;
+        let record = self
+            .sessions
+            .get(session_id)
+            .with_context(|| format!("unknown session {session_id:?}"))?;
+        if !record.attachments.contains(client_id) {
+            bail!(
+                "client is not attached to session {:?}",
+                record.snapshot.descriptor.name
+            );
+        }
+        if self
+            .sessions
+            .iter()
+            .any(|(id, record)| id != session_id && record.snapshot.descriptor.name == name)
+        {
+            bail!("a session named {name:?} already exists on this host");
+        }
+        self.commit(session_id, |registry| {
+            let record = registry
+                .sessions
+                .get_mut(session_id)
+                .expect("checked above");
+            record.snapshot.descriptor.name = name;
+            Ok(descriptor_with_status(record))
+        })
+    }
+
+    /// Every session, for the recap worker to judge: its id, model,
+    /// history, last activity and last recap.
+    pub fn recap_candidates(&self) -> Vec<crate::recap::Candidate> {
+        self.sessions
+            .iter()
+            .map(|(id, record)| crate::recap::Candidate {
+                session_id: id.clone(),
+                model: record.snapshot.descriptor.model.clone(),
+                history: record.snapshot.history.clone(),
+                last_active_ms: record.snapshot.descriptor.last_active_at_unix_ms,
+                recap: record.snapshot.descriptor.recap.clone(),
+                descriptor: record.snapshot.descriptor.clone(),
+            })
+            .collect()
+    }
+
+    /// Keep `recap` with the session. Not activity: the idle time stands.
+    pub fn set_recap(&mut self, session_id: &str, recap: crate::SessionRecap) -> Result<()> {
+        if !self.sessions.contains_key(session_id) {
+            bail!("unknown session {session_id:?}");
+        }
+        self.commit(session_id, |registry| {
+            let record = registry
+                .sessions
+                .get_mut(session_id)
+                .expect("checked above");
+            record.snapshot.descriptor.recap = Some(recap);
+            Ok(())
         })
     }
 
@@ -807,6 +878,7 @@ mod tests {
             max_images: None,
             anthropic: Default::default(),
             openai: Default::default(),
+            think: None,
             subagents: None,
         }
     }
@@ -870,6 +942,51 @@ mod tests {
             .unwrap();
         registry.detach("client", &ephemeral.descriptor.id).unwrap();
         assert_eq!(registry.list().len(), 1);
+    }
+
+    #[test]
+    fn an_attached_client_renames_a_session_to_a_free_name() {
+        let temp = TempDir::new().unwrap();
+        let mut registry = SessionRegistry::load(
+            temp.path().into(),
+            "host".into(),
+            "local".into(),
+            "rich".into(),
+        )
+        .unwrap();
+        let make = |registry: &mut SessionRegistry, name: &str| {
+            registry
+                .create(
+                    "client",
+                    creation(
+                        name,
+                        temp.path(),
+                        PersistenceMode::Durable,
+                        Visibility::Fabric,
+                        Vec::new(),
+                    ),
+                )
+                .unwrap()
+                .descriptor
+                .id
+        };
+        let first = make(&mut registry, "chat-1");
+        make(&mut registry, "bees");
+        let renamed = registry.rename("client", &first, "wasps".into()).unwrap();
+        assert_eq!(renamed.name, "wasps");
+        assert_eq!(registry.snapshot("wasps").unwrap().descriptor.id, first);
+        // Taken, invalid, or not attached: refused, and nothing changes.
+        assert!(registry.rename("client", &first, "bees".into()).is_err());
+        assert!(
+            registry
+                .rename("client", &first, "no spaces".into())
+                .is_err()
+        );
+        assert!(registry.rename("someone", &first, "moths".into()).is_err());
+        assert!(registry.snapshot("wasps").is_ok());
+        // A durable session keeps its new name across a restart.
+        let reloaded = load(temp.path()).unwrap();
+        assert!(reloaded.snapshot("wasps").is_ok());
     }
 
     #[test]

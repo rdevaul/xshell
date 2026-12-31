@@ -123,13 +123,24 @@ impl PtyStreamClient {
     }
 
     pub fn relay(&mut self, escape_prefix: u8) -> Result<DuplexPtyOutcome> {
+        self.relay_inset(escape_prefix, xshell_pty::Inset::default())
+    }
+
+    /// As [`Self::relay`], with the output set in by `inset` (the chat
+    /// screen's margins).
+    pub fn relay_inset(
+        &mut self,
+        escape_prefix: u8,
+        inset: xshell_pty::Inset,
+    ) -> Result<DuplexPtyOutcome> {
         let transport_fd = self.reader.as_raw_fd();
         let reader = &mut self.reader;
         let writer = &mut self.writer;
         let cursor = &mut self.cursor;
-        xshell_pty::relay_duplex(
+        xshell_pty::relay_duplex_inset(
             transport_fd,
             escape_prefix,
+            inset,
             |command| match command {
                 DuplexPtyCommand::Input(bytes) => {
                     write_client_frame(writer, &ClientPtyFrame::Input(bytes))

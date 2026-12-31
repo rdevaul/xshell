@@ -220,6 +220,12 @@ fn render_events<'a>(
                     }
                     // Routine, and nothing the conversation shows.
                     ExecutionEvent::CredentialRefreshed { .. } => {}
+                    // A message sent while the turn ran, shown as an input.
+                    ExecutionEvent::Steered { message } => {
+                        renderer.finish(&mut output)?;
+                        renderer = AgentRenderer::new(render_options);
+                        writeln!(output, "› {}", sanitize_terminal_text(message).trim_end())?;
+                    }
                     ExecutionEvent::ProviderRetry {
                         attempt,
                         limit,

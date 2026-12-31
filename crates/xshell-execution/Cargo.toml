@@ -19,6 +19,7 @@ sha2.workspace = true
 shell-words = "1.1"
 thiserror.workspace = true
 tokio.workspace = true
+futures-util.workspace = true
 xshell-adapters = { path = "../xshell-adapters" }
 xshell-core = { path = "../xshell-core" }
 xshell-platform = { path = "../xshell-platform" }

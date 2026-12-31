@@ -83,6 +83,11 @@ ack_timeout_ms = 5000
 # [agent]
 # limits = "default"
 #
+# A message typed while a turn runs: "steer" (the default) hands it to the
+# running turn at its next step when the model takes that, "queue" sends it
+# as the next turn (docs/steering.md).
+# during_turn = "steer"
+#
 # [agent.limit_profiles.relaxed]
 # wall_time = "12h"
 #
@@ -111,8 +116,9 @@ max_history_bytes = 32768
 # The model's context window in tokens. When set, the enforced budget is
 # additionally capped by what this window can actually hold, so a
 # max_history_bytes that is too large for the model cannot overflow it. Set
-# this to match the server (llama.cpp: -c / --ctx-size; vLLM: --max-model-len;
-# Ollama: num_ctx).
+# this to match the server (llama.cpp: -c / --ctx-size; vLLM: --max-model-len).
+# Ollama runs the model with it: xshell sends it as num_ctx, since Ollama's
+# own default (often 4K) cuts longer prompts without saying so.
 # context_tokens = 32768
 # Tokens held back for the model's own reply when context_tokens is set.
 # Default 1024.
@@ -129,6 +135,17 @@ max_history_bytes = 32768
 # misses the prompt cache from that point and can invalidate replayed thinking
 # (docs/anthropic-provider.md).
 # max_images = 4
+# How hard the model thinks: "off", "low", "medium", "high" or "xhigh".
+# Sent to Ollama as `think` (false for off, true otherwise); to another
+# OpenAI-compatible server (vLLM, SGLang, LM Studio) as
+# `chat_template_kwargs.enable_thinking` plus `reasoning_effort` = the level;
+# to api.openai.com as `reasoning_effort` (Responses: `reasoning.effort`);
+# and to Anthropic as adaptive thinking at `output_config.effort` = the
+# level. Off sends no effort. A profile's own `effort` wins over the level's
+# for the effort. `//think LEVEL` changes it for a session. Unset: nothing is
+# sent and the model's default applies. The welcome screen writes "high" for
+# a model the server says can think. See docs/thinking.md.
+# think = "high"
 
 [models.openrouter-free]
 provider = "openai"
@@ -153,6 +170,8 @@ api_key_env = "OPENAI_API_KEY"
 # How much a reasoning model reasons, sent as `reasoning_effort`. The values
 # a model takes are the endpoint's ("low", "medium", "high" and so on).
 # effort = "medium"
+# Or `think`, the same setting on every provider (see local-qwen above).
+# think = "medium"
 
 # An OpenAI reasoning model through the Responses API. Chat Completions (the
 # default, `api = "chat"`) does not return the model's reasoning, so every
