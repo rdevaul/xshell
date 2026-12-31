@@ -44,8 +44,9 @@ pub use model::{
     STEER_PROTOCOL_VERSION, SUBAGENT_MODELS_PROTOCOL_VERSION, SensitivityAction, SensitivityClass,
     SessionActivity, SessionConfig, SessionCreation, SessionDescriptor, SessionEvent,
     SessionEventKind, SessionRecap, SessionSkill, SessionSnapshot, SessionStatus, SessionTools,
-    ShellCompletionCandidate, ShellCompletionResult, SubagentBindings, TurnAuditRef,
-    TurnFailureReason, TurnInput, ViewResource, Visibility, negotiate_protocol, speaks_protocol,
+    ShellCompletionCandidate, ShellCompletionResult, SubagentBindings, THINK_PROTOCOL_VERSION,
+    TurnAuditRef, TurnFailureReason, TurnInput, ViewResource, Visibility, negotiate_protocol,
+    speaks_protocol,
 };
 pub use protocol::{ClientRequest, MAX_UPLOAD_IMAGE_BYTES, ServerResponse};
 pub use pty::{PtyAudit, PtyClaim, PtyCoordinator, PtyReadResult};

@@ -76,7 +76,13 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 // Version 47 adds `max_parallel_subagents` on `TurnLimits`. The minimum
 // stays: an older daemon ignores the limit and runs a response's subagents
 // one after another, which no limit forbids.
-pub const SESSION_PROTOCOL_VERSION: u32 = 47;
+//
+// Version 48 adds `think` on `ModelBinding` (docs/thinking.md). The minimum
+// stays: a client does not send a binding with a think level to an older
+// daemon, which would run the model at its default thinking.
+pub const SESSION_PROTOCOL_VERSION: u32 = 48;
+/// The session protocol that added [`ModelBinding::think`].
+pub const THINK_PROTOCOL_VERSION: u32 = 48;
 /// The protocol that added steering a running turn.
 pub const STEER_PROTOCOL_VERSION: u32 = 46;
 /// The protocol that added renaming a session.
@@ -632,6 +638,10 @@ pub struct ModelBinding {
         skip_serializing_if = "xshell_core::OpenAiSettings::is_default"
     )]
     pub openai: xshell_core::OpenAiSettings,
+    /// How hard the model thinks, from the profile's `think` or `//think`.
+    /// Absent: nothing is sent for it, and the model's default applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub think: Option<xshell_core::ThinkLevel>,
     /// The models the session's `delegate_task` subagents run on. Absent,
     /// they run on this model. The daemon checks each binding's credential
     /// route as it does this one's, so a subagent's model is chosen by the
@@ -679,7 +689,8 @@ impl ModelBinding {
     /// its subagents' bindings included, or `None` when every protocol this
     /// build speaks carries all of it.
     pub fn since_protocol(&self) -> Option<u32> {
-        let own = (!self.openai.is_default()).then_some(OPENAI_SETTINGS_PROTOCOL_VERSION);
+        let openai = (!self.openai.is_default()).then_some(OPENAI_SETTINGS_PROTOCOL_VERSION);
+        let own = openai.max(self.think.map(|_| THINK_PROTOCOL_VERSION));
         let subagents = self.subagents.as_ref().map(|subagents| {
             subagents
                 .bindings()
@@ -1075,6 +1086,7 @@ mod tests {
             max_images: None,
             anthropic: Default::default(),
             openai: Default::default(),
+            think: None,
             subagents: None,
         }
     }

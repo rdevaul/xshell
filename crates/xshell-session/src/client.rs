@@ -1038,7 +1038,7 @@ fn check_label(what: &str, value: &str) -> Result<()> {
 /// Refuse a request that needs session protocol `needed` when the daemon
 /// agreed to `agreed`. Sending it would get an error at best; at worst an
 /// older daemon would read the part it knows and ignore the rest.
-fn check_request_protocol(needed: u32, agreed: u32, host_alias: &str) -> Result<()> {
+pub(crate) fn check_request_protocol(needed: u32, agreed: u32, host_alias: &str) -> Result<()> {
     if needed > agreed {
         bail!(
             "this needs session protocol {needed}, but xshelld on {host_alias} speaks {agreed}; \

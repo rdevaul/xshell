@@ -25,6 +25,8 @@ pub enum ControlCommand {
     Audit(Vec<String>),
     Tools,
     Model(Vec<String>),
+    /// Show or set how hard the model thinks (`//think [LEVEL]`).
+    Think(Vec<String>),
     Limits(Vec<String>),
     Agent(Vec<String>),
     View(String),
@@ -92,6 +94,7 @@ fn parse_control(input: &str) -> ControlCommand {
         "model" => ControlCommand::Model(args),
         // //models is //model list.
         "models" if args.is_empty() => ControlCommand::Model(vec!["list".into()]),
+        "think" => ControlCommand::Think(args),
         "limits" => ControlCommand::Limits(args),
         "agent" => ControlCommand::Agent(args),
         "connect" => ControlCommand::Connect(args),
@@ -583,6 +586,71 @@ pub enum AgentEvent {
     TextDelta(String),
 }
 
+/// How hard the model thinks: one setting (`think` on a model profile,
+/// `//think` in a session) that each provider's adapter maps to its own
+/// control (docs/thinking.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkLevel {
+    Off,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+}
+
+impl ThinkLevel {
+    /// Every level, from least to most.
+    pub const ALL: [Self; 5] = [Self::Off, Self::Low, Self::Medium, Self::High, Self::Xhigh];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+        }
+    }
+
+    /// Whether the model is asked to think at all.
+    pub fn is_on(self) -> bool {
+        self != Self::Off
+    }
+
+    /// The level as an effort word ("low" to "xhigh"), or `None` for off.
+    pub fn effort(self) -> Option<&'static str> {
+        self.is_on().then(|| self.as_str())
+    }
+
+    /// The level named `text`, or why it is not one.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|level| level.as_str() == text)
+            .ok_or_else(|| {
+                format!(
+                    "think must be one of {}, not {text:?}",
+                    Self::ALL.map(Self::as_str).join(", ")
+                )
+            })
+    }
+}
+
+impl fmt::Display for ThinkLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ThinkLevel {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::parse(text)
+    }
+}
+
 /// Settings only the Anthropic provider reads. They travel with a model
 /// binding, so the daemon sends what the client's profile chose. Every field
 /// is optional; the adapter applies its own default for one left unset.
@@ -635,6 +703,27 @@ pub struct AnthropicSettings {
 impl AnthropicSettings {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// These settings with a thinking level applied: off requests no
+    /// thinking; a level requests adaptive thinking, at that effort unless
+    /// `effort` is set, which wins. `None` changes nothing.
+    pub fn with_think(&self, think: Option<ThinkLevel>) -> Self {
+        let mut settings = self.clone();
+        match think {
+            None => {}
+            Some(ThinkLevel::Off) => {
+                settings.thinking = None;
+                settings.thinking_display = None;
+            }
+            Some(level) => {
+                settings.thinking = Some("adaptive".into());
+                if settings.effort.is_none() {
+                    settings.effort = level.effort().map(str::to_owned);
+                }
+            }
+        }
+        settings
     }
 
     /// Whether the provider compacts the conversation on the server, in
@@ -1124,6 +1213,52 @@ mod tests {
             classify_input("//model openrouter-free"),
             InputRoute::Control(ControlCommand::Model(vec!["openrouter-free".into()]))
         );
+    }
+
+    #[test]
+    fn parses_think_control_command_and_levels() {
+        assert_eq!(
+            classify_input("//think"),
+            InputRoute::Control(ControlCommand::Think(Vec::new()))
+        );
+        assert_eq!(
+            classify_input("//think high"),
+            InputRoute::Control(ControlCommand::Think(vec!["high".into()]))
+        );
+        for level in ThinkLevel::ALL {
+            assert_eq!(ThinkLevel::parse(level.as_str()), Ok(level));
+            let toml = serde_json::to_string(&level).unwrap();
+            assert_eq!(toml, format!("\"{level}\""));
+        }
+        assert_eq!(ThinkLevel::Off.effort(), None);
+        assert_eq!(ThinkLevel::Xhigh.effort(), Some("xhigh"));
+        let error = ThinkLevel::parse("max").unwrap_err();
+        assert!(error.contains("off, low, medium, high, xhigh"), "{error}");
+        assert!(ThinkLevel::parse("High").is_err());
+    }
+
+    #[test]
+    fn a_think_level_maps_onto_anthropic_thinking_and_effort() {
+        let plain = AnthropicSettings::default();
+        assert_eq!(plain.with_think(None), plain);
+        let high = plain.with_think(Some(ThinkLevel::High));
+        assert_eq!(high.thinking.as_deref(), Some("adaptive"));
+        assert_eq!(high.effort.as_deref(), Some("high"));
+        // An explicit effort wins over the level's.
+        let explicit = AnthropicSettings {
+            effort: Some("max".into()),
+            thinking: Some("adaptive".into()),
+            thinking_display: Some("summarized".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            explicit.with_think(Some(ThinkLevel::Low)).effort.as_deref(),
+            Some("max")
+        );
+        // Off requests no thinking, and no display for it.
+        let off = explicit.with_think(Some(ThinkLevel::Off));
+        assert_eq!((off.thinking, off.thinking_display), (None, None));
+        assert_eq!(off.effort.as_deref(), Some("max"));
     }
 
     #[test]

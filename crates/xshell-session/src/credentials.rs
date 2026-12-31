@@ -392,6 +392,7 @@ mod tests {
             max_images: None,
             anthropic: Default::default(),
             openai: Default::default(),
+            think: None,
             subagents: None,
         }
     }

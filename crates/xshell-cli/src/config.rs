@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xshell_adapters::AnthropicOptions;
 use xshell_audit::AuditConfig;
-use xshell_core::{AnthropicSettings, OpenAiSettings};
+use xshell_core::{AnthropicSettings, OpenAiSettings, ThinkLevel};
 use xshell_execution::ApprovalPolicy;
 use xshell_execution::{
     CommandCredential, CredentialCommandSpec, LimitSettings, Policy, PolicyConfig, TurnLimits,
@@ -93,6 +93,11 @@ pub struct ModelProfile {
     /// only when set.
     #[serde(default)]
     pub effort: Option<String>,
+    /// How hard the model thinks: "off", "low", "medium", "high" or
+    /// "xhigh", mapped to each provider's own control (docs/thinking.md).
+    /// `//think` changes it for a session. Unset: the model's default.
+    #[serde(default)]
+    pub think: Option<ThinkLevel>,
     /// OpenAI only: "chat" for Chat Completions (the default) or
     /// "responses" for the Responses API, which carries a reasoning model's
     /// reasoning from one tool step to the next.
@@ -201,7 +206,11 @@ impl ModelProfile {
             bail!("api and reasoning_summary apply only to provider = \"openai\"");
         }
         if self.provider == Provider::Anthropic {
-            AnthropicOptions::from_settings(&settings).map_err(anyhow::Error::msg)?;
+            if self.think.is_some() && self.thinking.is_some() {
+                bail!("set either think or thinking, not both: think chooses the thinking");
+            }
+            AnthropicOptions::from_settings(&settings.with_think(self.think))
+                .map_err(anyhow::Error::msg)?;
         } else {
             let mut others = settings;
             if self.provider == Provider::Openai {
@@ -348,6 +357,7 @@ impl ActiveModel {
             max_images: self.max_images,
             anthropic: self.anthropic.clone(),
             openai: self.openai.clone(),
+            think: self.think,
             subagents: None,
         }
     }
@@ -379,6 +389,7 @@ impl ActiveModel {
             max_images: binding.max_images,
             anthropic: binding.anthropic,
             openai: binding.openai,
+            think: binding.think,
             origin_host_id: None,
         })
     }
@@ -415,6 +426,9 @@ pub struct ActiveModel {
     pub anthropic: AnthropicSettings,
     /// Settings for the OpenAI provider; empty for the others.
     pub openai: OpenAiSettings,
+    /// How hard the model thinks: the profile's `think`, or what `//think`
+    /// chose for this session.
+    pub think: Option<ThinkLevel>,
     /// The host whose session supplied this binding, or `None` when it came
     /// from this client's own configuration and command line. A binding a
     /// host supplied is that host's to use: it is never sent to another
@@ -539,6 +553,7 @@ impl XshellConfig {
                 .filter(|profile| profile.provider == provider)
                 .map(ModelProfile::openai_settings)
                 .unwrap_or_default(),
+            think: selected.and_then(|profile| profile.think),
             origin_host_id: None,
         })
     }
@@ -568,6 +583,7 @@ impl XshellConfig {
             max_images: profile.max_images,
             anthropic: profile.anthropic_settings(),
             openai: profile.openai_settings(),
+            think: profile.think,
             origin_host_id: None,
         })
     }
@@ -1205,6 +1221,67 @@ api_key_env = "OPENROUTER_API_KEY"
     }
 
     #[test]
+    fn a_profile_takes_a_think_level_that_travels_with_the_binding() {
+        let config = parse(
+            r#"
+            [models.local]
+            provider = "ollama"
+            model = "qwen3"
+            think = "high"
+            [models.claude]
+            provider = "anthropic"
+            model = "claude-opus-5-5"
+            effort = "high"
+            think = "off"
+            thinking_display = "summarized"
+            [models.plain]
+            provider = "openai"
+            model = "gpt"
+            "#,
+        );
+        for (name, profile) in &config.models {
+            profile.validate(name).unwrap();
+        }
+        let local = config.resolve_profile("local").unwrap();
+        assert_eq!(local.think, Some(ThinkLevel::High));
+        let binding = local.to_session_binding();
+        assert_eq!(binding.think, Some(ThinkLevel::High));
+        assert_eq!(
+            ActiveModel::from_session_binding(binding).unwrap().think,
+            Some(ThinkLevel::High)
+        );
+        assert_eq!(config.resolve_profile("plain").unwrap().think, None);
+        let startup = config
+            .resolve_startup(
+                Some("local"),
+                ModelOverrides {
+                    provider: None,
+                    model: None,
+                    base_url: None,
+                    api_key_env: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(startup.think, Some(ThinkLevel::High));
+
+        // An unknown level is refused when the file is read, naming the
+        // levels.
+        let error = toml::from_str::<XshellConfig>(
+            "[models.m]\nprovider = \"ollama\"\nmodel = \"x\"\nthink = \"max\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("unknown variant `max`"), "{error}");
+        assert!(error.contains("xhigh"), "{error}");
+        // On Anthropic, think chooses the thinking, so not both.
+        let both = parse(
+            "[models.m]\nprovider = \"anthropic\"\nmodel = \"x\"\nthink = \"high\"\nthinking = \"omit\"\n",
+        );
+        let error = both.models["m"].validate("m").unwrap_err().to_string();
+        assert!(error.contains("either think or thinking"), "{error}");
+    }
+
+    #[test]
     fn an_openai_profile_takes_an_output_limit() {
         let config = parse(
             r#"
@@ -1558,6 +1635,7 @@ model = "m"
             max_images: None,
             anthropic: Default::default(),
             openai: Default::default(),
+            think: None,
             origin_host_id: Some(host.into()),
         }
     }

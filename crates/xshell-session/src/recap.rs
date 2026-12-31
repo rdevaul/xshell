@@ -247,6 +247,19 @@ fn binding_for(
     }
 }
 
+/// `binding` for a recap request: with thinking off, as a two-line answer
+/// needs no reasoning, and everything else as the session's turns send it,
+/// so the server's prefix cache still serves the conversation. Anthropic
+/// is left as it is: there a change of thinking settings invalidates the
+/// cached messages, which would cost more than the thinking saves.
+fn without_thinking(binding: &ModelBinding) -> ModelBinding {
+    let mut binding = binding.clone();
+    if binding.provider != "anthropic" {
+        binding.think = Some(xshell_core::ThinkLevel::Off);
+    }
+    binding
+}
+
 /// Ask `binding`'s model for a recap of `history` (and `progress`, the
 /// running turn's work so far). The conversation is sent as its turns sent
 /// it, with `tools`, so a prefix cache serves it; if the model calls a tool
@@ -258,7 +271,7 @@ fn ask(
     progress: &[ChatMessage],
     tools: Vec<xshell_core::ToolDefinition>,
 ) -> Result<String> {
-    let config = crate::execution::adapter_config(binding, routes);
+    let config = crate::execution::adapter_config(&without_thinking(binding), routes);
     let mut adapter = xshell_execution::build_adapter(&config)?;
     let mut messages = history.to_vec();
     if messages
@@ -421,6 +434,53 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recap_is_asked_for_with_thinking_off() {
+        let session = ModelBinding {
+            profile_name: Some("local".into()),
+            provider: "openai".into(),
+            model: "qwen".into(),
+            base_url: "http://127.0.0.1:8000/v1".into(),
+            api_key_env: None,
+            api_key_command: false,
+            max_history_bytes: None,
+            context_tokens: Some(32768),
+            reserve_output_tokens: None,
+            vision: true,
+            max_images: None,
+            anthropic: Default::default(),
+            openai: Default::default(),
+            think: Some(xshell_core::ThinkLevel::High),
+            subagents: None,
+        };
+        let recap = without_thinking(&session);
+        assert_eq!(recap.think, Some(xshell_core::ThinkLevel::Off));
+        // Nothing else changes, so the prefix cache still hits.
+        assert_eq!(
+            ModelBinding {
+                think: session.think,
+                ..recap.clone()
+            },
+            session
+        );
+        let config = crate::execution::adapter_config(&recap, &CredentialRoutes::default());
+        assert_eq!(config.think, Some(xshell_core::ThinkLevel::Off));
+        // Unset becomes off too: the model's default may be to think.
+        let unset = ModelBinding {
+            think: None,
+            ..session.clone()
+        };
+        assert_eq!(
+            without_thinking(&unset).think,
+            Some(xshell_core::ThinkLevel::Off)
+        );
+        let anthropic = ModelBinding {
+            provider: "anthropic".into(),
+            ..session
+        };
+        assert_eq!(without_thinking(&anthropic), anthropic);
+    }
 
     #[test]
     fn answers_become_recaps() {

@@ -392,6 +392,9 @@ pub struct AdapterConfig {
     pub anthropic: xshell_core::AnthropicSettings,
     /// Settings for the OpenAI provider; ignored by the others.
     pub openai: xshell_core::OpenAiSettings,
+    /// How hard the model thinks, mapped by each provider to its own
+    /// control. `None` sends nothing for it.
+    pub think: Option<xshell_core::ThinkLevel>,
 }
 
 /// A one-way "stop" signal shared between a running turn and whoever may
@@ -502,7 +505,8 @@ pub fn build_adapter(config: &AdapterConfig) -> Result<Box<dyn AgentAdapter>> {
                 OllamaAdapter::new(&config.base_url, &config.model)
                     .with_vision(config.vision)
                     .with_max_images(config.max_images)
-                    .with_context_tokens(config.context_tokens),
+                    .with_context_tokens(config.context_tokens)
+                    .with_think(config.think),
             )
         }
         "openai" => {
@@ -523,7 +527,8 @@ pub fn build_adapter(config: &AdapterConfig) -> Result<Box<dyn AgentAdapter>> {
                 .with_max_images(config.max_images)
                 .with_max_output_tokens(config.anthropic.max_output_tokens)
                 .with_reasoning_effort(config.openai.effort.clone())
-                .with_reasoning_summary(config.openai.reasoning_summary.clone());
+                .with_reasoning_summary(config.openai.reasoning_summary.clone())
+                .with_think(config.think);
                 Box::new(match command {
                     Some(command) => adapter.with_credential_source(command),
                     None => adapter,
@@ -537,7 +542,8 @@ pub fn build_adapter(config: &AdapterConfig) -> Result<Box<dyn AgentAdapter>> {
                 .with_vision(config.vision)
                 .with_max_images(config.max_images)
                 .with_max_output_tokens(config.anthropic.max_output_tokens)
-                .with_reasoning_effort(config.openai.effort.clone());
+                .with_reasoning_effort(config.openai.effort.clone())
+                .with_think(config.think);
                 Box::new(match command {
                     Some(command) => adapter.with_credential_source(command),
                     None => adapter,
@@ -545,8 +551,9 @@ pub fn build_adapter(config: &AdapterConfig) -> Result<Box<dyn AgentAdapter>> {
             }
         }
         "anthropic" => {
-            let options = AnthropicOptions::from_settings(&config.anthropic)
-                .map_err(|error| anyhow::anyhow!("invalid Anthropic settings: {error}"))?;
+            let options =
+                AnthropicOptions::from_settings(&config.anthropic.with_think(config.think))
+                    .map_err(|error| anyhow::anyhow!("invalid Anthropic settings: {error}"))?;
             if sends_credential {
                 xshell_adapters::check_credential_endpoint(&config.base_url)?;
             }
@@ -2637,6 +2644,7 @@ mod tests {
                 api: api.map(str::to_owned),
                 ..Default::default()
             },
+            think: None,
         };
         let served_by = |api| build_adapter(&config(api)).unwrap().descriptor().id;
         assert_eq!(served_by(None), "openai-compatible");

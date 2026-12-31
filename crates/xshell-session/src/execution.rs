@@ -1648,6 +1648,7 @@ pub(crate) fn adapter_config(model: &ModelBinding, routes: &CredentialRoutes) ->
         context_tokens: model.context_tokens,
         anthropic: model.anthropic.clone(),
         openai: model.openai.clone(),
+        think: model.think,
     }
 }
 

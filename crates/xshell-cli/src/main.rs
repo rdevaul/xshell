@@ -1126,6 +1126,16 @@ async fn run() -> Result<()> {
                     eprintln!("xshell: {}", crate::util::shown(&error));
                 }
             }
+            InputRoute::Control(ControlCommand::Think(think_args)) => {
+                if let Err(error) = crate::model::handle_think_command(
+                    think_args,
+                    &mut active_model,
+                    &mut agent,
+                    sessions.enabled(),
+                ) {
+                    eprintln!("xshell: {}", crate::util::shown(&error));
+                }
+            }
             InputRoute::Control(ControlCommand::Limits(limits_args)) => {
                 match limits_args.as_slice() {
                     [] => {}

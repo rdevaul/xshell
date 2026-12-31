@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 const COMMANDS: &[&str] = &[
     "agent", "attach", "audit", "close", "connect", "detach", "exit", "help", "history", "limits",
     "model", "models", "name", "new", "quit", "resume", "session", "sessions", "status", "stop",
-    "switch", "tools", "view",
+    "switch", "think", "tools", "view",
 ];
 
 /// Edits (insert, delete, replace, swap two neighbours) from `a` to `b`.

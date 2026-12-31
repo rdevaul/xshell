@@ -74,6 +74,8 @@ control commands:
   //model           show the active model profile
   //model list      list configured model profiles (also //models)
   //model NAME      switch profiles and start a fresh conversation
+  //think           show how hard the model thinks and what that is sent as
+  //think LEVEL     off, low, medium, high or xhigh, from the next turn
   //limits          show the turn limits that apply and the known profiles
   //limits NAME     use the named limit profile for following turns
   //attach PATH     attach an image on the session host to your next message
@@ -111,6 +113,7 @@ control commands:
             eprintln!("xshell: unknown control command //{name}; try //help")
         }
         ControlCommand::Model(_) => unreachable!("model is handled by the REPL"),
+        ControlCommand::Think(_) => unreachable!("think is handled by the REPL"),
         ControlCommand::Limits(_) => unreachable!("limits is handled by the REPL"),
         ControlCommand::View(_) => unreachable!("view is handled by the REPL"),
         ControlCommand::Attach(_) => unreachable!("attach is handled by the REPL"),

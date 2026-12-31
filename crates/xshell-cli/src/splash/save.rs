@@ -94,7 +94,15 @@ pub fn settings(kind: ServerKind, info: &ModelInfo) -> Settings {
         lines.push(format!("# Images, from {}.", vision.source));
         lines.push(format!("vision = {}", vision.value));
     }
-    if kind.provider() == "openai"
+    if let Some(thinking) = info.thinking.as_ref().filter(|thinking| thinking.value) {
+        // Most people run local models, which do better thinking hard. The
+        // level also sets the reasoning effort, so no effort is written.
+        lines.push(format!(
+            "# The model can think, from {}. //think changes it per session.",
+            thinking.source
+        ));
+        lines.push("think = \"high\"".into());
+    } else if kind.provider() == "openai"
         && let Some(effort) = info.effort.as_ref().filter(|effort| effort.value)
     {
         lines.push(format!(
@@ -585,6 +593,65 @@ mod tests {
         assert!(text.contains("context_tokens = 32768"));
         assert!(text.contains("reserve_output_tokens = 4096"));
         assert!(!text.contains("max_output_tokens"));
+    }
+
+    #[test]
+    fn a_model_that_can_think_is_set_to_think_hard() {
+        let thinking = |value| ModelInfo {
+            thinking: Some(Reported {
+                value,
+                source: "Ollama /api/show capabilities",
+            }),
+            ..info()
+        };
+        let text = settings(ServerKind::Ollama, &thinking(true))
+            .lines
+            .join("\n");
+        assert!(text.contains("think = \"high\""), "{text}");
+        for unthinking in [thinking(false), info()] {
+            let text = settings(ServerKind::Ollama, &unthinking).lines.join("\n");
+            assert!(!text.contains("think"), "{text}");
+        }
+        // The level sets the effort too, so none is written beside it.
+        let router = ModelInfo {
+            effort: Some(Reported {
+                value: true,
+                source: "OpenRouter /models",
+            }),
+            ..thinking(true)
+        };
+        let text = settings(ServerKind::OpenRouter, &router).lines.join("\n");
+        assert!(
+            text.contains("think = \"high\"") && !text.contains("effort ="),
+            "{text}"
+        );
+        let effort_only = ModelInfo {
+            thinking: None,
+            ..router
+        };
+        let text = settings(ServerKind::OpenRouter, &effort_only)
+            .lines
+            .join("\n");
+        assert!(
+            text.contains("effort = \"medium\"") && !text.contains("think"),
+            "{text}"
+        );
+        // What is written loads.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        save(
+            &path,
+            &server(ServerKind::Ollama, "http://gpu-box:11434"),
+            "qwen3:8b",
+            None,
+            &settings(ServerKind::Ollama, &thinking(true)),
+        )
+        .unwrap();
+        let (config, _) = XshellConfig::load(Some(&path)).unwrap();
+        assert_eq!(
+            config.models["gpu-box"].think,
+            Some(xshell_core::ThinkLevel::High)
+        );
     }
 
     #[test]

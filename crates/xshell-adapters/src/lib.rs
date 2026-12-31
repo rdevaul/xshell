@@ -85,7 +85,7 @@ loopback address",
 
 /// Whether `base_url` is OpenAI's own API, as opposed to another server
 /// that speaks the same protocol.
-pub(crate) fn is_openai_host(base_url: &str) -> bool {
+pub fn is_openai_host(base_url: &str) -> bool {
     reqwest::Url::parse(base_url)
         .ok()
         .and_then(|url| {

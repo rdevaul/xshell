@@ -382,6 +382,7 @@ mod tests {
             max_images: None,
             anthropic: Default::default(),
             openai: Default::default(),
+            think: None,
             subagents,
         };
         let update = |subagents| ClientRequest::Update {
@@ -436,6 +437,34 @@ mod tests {
             with_openai(delegating).since_protocol(),
             crate::OPENAI_SETTINGS_PROTOCOL_VERSION
         );
+        // So does a binding with a think level, which an older daemon
+        // would ignore; the newest field sets the version.
+        let mut thinking = model(None);
+        thinking.think = Some(xshell_core::ThinkLevel::Off);
+        assert_eq!(
+            with_openai(thinking.clone()).since_protocol(),
+            crate::THINK_PROTOCOL_VERSION
+        );
+        assert!(
+            crate::client::check_request_protocol(
+                with_openai(thinking.clone()).since_protocol(),
+                crate::THINK_PROTOCOL_VERSION - 1,
+                "old-host"
+            )
+            .is_err()
+        );
+        thinking.openai.api = Some("responses".into());
+        assert_eq!(
+            create(Some(Box::new(crate::SubagentBindings {
+                default: Some(thinking),
+                inherit: None,
+            })))
+            .since_protocol(),
+            crate::THINK_PROTOCOL_VERSION
+        );
+        // Unset, it is not sent at all.
+        let json = serde_json::to_value(model(None)).unwrap();
+        assert!(json.get("think").is_none(), "{json}");
         // The minimum has since passed this version (F27 raised it to 40),
         // so every peer now reads the field and the gate no longer refuses
         // anything.

@@ -28,6 +28,7 @@ const CONTROL_COMMANDS: &[&str] = &[
     "//status",
     "//stop",
     "//switch",
+    "//think",
     "//tools",
     "//view",
 ];
@@ -196,6 +197,11 @@ impl Completer for XshellHelper {
 
             // Model profile completion: "//model <prefix>" or "//model use <prefix>"
             if let Some(result) = complete_model(line, pos, &self.model_profiles) {
+                return Ok(result);
+            }
+
+            let levels = xshell_core::ThinkLevel::ALL.map(|level| level.as_str().to_owned());
+            if let Some(result) = complete_single_argument(line, pos, "//think", &levels) {
                 return Ok(result);
             }
 
@@ -692,6 +698,19 @@ mod tests {
         assert!(displays.contains(&"local-qwen"));
         assert!(displays.contains(&"openrouter-free"));
         assert!(displays.contains(&"openai"));
+    }
+
+    #[test]
+    fn completes_think_levels() {
+        let helper = helper_with_profiles();
+        let history = DefaultHistory::new();
+        let context = Context::new(&history);
+        let (_, matches) = helper.complete("//thi", 5, &context).unwrap();
+        let names: Vec<_> = matches.iter().map(|p| p.replacement.as_str()).collect();
+        assert_eq!(names, vec!["//think"]);
+        let (_, matches) = helper.complete("//think h", 9, &context).unwrap();
+        let names: Vec<_> = matches.iter().map(|p| p.replacement.as_str()).collect();
+        assert_eq!(names, vec!["high"]);
     }
 
     #[test]

@@ -35,6 +35,9 @@ the `//command` rather than running shell commands for it.
 - `//status` — model, session, working directory, approval mode, audit.
 - `//model`, `//models` (a picker), `//model NAME` — show, choose, or switch the model
   profile (a switch starts a fresh conversation).
+- `//think`, `//think LEVEL` — how hard the model thinks (`off`, `low`,
+  `medium`, `high`, `xhigh`) and what that is sent as; a level applies from
+  the next turn, for this session.
 - `//limits`, `//limits NAME` — turn limits (`default`, `relaxed`, or one
   from the configuration).
 - `//new [NAME]` — a fresh chat. With sessions on it is a named session in
