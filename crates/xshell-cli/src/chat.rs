@@ -181,6 +181,13 @@ static ENDED: Mutex<Option<Instant>> = Mutex::new(None);
 /// Whether the model bar's animation thread is running.
 static TICKING: AtomicBool = AtomicBool::new(false);
 
+/// Whether to paint the design's near-black background (`#0b0b0e`) over
+/// the terminal's own: only with `XSHELL_WELCOME_BACKGROUND=design`. By
+/// default the welcome screen and the chat keep the terminal's background.
+pub(crate) fn design_background() -> bool {
+    std::env::var("XSHELL_WELCOME_BACKGROUND").is_ok_and(|value| value == "design")
+}
+
 /// Whether the full-screen frame is drawn.
 pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
@@ -218,9 +225,9 @@ pub(crate) fn enter(session: &str, cwd: &str, model: &str, window: Option<usize>
         previous(info);
     }));
     let mut out = String::new();
-    // The design's colours as the terminal's own background and text, so
-    // everything printed sits on them, and a clear screen in them.
-    if std::env::var("XSHELL_WELCOME_BACKGROUND").map_or(true, |value| value != "terminal") {
+    // The terminal keeps its own background, as the person set it, unless
+    // XSHELL_WELCOME_BACKGROUND=design asks for the design's near-black.
+    if design_background() {
         out.push_str(&format!("\x1b]11;{BACKGROUND}\x1b\\"));
     }
     // The header's facts also go in the window title: always in view at
@@ -800,8 +807,14 @@ fn leave() {
     }
     WORKING.store(false, Ordering::Relaxed);
     let (_, rows) = size();
+    // The background goes back only if it was painted.
+    let background = if design_background() {
+        "\x1b]111\x1b\\"
+    } else {
+        ""
+    };
     write_now(&format!(
-        "\x1b[r\x1b[{rows};1H\x1b[0m\x1b]111\x1b\\\x1b[23;0t\n"
+        "\x1b[r\x1b[{rows};1H\x1b[0m{background}\x1b[23;0t\n"
     ));
 }
 

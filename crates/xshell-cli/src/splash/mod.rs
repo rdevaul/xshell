@@ -406,8 +406,9 @@ fn show(
     } else {
         Depth::Ansi256
     });
-    let own_background =
-        std::env::var("XSHELL_WELCOME_BACKGROUND").map_or(true, |value| value != "terminal");
+    // The terminal's own background, unless XSHELL_WELCOME_BACKGROUND=design
+    // asks for the design's near-black.
+    let own_background = crate::chat::design_background();
     let background = (own_background && depth != Depth::None).then_some(BACKGROUND);
     let still = std::env::var_os("XSHELL_REDUCED_MOTION")
         .is_some_and(|value| !value.is_empty() && value != "0");

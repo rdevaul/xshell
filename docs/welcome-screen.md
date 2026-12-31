@@ -158,9 +158,10 @@ The screen looks the same in every terminal theme:
 - **No theme colours.** Colours are written as 24-bit SGR or as entries 16–255
   of the 256-colour table, never as the 16 colours a theme may remap. A test
   enforces it.
-- **Its own background.** It paints its own near-black background, so a light
-  or coloured theme cannot wash it out. `XSHELL_WELCOME_BACKGROUND=terminal`
-  keeps the theme's background instead.
+- **The terminal's background.** It draws on the terminal's own background,
+  as the person set it. `XSHELL_WELCOME_BACKGROUND=design` paints the
+  design's near-black instead, for a light theme the colours would wash out
+  on.
 - **Depth**, decided in this order:
   1. `XSHELL_COLOR_DEPTH=truecolor|256|none`;
   2. `NO_COLOR` (none), `TERM=dumb` (none);
@@ -186,7 +187,7 @@ The screen looks the same in every terminal theme:
 | `XSHELL_NO_WELCOME=1` | Skip the welcome screen. `xshell setup` still opens it. |
 | `XSHELL_REDUCED_MOTION=1` | A still mark and galaxy, no static or glitches. |
 | `XSHELL_COLOR_DEPTH` | `truecolor`, `256` or `none`, over what is detected. |
-| `XSHELL_WELCOME_BACKGROUND=terminal` | Keep the theme's background. |
+| `XSHELL_WELCOME_BACKGROUND=design` | Paint the design's near-black background instead of keeping the terminal's. |
 
 ## In the chat
 

@@ -23,10 +23,10 @@ tool approvals, interactive processes and sessions are as before. The code is
   ● qwen3:8b  ready     38.4 tok/s   3.2s            ━━━───────── 10.2K/128K
 ```
 
-- **Colours.** The terminal takes the design's background (`#0b0b0e`) for the
-  session, set with OSC 11 and put back (OSC 111) on exit;
-  `XSHELL_WELCOME_BACKGROUND=terminal` keeps the terminal's own. Text keeps the
-  terminal's own colour, so its theme and effects apply.
+- **Colours.** The terminal keeps its own background and text colour, so its
+  theme and effects apply. `XSHELL_WELCOME_BACKGROUND=design` paints the
+  design's `#0b0b0e` for the session instead (OSC 11, put back with OSC 111
+  on exit).
 - **Bottom rows**, pinned: two blank rows under the input; the session and
   working directory from the margin, with the classification on the right; a
   rule; then the bottom row: "xshell" in the brand gradient (white after a
