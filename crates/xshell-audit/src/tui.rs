@@ -104,19 +104,27 @@ impl Attr {
     /// remain, so a problem is bold and the selection is still a bar.
     fn sgr(self, color: bool) -> &'static str {
         match (self, color) {
+            // xshell's palette, in 256 colours so every terminal shows it:
+            // text in the terminal's own colour, red (160) for problems and
+            // titles, gold (214) for what needs a look, greys for the rest,
+            // and a dark bar for the selection.
             (Self::Normal, _) => "0",
-            (Self::Dim, _) => "2",
-            (Self::Bold | Self::Title, _) => "1",
-            (Self::Selected, _) => "7",
-            (Self::Bad, true) => "1;31",
+            (Self::Dim, true) => "38;5;244",
+            (Self::Dim, false) => "2",
+            (Self::Bold, _) => "1",
+            (Self::Title, true) => "1;38;5;160",
+            (Self::Title, false) => "1",
+            (Self::Selected, true) => "1;48;5;236",
+            (Self::Selected, false) => "7",
+            (Self::Bad, true) => "1;38;5;160",
             (Self::Bad, false) => "1",
-            (Self::SelectedBad, true) => "1;31;7",
+            (Self::SelectedBad, true) => "1;38;5;197;48;5;236",
             (Self::SelectedBad, false) => "1;7",
-            (Self::Warn, true) => "33",
-            (Self::Good, true) => "32",
-            (Self::Cyan, true) => "36",
-            (Self::Blue, true) => "94",
-            (Self::Magenta, true) => "35",
+            (Self::Warn, true) => "38;5;214",
+            (Self::Good, true) => "38;5;250",
+            (Self::Cyan, true) => "38;5;214",
+            (Self::Blue, true) => "38;5;208",
+            (Self::Magenta, true) => "38;5;98",
             (Self::Warn | Self::Good | Self::Cyan | Self::Blue | Self::Magenta, false) => "0",
         }
     }
@@ -1575,7 +1583,8 @@ mod tests {
         assert_eq!(Attr::Bad.sgr(false), "1");
         assert_eq!(Attr::Cyan.sgr(false), "0");
         assert_eq!(Attr::SelectedBad.sgr(false), "1;7");
-        assert_eq!(Attr::Bad.sgr(true), "1;31");
+        // With color, xshell's palette: red 160 for a problem.
+        assert_eq!(Attr::Bad.sgr(true), "1;38;5;160");
     }
 
     #[test]

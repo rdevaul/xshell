@@ -18,13 +18,17 @@ const CONTROL_COMMANDS: &[&str] = &[
     "//history",
     "//limits",
     "//model",
+    "//models",
+    "//name",
     "//new",
     "//quit",
     "//resume",
+    "//session",
     "//sessions",
     "//status",
     "//stop",
     "//switch",
+    "//think",
     "//tools",
     "//view",
 ];
@@ -144,7 +148,30 @@ impl Helper for XshellHelper {}
 impl Hinter for XshellHelper {
     type Hint = String;
 }
-impl Highlighter for XshellHelper {}
+impl Highlighter for XshellHelper {
+    fn highlight<'l>(&self, line: &'l str, pos: usize) -> std::borrow::Cow<'l, str> {
+        let _ = pos;
+        crate::chat::highlight_input(line)
+            .map_or(std::borrow::Cow::Borrowed(line), std::borrow::Cow::Owned)
+    }
+
+    /// Redraw on every change while the chat frame is drawn, so a leading
+    /// `$` turns gold as it is typed.
+    fn highlight_char(&self, line: &str, pos: usize, kind: rustyline::highlight::CmdKind) -> bool {
+        let _ = (line, pos, kind);
+        crate::chat::active()
+    }
+
+    fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
+        &'s self,
+        prompt: &'p str,
+        default: bool,
+    ) -> std::borrow::Cow<'b, str> {
+        let _ = default;
+        crate::chat::highlight_prompt(prompt)
+            .map_or(std::borrow::Cow::Borrowed(prompt), std::borrow::Cow::Owned)
+    }
+}
 impl Validator for XshellHelper {}
 
 impl Completer for XshellHelper {
@@ -170,6 +197,11 @@ impl Completer for XshellHelper {
 
             // Model profile completion: "//model <prefix>" or "//model use <prefix>"
             if let Some(result) = complete_model(line, pos, &self.model_profiles) {
+                return Ok(result);
+            }
+
+            let levels = xshell_core::ThinkLevel::ALL.map(|level| level.as_str().to_owned());
+            if let Some(result) = complete_single_argument(line, pos, "//think", &levels) {
                 return Ok(result);
             }
 
@@ -483,6 +515,56 @@ fn profile_candidates(prefix: &str, profiles: &[String], replacement_prefix: &st
         .collect()
 }
 
+/// Set when Ctrl-D is pressed with text on the line.
+static QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether Ctrl-D asked to leave; clears the request.
+pub(crate) fn take_quit() -> bool {
+    QUIT.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Ctrl-D: on an empty line the editor ends input as always; with text on
+/// the line it would delete a character, so instead it asks to leave.
+struct QuitKey;
+
+impl rustyline::ConditionalEventHandler for QuitKey {
+    fn handle(
+        &self,
+        _event: &rustyline::Event,
+        _count: rustyline::RepeatCount,
+        _positive: bool,
+        context: &rustyline::EventContext,
+    ) -> Option<rustyline::Cmd> {
+        if context.line().is_empty() {
+            return None;
+        }
+        QUIT.store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(rustyline::Cmd::Interrupt)
+    }
+}
+
+pub(crate) fn bind_quit_key(
+    editor: &mut rustyline::Editor<XshellHelper, rustyline::history::DefaultHistory>,
+) {
+    editor.bind_sequence(
+        rustyline::KeyEvent::ctrl('D'),
+        rustyline::EventHandler::Conditional(Box::new(QuitKey)),
+    );
+    // A new paragraph in the message: Shift+Enter in a terminal that sends
+    // it as Esc then Enter (Ghostty: `keybind = shift+enter=text:\x1b\r`),
+    // or Alt/Option+Enter. Enter alone sends.
+    for key in [
+        rustyline::KeyEvent(rustyline::KeyCode::Enter, rustyline::Modifiers::ALT),
+        rustyline::KeyEvent::alt('\r'),
+        rustyline::KeyEvent::alt('\n'),
+    ] {
+        editor.bind_sequence(
+            key,
+            rustyline::EventHandler::Simple(rustyline::Cmd::Newline),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,6 +698,19 @@ mod tests {
         assert!(displays.contains(&"local-qwen"));
         assert!(displays.contains(&"openrouter-free"));
         assert!(displays.contains(&"openai"));
+    }
+
+    #[test]
+    fn completes_think_levels() {
+        let helper = helper_with_profiles();
+        let history = DefaultHistory::new();
+        let context = Context::new(&history);
+        let (_, matches) = helper.complete("//thi", 5, &context).unwrap();
+        let names: Vec<_> = matches.iter().map(|p| p.replacement.as_str()).collect();
+        assert_eq!(names, vec!["//think"]);
+        let (_, matches) = helper.complete("//think h", 9, &context).unwrap();
+        let names: Vec<_> = matches.iter().map(|p| p.replacement.as_str()).collect();
+        assert_eq!(names, vec!["high"]);
     }
 
     #[test]

@@ -11,15 +11,17 @@ use crate::tools;
 use anyhow::{Context, Result, bail};
 use rustyline::Editor;
 use rustyline::history::DefaultHistory;
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use xshell_adapters::AgentAdapter;
 use xshell_audit::AuditEvent;
 use xshell_core::{ChatMessage, ToolCall};
 use xshell_execution::{
     ApprovalAnswer, ApprovalDecision, ApprovalSource, Approver, CancellationFlag, ExecutionEvent,
-    GateReason, Tool, TurnObserver, TurnPolicy, tool_summary,
+    GateReason, SharedApprover, Tool, TurnObserver, TurnPolicy, tool_summary,
 };
 use xshell_session::{SessionEventKind, SessionSnapshot};
 use xshell_view::{AgentRenderer, RenderOptions, escape_for_prompt, sanitize_terminal_text};
@@ -35,12 +37,87 @@ pub(crate) fn follow_daemon_turn(
     render_options: RenderOptions,
     escape_prefix: u8,
 ) -> Result<DaemonTurnOutcome> {
+    // The input line stays live through the turn (docs/steering.md); what is
+    // typed there is the session's draft.
+    let draft_key = crate::drafts_key(sessions);
+    let mut live = (crate::chat::active() && xshell_pty::controller_is_terminal())
+        .then(|| crate::live::begin(&draft_key));
+    let outcome =
+        follow_daemon_turn_events(sessions, audit, render_options, escape_prefix, &mut live);
+    if let Some(turn) = live {
+        let completed = matches!(outcome, Ok(DaemonTurnOutcome::Completed(_)));
+        crate::live::end(turn, completed, &draft_key);
+    }
+    outcome
+}
+
+/// What was typed on the input line during a daemon turn: Enter steers the
+/// turn or queues the message, Ctrl-C cancels the turn.
+fn handle_live_input(
+    turn: &mut crate::live::LiveTurn,
+    bytes: &[u8],
+    sessions: &mut SessionRuntime,
+) {
+    let acts = if bytes.is_empty() {
+        let armed = turn.esc_armed();
+        let acts = turn.idle();
+        // Nothing changed: no redraw.
+        if acts.is_empty() && armed == turn.esc_armed() {
+            return;
+        }
+        acts
+    } else {
+        turn.feed(bytes)
+    };
+    for act in acts {
+        match act {
+            crate::live::Act::Interrupt(how) => {
+                crate::chat::turn_notice(&format!("stopping the turn and its subagents ({how})"));
+                if let Err(error) = sessions.stop_current_activity() {
+                    crate::chat::turn_notice(&crate::util::shown(&error));
+                }
+            }
+            crate::live::Act::Send(text) => {
+                crate::live::dispatch(turn, text, |message| sessions.steer(message.to_owned()));
+            }
+        }
+    }
+    crate::chat::live_show(turn.view());
+}
+
+fn follow_daemon_turn_events(
+    sessions: &mut SessionRuntime,
+    audit: &mut AuditRuntime,
+    render_options: RenderOptions,
+    escape_prefix: u8,
+    live: &mut Option<crate::live::LiveTurn>,
+) -> Result<DaemonTurnOutcome> {
     let mut renderer = AgentRenderer::new(render_options);
-    let mut stdout = io::stdout();
+    let mut stdout = crate::chat::Out::new();
     let mut shell_finished: Option<(String, String)> = None;
     let mut controller = xshell_pty::ControllerInput::acquire(escape_prefix)?;
     loop {
-        if let Some(action) = poll_controller_action(&mut controller)? {
+        let (typed, action) = poll_controller(&mut controller)?;
+        // Nothing typed: the line still learns of a lone Esc, and of an
+        // Esc whose window has passed.
+        if typed.is_empty()
+            && let Some(turn) = live.as_mut()
+        {
+            handle_live_input(turn, &typed, sessions);
+        }
+        if !typed.is_empty() {
+            match live.as_mut() {
+                Some(turn) => handle_live_input(turn, &typed, sessions),
+                None => {
+                    // Structured agent output has no byte stream to receive
+                    // ordinary keystrokes. Ring the terminal bell instead of
+                    // silently treating them as agent or shell input.
+                    print!("\x07");
+                    io::stdout().flush()?;
+                }
+            }
+        }
+        if let Some(action) = action {
             match action {
                 xshell_pty::ControllerAction::Help => {
                     print_controller_help()?;
@@ -89,10 +166,14 @@ requested \"{requested}\" was not applied"
                     // text is not streamed: its final answer reaches the
                     // terminal as the delegate_task tool result.
                     let (agent, event) = event.into_innermost();
+                    if let Some(agent) = &agent {
+                        crate::chat::subagent_event(agent, &event);
+                    }
                     let tag = agent_tag(agent.as_deref());
                     match event {
                         ExecutionEvent::TextDelta { text } => {
                             if agent.is_none() {
+                                crate::chat::record_text(text.len());
                                 renderer.push(&text, &mut stdout)?;
                             }
                         }
@@ -104,6 +185,11 @@ requested \"{requested}\" was not applied"
                             finish_reason,
                             usage,
                         } => {
+                            if agent.is_none()
+                                && let Some(usage) = &usage
+                            {
+                                crate::chat::record_usage(usage);
+                            }
                             if agent.is_none() {
                                 if !renderer.received_delta() && !content.is_empty() {
                                     renderer.push(&content, &mut stdout)?;
@@ -119,19 +205,27 @@ requested \"{requested}\" was not applied"
                                 reasoning,
                                 finish_reason,
                                 usage: usage.map(Into::into),
+                                agent: agent.clone(),
                             })?;
                         }
                         ExecutionEvent::AutoContinued { reason, prompt } => {
                             print_auto_continue(&reason);
-                            audit.append_execution(AuditEvent::AutoContinued { reason, prompt })?;
+                            audit.append_execution(AuditEvent::AutoContinued {
+                                reason,
+                                prompt,
+                                agent: agent.clone(),
+                            })?;
                         }
                         ExecutionEvent::WaitingForJobs { jobs } => {
                             eprintln!("{}", format_waiting_for_jobs(&jobs));
                         }
                         ExecutionEvent::ToolRequested { call } => {
                             println!(
-                                "{tag}agent requests: {}",
-                                escape_for_prompt(&tool_summary(&call))
+                                "{}",
+                                crate::chat::tool_request(
+                                    &tag,
+                                    &escape_for_prompt(&tool_summary(&call))
+                                )
                             );
                             audit.append_execution(AuditEvent::ToolRequested {
                                 call_id: call.id,
@@ -225,7 +319,9 @@ client, so it cannot be approved from here. Answer n to deny the call or q to en
                         }
                         ExecutionEvent::HistoryCompacted { report } => {
                             print_compaction(&report);
-                            audit.append_execution(xshell_session::audit_compaction(&report))?;
+                            audit.append_execution(
+                                xshell_session::audit_compaction(&report).with_agent(agent.clone()),
+                            )?;
                         }
                         ExecutionEvent::ProviderRetry {
                             attempt,
@@ -242,6 +338,7 @@ client, so it cannot be approved from here. Answer n to deny the call or q to en
                             audit.append_execution(AuditEvent::CredentialRefreshed {
                                 profile,
                                 reason,
+                                agent: agent.clone(),
                             })?;
                         }
                         ExecutionEvent::SubagentStarted {
@@ -251,6 +348,7 @@ client, so it cannot be approved from here. Answer n to deny the call or q to en
                             model,
                         } => {
                             print_subagent_started(&agent, &task, &tools, model.as_deref());
+                            crate::chat::subagent_started(&agent, model.as_deref());
                             audit.append_execution(AuditEvent::SubagentStarted {
                                 agent,
                                 task,
@@ -264,6 +362,7 @@ client, so it cannot be approved from here. Answer n to deny the call or q to en
                             message,
                         } => {
                             print_subagent_finished(&agent, &outcome, message.as_deref());
+                            crate::chat::subagent_finished(&agent);
                             audit.append_execution(AuditEvent::SubagentFinished {
                                 agent,
                                 outcome,
@@ -272,6 +371,21 @@ client, so it cannot be approved from here. Answer n to deny the call or q to en
                         }
                         // Removed by `into_innermost` above.
                         ExecutionEvent::Subagent { .. } => {}
+                        ExecutionEvent::Steered { message } => {
+                            renderer.finish(&mut stdout)?;
+                            renderer = AgentRenderer::new(render_options);
+                            crate::chat::echo_steered(&message);
+                            crate::chat::record_text(message.len());
+                            if let Some(turn) = live.as_mut() {
+                                turn.steered(&message);
+                                crate::chat::live_show(turn.view());
+                            }
+                            audit.append_execution(AuditEvent::Input {
+                                route: "steer".into(),
+                                text: message,
+                                images: Vec::new(),
+                            })?;
+                        }
                     }
                 }
                 SessionEventKind::ShellOutput { stream, text } => {
@@ -331,21 +445,14 @@ client, so it cannot be approved from here. Answer n to deny the call or q to en
     }
 }
 
-fn poll_controller_action(
+/// Keys typed since the last poll, and a controller action among them.
+fn poll_controller(
     controller: &mut Option<xshell_pty::ControllerInput>,
-) -> Result<Option<xshell_pty::ControllerAction>> {
+) -> Result<(Vec<u8>, Option<xshell_pty::ControllerAction>)> {
     let Some(controller) = controller else {
-        return Ok(None);
+        return Ok((Vec::new(), None));
     };
-    let (ignored, action) = controller.read(Duration::ZERO)?;
-    if !ignored.is_empty() {
-        // Structured agent output has no byte stream to receive ordinary
-        // keystrokes. Ring the terminal bell instead of silently treating
-        // them as agent or shell input.
-        print!("\x07");
-        io::stdout().flush()?;
-    }
-    Ok(action)
+    controller.read(Duration::ZERO)
 }
 
 pub(crate) fn print_controller_help() -> Result<()> {
@@ -375,9 +482,10 @@ fn confirm_daemon_tool(
         GateReason::Policy => " (the approval policy requires approval)".to_owned(),
         GateReason::ToolDeclared => " (the tool requires approval)".to_owned(),
     };
-    let prompt = format!(
-        "Approve `{}`{why}? [y+Enter/N/q] ",
-        escape_for_prompt(&tools::summary(call))
+    let prompt = crate::chat::approval_prompt(
+        &escape_for_prompt(&tools::summary(call)),
+        &why,
+        "[y+Enter/N/q]",
     );
     // F20: keys typed while the agent worked, or in flight when the prompt
     // appeared, must not answer it. See `approval_keys` for the rules.
@@ -442,6 +550,7 @@ fn confirm_daemon_tool(
                         ApprovalDecision::AbortTurn => "turn aborted",
                     }
                 );
+                crate::chat::after_approval();
                 return Ok(ApprovalPromptOutcome::Decision(decision));
             }
             KeyOutcome::Reprompt | KeyOutcome::Pending => {
@@ -483,33 +592,100 @@ pub(crate) struct LocalObserver<'a> {
     pub(crate) renderer: AgentRenderer,
     pub(crate) cwd: &'a Path,
     pub(crate) cancellation: CancellationFlag,
-    /// Whether the most recent `ToolDecision` approved execution, so the
-    /// read-only policy note is printed only for tools that actually ran.
-    pub(crate) last_approved: bool,
-    /// Whether the most recent tool call went through an approval prompt;
-    /// the automatic-policy note is only printed when it did not.
-    pub(crate) last_prompted: bool,
+    /// Calls approved without a prompt, by scoped id, so the read-only
+    /// policy note is printed only for tools that ran on the policy's say.
+    /// Kept per call: subagents that run at the same time interleave.
+    pub(crate) approved_unprompted: HashSet<String>,
     /// First error raised while rendering or auditing. The engine's observer
     /// interface is infallible, so failures are captured here and surfaced
     /// after the turn returns.
     pub(crate) failure: Option<anyhow::Error>,
-    /// The subagent whose approval `approve` is about to ask for, so the
-    /// prompt can name it.
-    pub(crate) approval_agent: Option<String>,
+    /// The input line read while the turn runs (docs/steering.md).
+    pub(crate) live: Option<std::sync::Arc<crate::live::LocalShared>>,
+    /// Puts the prompts, for the root agent and for subagents that run at
+    /// the same time.
+    pub(crate) approver: Arc<TerminalApprover>,
+}
+
+/// Puts approval prompts to the person at this terminal, one at a time.
+pub(crate) struct TerminalApprover {
+    /// The subagent whose approval is about to be asked for, so the prompt
+    /// can name it.
+    agent: Mutex<Option<String>>,
+    cancellation: CancellationFlag,
+    /// The first error reading an answer; the turn is cancelled with it.
+    failure: Mutex<Option<anyhow::Error>>,
+    /// The input line read while the turn runs: a prompt reads a line, so
+    /// the input thread lets go of the terminal while it is asked.
+    live: Mutex<Option<std::sync::Arc<crate::live::LocalShared>>>,
+}
+
+impl TerminalApprover {
+    pub(crate) fn set_live(&self, live: Option<std::sync::Arc<crate::live::LocalShared>>) {
+        *self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = live;
+    }
+}
+
+#[async_trait::async_trait]
+impl SharedApprover for TerminalApprover {
+    async fn approve(&self, call: &ToolCall, reason: GateReason) -> ApprovalAnswer {
+        let agent = self
+            .agent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(agent) = agent {
+            print!("{}", agent_tag(Some(&agent)));
+        }
+        let live = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(live) = &live {
+            live.pause();
+        }
+        let answered = confirm_tool(call, reason);
+        if let Some(live) = &live {
+            live.resume();
+        }
+        let decision = match answered {
+            Ok(decision) => decision,
+            Err(error) => {
+                let mut failure = self
+                    .failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                failure.get_or_insert(error);
+                self.cancellation.cancel();
+                ApprovalDecision::AbortTurn
+            }
+        };
+        ApprovalAnswer::new(decision, ApprovalSource::new(Approver::Interactive))
+    }
 }
 
 impl<'a> LocalObserver<'a> {
     fn new(audit: &'a mut AuditRuntime, render_options: RenderOptions, cwd: &'a Path) -> Self {
+        let cancellation = CancellationFlag::default();
         Self {
             audit,
             render_options,
             renderer: AgentRenderer::new(render_options),
             cwd,
-            cancellation: CancellationFlag::default(),
-            last_approved: false,
-            last_prompted: false,
+            cancellation: cancellation.clone(),
+            approved_unprompted: HashSet::new(),
             failure: None,
-            approval_agent: None,
+            live: None,
+            approver: Arc::new(TerminalApprover {
+                agent: Mutex::new(None),
+                cancellation,
+                failure: Mutex::new(None),
+                live: Mutex::new(None),
+            }),
         }
     }
 
@@ -528,7 +704,13 @@ impl<'a> LocalObserver<'a> {
             .finish(&mut io::stdout())
             .context("could not render agent response");
         self.record(flush);
-        match (outcome, self.failure) {
+        let prompt_failure = self
+            .approver
+            .failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        match (outcome, self.failure.or(prompt_failure)) {
             (_, Some(error)) => Err(error),
             (Err(error), None) => Err(error),
             (Ok(()), None) => Ok(()),
@@ -539,17 +721,22 @@ impl<'a> LocalObserver<'a> {
 #[async_trait::async_trait]
 impl TurnObserver for LocalObserver<'_> {
     fn emit(&mut self, event: ExecutionEvent) {
-        let mut stdout = io::stdout();
+        let mut stdout = crate::chat::Out::new();
         // Shown as in `follow_daemon_turn`: tagged, with subagent text left
         // to arrive as the delegate_task tool result.
         let (agent, event) = event.into_innermost();
+        if let Some(agent) = &agent {
+            crate::chat::subagent_event(agent, &event);
+        }
         let tag = agent_tag(agent.as_deref());
         let result: Result<()> = match event {
             ExecutionEvent::TextDelta { .. } if agent.is_some() => Ok(()),
-            ExecutionEvent::TextDelta { text } => self
-                .renderer
-                .push(&text, &mut stdout)
-                .context("could not render agent response"),
+            ExecutionEvent::TextDelta { text } => {
+                crate::chat::record_text(text.len());
+                self.renderer
+                    .push(&text, &mut stdout)
+                    .context("could not render agent response")
+            }
             ExecutionEvent::AgentResponse {
                 content,
                 tool_call_count,
@@ -558,6 +745,11 @@ impl TurnObserver for LocalObserver<'_> {
                 finish_reason,
                 usage,
             } => {
+                if agent.is_none()
+                    && let Some(usage) = &usage
+                {
+                    crate::chat::record_usage(usage);
+                }
                 let mut result = Ok(());
                 if agent.is_none() {
                     if !self.renderer.received_delta() && !content.is_empty() {
@@ -584,22 +776,25 @@ impl TurnObserver for LocalObserver<'_> {
                     reasoning,
                     finish_reason,
                     usage: usage.map(Into::into),
+                    agent: agent.clone(),
                 }))
             }
             ExecutionEvent::AutoContinued { reason, prompt } => {
                 print_auto_continue(&reason);
-                self.audit
-                    .append(AuditEvent::AutoContinued { reason, prompt })
+                self.audit.append(AuditEvent::AutoContinued {
+                    reason,
+                    prompt,
+                    agent: agent.clone(),
+                })
             }
             ExecutionEvent::WaitingForJobs { jobs } => {
                 eprintln!("{}", format_waiting_for_jobs(&jobs));
                 Ok(())
             }
             ExecutionEvent::ToolRequested { call } => {
-                self.last_prompted = false;
                 println!(
-                    "\n{tag}agent requests: {}",
-                    escape_for_prompt(&tool_summary(&call))
+                    "\n{}",
+                    crate::chat::tool_request(&tag, &escape_for_prompt(&tool_summary(&call)))
                 );
                 self.audit.append(AuditEvent::ToolRequested {
                     call_id: call.id,
@@ -609,8 +804,11 @@ impl TurnObserver for LocalObserver<'_> {
             }
             // The prompt itself is issued from `approve`; nothing to echo.
             ExecutionEvent::ApprovalRequested { call, target, .. } => {
-                self.last_prompted = true;
-                self.approval_agent = agent;
+                *self
+                    .approver
+                    .agent
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = agent;
                 print_approval_preview(&call, target.as_deref());
                 Ok(())
             }
@@ -620,7 +818,9 @@ impl TurnObserver for LocalObserver<'_> {
                 basis,
                 approval,
             } => {
-                self.last_approved = decision == ApprovalDecision::Approve;
+                if decision == ApprovalDecision::Approve && approval.is_none() {
+                    self.approved_unprompted.insert(call_id.clone());
+                }
                 self.audit.append(xshell_session::audit_tool_decision(
                     &call_id,
                     approval_decision_name(decision),
@@ -640,8 +840,7 @@ impl TurnObserver for LocalObserver<'_> {
             } => {
                 // Only for tools that are read-only: not run_shell, and not
                 // delegate_task, whose subagent made its own decisions.
-                if self.last_approved
-                    && !self.last_prompted
+                if self.approved_unprompted.remove(&call_id)
                     && Tool::from_name(&name).is_some_and(Tool::is_read_only)
                 {
                     println!(
@@ -666,7 +865,8 @@ impl TurnObserver for LocalObserver<'_> {
             }
             ExecutionEvent::HistoryCompacted { report } => {
                 print_compaction(&report);
-                self.audit.append(xshell_session::audit_compaction(&report))
+                self.audit
+                    .append(xshell_session::audit_compaction(&report).with_agent(agent.clone()))
             }
             ExecutionEvent::ProviderRetry {
                 attempt,
@@ -680,9 +880,13 @@ impl TurnObserver for LocalObserver<'_> {
                 );
                 Ok(())
             }
-            ExecutionEvent::CredentialRefreshed { profile, reason } => self
-                .audit
-                .append(AuditEvent::CredentialRefreshed { profile, reason }),
+            ExecutionEvent::CredentialRefreshed { profile, reason } => {
+                self.audit.append(AuditEvent::CredentialRefreshed {
+                    profile,
+                    reason,
+                    agent: agent.clone(),
+                })
+            }
             ExecutionEvent::SubagentStarted {
                 agent,
                 task,
@@ -690,6 +894,7 @@ impl TurnObserver for LocalObserver<'_> {
                 model,
             } => {
                 print_subagent_started(&agent, &task, &tools, model.as_deref());
+                crate::chat::subagent_started(&agent, model.as_deref());
                 self.audit.append(AuditEvent::SubagentStarted {
                     agent,
                     task,
@@ -703,6 +908,7 @@ impl TurnObserver for LocalObserver<'_> {
                 message,
             } => {
                 print_subagent_finished(&agent, &outcome, message.as_deref());
+                crate::chat::subagent_finished(&agent);
                 self.audit.append(AuditEvent::SubagentFinished {
                     agent,
                     outcome,
@@ -711,6 +917,23 @@ impl TurnObserver for LocalObserver<'_> {
             }
             // Removed by `into_innermost` above.
             ExecutionEvent::Subagent { .. } => Ok(()),
+            ExecutionEvent::Steered { message } => {
+                let flush = self
+                    .renderer
+                    .finish(&mut stdout)
+                    .context("could not render agent response");
+                self.renderer = AgentRenderer::new(self.render_options);
+                crate::chat::echo_steered(&message);
+                crate::chat::record_text(message.len());
+                if let Some(live) = &self.live {
+                    live.steered(&message);
+                }
+                flush.and(self.audit.append(AuditEvent::Input {
+                    route: "steer".into(),
+                    text: message,
+                    images: Vec::new(),
+                }))
+            }
         };
         self.record(result);
     }
@@ -719,21 +942,23 @@ impl TurnObserver for LocalObserver<'_> {
         self.cancellation.clone()
     }
 
+    fn take_steering(&mut self) -> Vec<String> {
+        self.live
+            .as_ref()
+            .map(|live| live.take_steering())
+            .unwrap_or_default()
+    }
+
     async fn approve(&mut self, call: &ToolCall, reason: GateReason) -> ApprovalAnswer {
-        if let Some(agent) = self.approval_agent.take() {
-            print!("{}", agent_tag(Some(&agent)));
-        }
-        let decision = match confirm_tool(call, reason) {
-            Ok(decision) => decision,
-            Err(error) => {
-                self.record(Err(error));
-                ApprovalDecision::AbortTurn
-            }
-        };
-        ApprovalAnswer::new(decision, ApprovalSource::new(Approver::Interactive))
+        self.approver.approve(call, reason).await
+    }
+
+    fn shared_approver(&self) -> Option<Arc<dyn SharedApprover>> {
+        Some(Arc::clone(&self.approver) as Arc<dyn SharedApprover>)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_agent_turn(
     agent: &mut dyn AgentAdapter,
     history: &mut Vec<ChatMessage>,
@@ -742,6 +967,7 @@ pub(crate) async fn run_agent_turn(
     policy: &TurnPolicy,
     audit: &mut AuditRuntime,
     render_options: RenderOptions,
+    escape_prefix: u8,
 ) -> Result<()> {
     // This process executes, so it records the turn's authority before
     // anything runs under it, as the daemon does. The mode and limits are
@@ -757,9 +983,30 @@ pub(crate) async fn run_agent_turn(
         &[],
     ))?;
     let mut observer = LocalObserver::new(audit, render_options, cwd);
+    // What the person types while the turn runs steers it or waits for the
+    // next turn. In raw mode Ctrl-C arrives as a key, and the input thread
+    // cancels with it.
+    let live = crate::live::LocalLive::start(observer.cancellation.clone(), escape_prefix);
+    observer.live = live.as_ref().map(crate::live::LocalLive::shared);
+    observer.approver.set_live(observer.live.clone());
+    // Ctrl-C cancels this turn rather than ending xshell: the turn stops at
+    // its next safe point and the prompt comes back.
+    let cancellation = observer.cancellation.clone();
+    let interrupt = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            crate::chat::notice("cancelling the turn (Ctrl-C)");
+            cancellation.cancel();
+        }
+    });
     let outcome =
         xshell_execution::run_agent_turn(agent, history, message, cwd, policy, &mut observer).await;
-    observer.finish(outcome)
+    interrupt.abort();
+    let cancelled = observer.cancellation.is_cancelled();
+    let result = observer.finish(outcome);
+    if let Some(live) = live {
+        live.finish(result.is_ok() && !cancelled);
+    }
+    result
 }
 
 /// The session-wide compaction default, overridden by the active model's own
@@ -770,15 +1017,22 @@ pub(crate) fn turn_policy_for(
     active: &ActiveModel,
     limits: xshell_execution::TurnLimits,
 ) -> TurnPolicy {
-    base.clone().with_limits(limits).with_compaction(
-        &session_default
-            .for_model(xshell_execution::ModelBudget {
-                max_history_bytes: active.max_history_bytes,
-                context_tokens: active.context_tokens,
-                reserve_output_tokens: active.reserve_output_tokens,
-            })
-            .unless_server_compacts(active.anthropic.compacts_on_server()),
-    )
+    // Subagents that run at the same time each need an adapter of their
+    // own, built from the same model as this turn's.
+    let model = active.clone();
+    let factory: xshell_execution::ModelFactory = Arc::new(move || build_adapter(&model, true));
+    base.clone()
+        .with_model_factory(factory)
+        .with_limits(limits)
+        .with_compaction(
+            &session_default
+                .for_model(xshell_execution::ModelBudget {
+                    max_history_bytes: active.max_history_bytes,
+                    context_tokens: active.context_tokens,
+                    reserve_output_tokens: active.reserve_output_tokens,
+                })
+                .unless_server_compacts(active.anthropic.compacts_on_server()),
+        )
 }
 
 /// The model's output hit the provider's token limit; the turn ends there.
@@ -955,9 +1209,13 @@ pub(crate) fn confirm_tool(call: &ToolCall, reason: GateReason) -> Result<Approv
         // is discarded rather than taken as the answer.
         crate::approval_keys::discard_line_typeahead()?;
         print!(
-            "{}Approve `{}`{why}? [y/N/q] ",
+            "{}{}",
             prompt_reset(),
-            escape_for_prompt(&tools::summary(call))
+            crate::chat::approval_prompt(
+                &escape_for_prompt(&tools::summary(call)),
+                &why,
+                "[y/N/q]"
+            )
         );
         io::stdout()
             .flush()
@@ -971,6 +1229,7 @@ pub(crate) fn confirm_tool(call: &ToolCall, reason: GateReason) -> Result<Approv
             return Ok(ApprovalDecision::AbortTurn);
         }
         if let Some(decision) = parse_approval_response(&answer) {
+            crate::chat::after_approval();
             return Ok(decision);
         }
         eprintln!("Please answer y (approve), n (deny), or q (abort turn).");
@@ -987,7 +1246,7 @@ pub(crate) fn parse_approval_response(answer: &str) -> Option<ApprovalDecision> 
 }
 
 pub(crate) fn print_tool_result(result: &str) {
-    print!("{}", format_tool_result(result));
+    print!("{}", crate::chat::tool_result(&format_tool_result(result)));
 }
 
 pub(crate) fn format_tool_result(result: &str) -> String {
