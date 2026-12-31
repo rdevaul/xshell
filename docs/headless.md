@@ -146,6 +146,13 @@ restrict the daemon's.
 | `ask` (default) | Prompted: answered by the approval channel if there is one, otherwise denied |
 | `auto` | Run, if the daemon's `max_approval` allows `auto`; otherwise lowered, with a warning |
 
+Without `--approval` and `XSHELL_APPROVAL`, the mode is `[agent] approval` from
+the configuration, and `ask` when that is unset too. A configuration that sets
+`approval = "auto"` therefore applies to headless runs as well as interactive
+ones; pass `--approval ask` to a run that must not inherit it.
+`[agent] high_security = true` lowers `auto` and `auto-sensitive` to `ask`
+wherever they came from.
+
 **Approval channel.** `--approval-channel FD` (on `run` and `wait`) names a
 file descriptor, 3 or above, that the run reads decisions from. For each
 `approval_needed` event, write one line:

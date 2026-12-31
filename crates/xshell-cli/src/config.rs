@@ -8,6 +8,7 @@ use std::sync::Arc;
 use xshell_adapters::AnthropicOptions;
 use xshell_audit::AuditConfig;
 use xshell_core::{AnthropicSettings, OpenAiSettings};
+use xshell_execution::ApprovalPolicy;
 use xshell_execution::{
     CommandCredential, CredentialCommandSpec, LimitSettings, Policy, PolicyConfig, TurnLimits,
 };
@@ -231,6 +232,36 @@ pub struct AgentConfig {
     pub limits: Option<String>,
     #[serde(default)]
     pub limit_profiles: BTreeMap<String, LimitSettings>,
+    /// The approval policy when neither --approval nor XSHELL_APPROVAL
+    /// chooses one; unset means "ask".
+    pub approval: Option<ApprovalPolicy>,
+    /// High security mode: `auto` and `auto-sensitive` are lowered to `ask`
+    /// for this client, whatever `approval`, --approval or XSHELL_APPROVAL
+    /// says. It does not change a session host's own `max_approval`.
+    #[serde(default)]
+    pub high_security: bool,
+}
+
+impl AgentConfig {
+    /// The approval policy for this process: the command line's, else the
+    /// configured one, else "ask"; high security clamps anything more
+    /// permissive than "ask" down to it, with a note saying so.
+    pub fn approval(&self, chosen: Option<ApprovalPolicy>) -> (ApprovalPolicy, Option<String>) {
+        let wanted = chosen.or(self.approval).unwrap_or_default();
+        if self.high_security
+            && matches!(wanted, ApprovalPolicy::Auto | ApprovalPolicy::AutoSensitive)
+        {
+            return (
+                ApprovalPolicy::Ask,
+                Some(
+                    "high security mode is on ([agent] high_security), so every agent command \
+                     asks first"
+                        .into(),
+                ),
+            );
+        }
+        (wanted, None)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -671,6 +702,26 @@ fn default_base_url(provider: Provider) -> &'static str {
 mod tests {
     use super::*;
     use crate::view::PaginationMode;
+
+    #[test]
+    fn approval_comes_from_the_command_line_then_the_configuration() {
+        let mut agent = AgentConfig::default();
+        assert_eq!(agent.approval(None).0, ApprovalPolicy::Ask);
+        agent.approval = Some(ApprovalPolicy::Auto);
+        assert_eq!(agent.approval(None).0, ApprovalPolicy::Auto);
+        assert_eq!(
+            agent.approval(Some(ApprovalPolicy::Off)).0,
+            ApprovalPolicy::Off
+        );
+        agent.high_security = true;
+        let (approval, note) = agent.approval(Some(ApprovalPolicy::AutoSensitive));
+        assert_eq!(approval, ApprovalPolicy::Ask);
+        assert!(note.is_some());
+        assert_eq!(
+            agent.approval(Some(ApprovalPolicy::Off)).0,
+            ApprovalPolicy::Off
+        );
+    }
 
     /// M-14: a configuration file that does not parse is reported by line,
     /// without its text.

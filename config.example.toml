@@ -82,6 +82,14 @@ ack_timeout_ms = 5000
 # stops the turn, so do not set it for a provider that reports none.
 # [agent]
 # limits = "default"
+# The approval policy when neither --approval nor XSHELL_APPROVAL chooses one:
+# "ask" (the default), "auto", "auto-sensitive" or "off". It applies to
+# headless runs (`xshell run`) as well as interactive ones.
+# approval = "ask"
+# High security: lower "auto" and "auto-sensitive" to "ask" for this client,
+# wherever they came from. A session host's own ceiling is
+# [session_fabric] max_approval.
+# high_security = false
 #
 # [agent.limit_profiles.relaxed]
 # wall_time = "12h"
