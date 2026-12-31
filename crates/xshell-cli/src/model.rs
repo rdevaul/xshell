@@ -31,6 +31,7 @@ it can only be used through that host"
             .flatten(),
         vision: active.vision,
         max_images: active.max_images,
+        context_tokens: active.context_tokens,
         anthropic: active.anthropic.clone(),
         openai: active.openai.clone(),
     })

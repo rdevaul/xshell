@@ -376,6 +376,9 @@ pub struct AdapterConfig {
     /// How many of the most recent images to send as images; earlier ones
     /// become placeholders. `None` sends them all.
     pub max_images: Option<usize>,
+    /// The model's context window in tokens. The Ollama provider runs the
+    /// model with it (`num_ctx`); the others leave it to the server.
+    pub context_tokens: Option<usize>,
     /// Settings for the Anthropic provider; ignored by the others, except
     /// `max_output_tokens`, which the OpenAI-compatible provider also sends.
     pub anthropic: xshell_core::AnthropicSettings,
@@ -458,7 +461,8 @@ pub fn build_adapter(config: &AdapterConfig) -> Result<Box<dyn AgentAdapter>> {
             Box::new(
                 OllamaAdapter::new(&config.base_url, &config.model)
                     .with_vision(config.vision)
-                    .with_max_images(config.max_images),
+                    .with_max_images(config.max_images)
+                    .with_context_tokens(config.context_tokens),
             )
         }
         "openai" => {
@@ -2363,6 +2367,7 @@ mod tests {
             api_key_command: None,
             vision: false,
             max_images: None,
+            context_tokens: None,
             anthropic: Default::default(),
             openai: xshell_core::OpenAiSettings {
                 api: api.map(str::to_owned),
