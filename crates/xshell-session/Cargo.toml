@@ -27,6 +27,7 @@ xshell-audit = { path = "../xshell-audit" }
 xshell-core = { path = "../xshell-core" }
 xshell-execution = { path = "../xshell-execution" }
 xshell-platform = { path = "../xshell-platform" }
+xshell-executor = { path = "../xshell-executor" }
 xshell-pty = { path = "../xshell-pty" }
 xshell-skills = { path = "../xshell-skills" }
 

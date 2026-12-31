@@ -36,6 +36,7 @@ fn an_executor_refuses_to_run_as_root() {
         socket: directory.path().join("executor.sock"),
         service_uid: 1,
         max_commands: 1,
+        exit_with_parent: None,
     })
     .unwrap_err();
     assert!(format!("{error:#}").contains("as root"), "{error:#}");
@@ -49,6 +50,7 @@ fn executor(service_uid: u32, max_commands: usize) -> (TempDir, PathBuf) {
         socket: socket.clone(),
         service_uid,
         max_commands,
+        exit_with_parent: None,
     })
     .unwrap();
     std::thread::spawn(move || server.run());
@@ -350,6 +352,7 @@ fn a_second_executor_does_not_take_over_a_served_socket() {
         socket,
         service_uid: own_uid(),
         max_commands: 4,
+        exit_with_parent: None,
     })
     .unwrap_err();
     assert!(
@@ -443,4 +446,63 @@ fn killing_the_relay_ends_the_command() {
     relay.kill().unwrap();
     relay.wait().unwrap();
     wait_for("the command to end", || !alive(command));
+}
+
+/// A stopped executor does not leave its commands running unsupervised:
+/// asked to terminate, or once the parent it was started for has gone, it
+/// ends them and exits.
+#[test]
+fn a_stopping_executor_ends_its_commands() {
+    if root() {
+        return;
+    }
+    for orphan in [false, true] {
+        let directory = TempDir::new().unwrap();
+        let socket = directory.path().join("executor.sock");
+        let pid_file = directory.path().join("pid");
+        let mut serve = Command::new(env!("CARGO_BIN_EXE_xshell-executor"));
+        serve
+            .args(["serve", "--socket"])
+            .arg(&socket)
+            .args(["--service-uid", &own_uid().to_string()])
+            .stdin(Stdio::null());
+        if orphan {
+            // A parent that is not this process: the executor is an orphan
+            // from the start.
+            serve.args(["--exit-with-parent", "1"]);
+        }
+        let mut executor = serve.spawn().unwrap();
+        if orphan {
+            let status = executor.wait().unwrap();
+            assert!(status.success(), "{status:?}");
+            continue;
+        }
+        wait_for("the executor's socket", || socket.exists());
+        let stream = start(&RelayConfig {
+            socket,
+            expect_uid: own_uid(),
+            request: request(
+                &format!("echo $$ > {}; exec sleep 600", pid_file.display()),
+                directory.path(),
+            ),
+        })
+        .unwrap();
+        wait_for("the command to record its pid", || {
+            std::fs::read_to_string(&pid_file).is_ok_and(|text| text.trim().parse::<i32>().is_ok())
+        });
+        let command: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: kill(2) takes no pointers; the pid is the executor this
+        // test started and still holds.
+        unsafe {
+            libc::kill(executor.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let status = executor.wait().unwrap();
+        assert!(status.success(), "{status:?}");
+        wait_for("the command to end", || !alive(command));
+        drop(stream);
+    }
 }

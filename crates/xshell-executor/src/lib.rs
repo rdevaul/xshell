@@ -18,4 +18,4 @@ mod server;
 
 pub use client::{RELAY_REFUSED, RELAY_UNREACHABLE, RelayConfig, relay, start};
 pub use protocol::{ExitReport, PROTOCOL_VERSION, Request, permitted_variable};
-pub use server::{DEFAULT_MAX_COMMANDS, ServeConfig, Server};
+pub use server::{DEFAULT_MAX_COMMANDS, ServeConfig, Server, stop_on_termination};
