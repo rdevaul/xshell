@@ -216,3 +216,16 @@ turn into `-`), and `⏎` on nothing keeps `chat-1`. `//name NAME` renames the
 current session at any time, and `//name` alone asks. Renaming needs an
 xshelld that speaks session protocol 44; after upgrading, run
 `xshelld service restart`.
+
+`//sessions` (also `//session` and `//resume`) opens the session picker
+under the prompt: every session on the connected hosts with what it is
+doing, its model and host, the current one marked *here*, and *+ new
+session* at the end. `↑` `↓` (or `k` `j`) choose, `⏎` opens (the current
+one picks up a turn or program left running in it), `esc` closes. It is in
+gold with the waiting scanner, like every question. `//resume NAME` switches
+straight to a session. `//models` is `//model list`.
+
+Everything xshell prints itself, `//` commands included, keeps the chat's
+left margin: `println!` and `eprintln!` in `xshell-cli` go through
+`chat::say`, which sets each line in while the chat screen is drawn. `$`
+commands keep it too, whether they run here or in xshelld.

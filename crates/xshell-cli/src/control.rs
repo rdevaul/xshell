@@ -59,8 +59,9 @@ control commands:
   //history         list input entered in this xshell client
   //status          show local session state
   //connect DEST    connect to xshelld on an SSH host
-  //sessions        list named sessions on connected hosts
-  //resume          resume the current session's agent turn or interactive process
+  //sessions        choose a session to open, or pick up what runs in this one
+                    (also //session, //resume)
+  //resume NAME     switch to a session
   //stop            stop the current session's agent turn or interactive process
   //new [NAME]      create and switch to a new session (asks for a name)
   //name NAME       rename the current session
@@ -70,20 +71,20 @@ control commands:
   //audit [SESSION] browse the audit trail (auditing must be on)
   //audit status    show audit session state
   //model           show the active model profile
-  //model list      list configured model profiles
+  //model list      list configured model profiles (also //models)
   //model NAME      switch profiles and start a fresh conversation
   //limits          show the turn limits that apply and the known profiles
   //limits NAME     use the named limit profile for following turns
   //attach PATH     attach an image on the session host to your next message
                     (vision models); //attach --local PATH takes it from this machine
   //attach          list pending attachments; //attach --clear drops them
-  //agent            show active agent capabilities
-  //tools            show tools exposed to the active agent
+  //agent           show active agent capabilities
+  //tools           show tools exposed to the active agent
   //view [OPTIONS] PATH
-                     render a Markdown or reStructuredText file
-                     (--as VIEWER, --paginate, --no-paginate), or open
-                     an image in this machine's image viewer
-  //quit             detach from the current session and exit xshell"
+                    render a Markdown or reStructuredText file
+                    (--as VIEWER, --paginate, --no-paginate), or open
+                    an image in this machine's image viewer
+  //quit            detach from the current session and exit xshell"
         ),
         ControlCommand::History => {
             unreachable!("history is handled by the REPL")
@@ -186,16 +187,7 @@ pub(crate) fn run_shell(command: &str, cwd: &mut PathBuf) -> Result<String> {
 
     let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
     let status = if xshell_pty::controller_is_terminal() {
-        // In the chat screen the output stays out of the margins.
-        let inset = if crate::chat::active() {
-            xshell_pty::Inset {
-                left: crate::chat::MARGIN.len() as u16,
-                right: crate::chat::RIGHT_PAD as u16,
-            }
-        } else {
-            xshell_pty::Inset::default()
-        };
-        xshell_pty::run_inset(command, cwd, inset)?
+        xshell_pty::run_inset(command, cwd, crate::chat::inset())?
     } else {
         Command::new(&shell)
             .arg("-lc")

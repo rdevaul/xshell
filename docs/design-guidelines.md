@@ -69,8 +69,13 @@ Bold is for the chosen answer and for problems only. Italics are for asides
 ## Layout
 
 - **Margins.** The chat keeps a two-column margin on both sides; the input
-  marker lives in the left margin. Tool output and notes indent three
-  columns.
+  marker lives in the left margin. Nothing else may print there: xshell's
+  own output goes through `chat::say` (every `println!` in the crate does),
+  and `$` commands run with the margin as an inset, locally and through
+  xshelld. Tool output and notes indent three columns.
+- **Pickers** (sessions) open under the prompt: a gold title, rows with the
+  chosen one marked by a gold `›`, grey details, and the keys on the last
+  row. They clear themselves once answered.
 - **Centred screen, left-aligned blocks.** The welcome screen centres its
   lines, but anything that reads as a list or a form (saved chats, models,
   the setup questions) is one block: centred as a whole, its lines aligned

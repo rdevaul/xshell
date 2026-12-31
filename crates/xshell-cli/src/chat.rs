@@ -269,6 +269,53 @@ fn redraw_after_resize(columns: usize, rows: usize) {
 /// rule and the model bar.
 const BAR_ROWS: usize = 5;
 
+/// The margins a program's output keeps in the chat screen; none outside it.
+pub(crate) fn inset() -> xshell_pty::Inset {
+    if active() {
+        xshell_pty::Inset {
+            left: MARGIN.len() as u16,
+            right: RIGHT_PAD as u16,
+        }
+    } else {
+        xshell_pty::Inset::default()
+    }
+}
+
+/// Print `text` from xshell itself (a list, a status) inside the margin,
+/// each line set in like the transcript; plain outside the chat screen.
+pub(crate) fn say(text: &str) {
+    if active() {
+        write_now(&set_in(text));
+    } else {
+        std::println!("{text}");
+    }
+}
+
+/// As [`say`], for errors and warnings: standard error.
+pub(crate) fn say_err(text: &str) {
+    if active() {
+        let mut err = std::io::stderr().lock();
+        let _ = err.write_all(set_in(text).as_bytes());
+        let _ = err.flush();
+    } else {
+        std::eprintln!("{text}");
+    }
+}
+
+/// `text` with each line moved in past the margin. A line that starts by
+/// moving the cursor itself (a carriage return) is left alone.
+fn set_in(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.split('\n') {
+        if !line.is_empty() && !line.starts_with('\r') && !line.starts_with(MARGIN) {
+            out.push_str(MARGIN);
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 /// Draw the bars again after a full-screen program has had the terminal.
 pub(crate) fn repaint() {
     if active() {
@@ -1349,7 +1396,7 @@ pub(crate) fn notice(text: &str) {
     if active() {
         write_now(&format!("\r\x1b[K{TOOL_INDENT}{}{text}{RESET}\n", grey()));
     } else {
-        eprintln!("\r\nxshell: {text}");
+        std::eprintln!("\r\nxshell: {text}");
     }
 }
 
@@ -1369,12 +1416,13 @@ pub(crate) fn suggestion(typed: &str, suggested: &str) -> String {
     )
 }
 
-/// Ask the person for a line of text: the question in gold over a gold
-/// `›`, while the bottom row runs the waiting scanner. None for esc, or
-/// when nothing could be read.
-pub(crate) fn ask(question: &str, hint: &str) -> Option<String> {
-    let styled = active();
-    if styled {
+/// xshell waits on the person (a question, a list to choose from): the
+/// bottom row runs the gold scanner, and glitches back into the logo after.
+pub(crate) fn waiting(on: bool) {
+    if !active() {
+        return;
+    }
+    if on {
         if let Ok(mut start) = AWAIT_START.lock() {
             *start = Some(Instant::now());
         }
@@ -1382,7 +1430,26 @@ pub(crate) fn ask(question: &str, hint: &str) -> Option<String> {
         if let Ok(mut ended) = ENDED.lock() {
             *ended = None;
         }
-        start_ticking();
+    } else {
+        ASKING.store(false, Ordering::Relaxed);
+        ENDED_WAITING.store(true, Ordering::Relaxed);
+        if let Ok(mut end) = AWAIT_END.lock() {
+            *end = Some(Instant::now());
+        }
+        if let Ok(mut ended) = ENDED.lock() {
+            *ended = Some(Instant::now());
+        }
+    }
+    start_ticking();
+}
+
+/// Ask the person for a line of text: the question in gold over a gold
+/// `›`, while the bottom row runs the waiting scanner. None for esc, or
+/// when nothing could be read.
+pub(crate) fn ask(question: &str, hint: &str) -> Option<String> {
+    let styled = active();
+    if styled {
+        waiting(true);
         write_now(&format!(
             "\r\x1b[K{TOOL_INDENT}{}{question}{}  {hint}{RESET}\n{TOOL_INDENT}\x1b[1m{}›{RESET} ",
             gold(),
@@ -1396,17 +1463,7 @@ pub(crate) fn ask(question: &str, hint: &str) -> Option<String> {
     let mut line = String::new();
     let read = std::io::stdin().read_line(&mut line);
     if styled {
-        // The scanner glitches back into the logo, as after a cancelled
-        // approval.
-        ASKING.store(false, Ordering::Relaxed);
-        ENDED_WAITING.store(true, Ordering::Relaxed);
-        if let Ok(mut end) = AWAIT_END.lock() {
-            *end = Some(Instant::now());
-        }
-        if let Ok(mut ended) = ENDED.lock() {
-            *ended = Some(Instant::now());
-        }
-        start_ticking();
+        waiting(false);
     }
     match read {
         Ok(0) | Err(_) => None,
@@ -1420,7 +1477,7 @@ pub(crate) fn agent_error(text: &str) {
     if active() {
         write_now(&format!("{TOOL_INDENT}{}{text}{RESET}\n", grey()));
     } else {
-        eprintln!("xshell agent error: {text}");
+        std::eprintln!("xshell agent error: {text}");
     }
 }
 

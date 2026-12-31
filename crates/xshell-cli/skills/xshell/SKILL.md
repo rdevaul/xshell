@@ -28,7 +28,7 @@ the `//command` rather than running shell commands for it.
 
 - `//help` — every route and command.
 - `//status` — model, session, working directory, approval mode, audit.
-- `//model`, `//model list`, `//model NAME` — show, list, or switch the model
+- `//model`, `//model list` (or `//models`), `//model NAME` — show, list, or switch the model
   profile (a switch starts a fresh conversation).
 - `//limits`, `//limits NAME` — turn limits (`default`, `relaxed`, or one
   from the configuration).
@@ -36,8 +36,10 @@ the `//command` rather than running shell commands for it.
   xshelld; without NAME it starts as `chat-N` and asks for a name. With
   sessions off it starts the conversation over in place.
 - `//name NAME` — rename the current session (the first one is `default`).
-- `//sessions`, `//switch NAME`, `//resume`, `//stop`, `//detach`, `//close`
-  — named sessions (need the session service, below).
+- `//sessions` (also `//session`, `//resume`) — a picker of sessions;
+  `//resume NAME` or `//switch NAME` goes straight to one. `//stop`,
+  `//detach`, `//close` — the rest of the session commands (they need the
+  session service, below).
 - `//connect user@host` — attach to xshelld on another machine over SSH.
 - `//attach PATH` — an image for your next message (vision models);
   `//attach --local PATH` takes it from the person's machine.

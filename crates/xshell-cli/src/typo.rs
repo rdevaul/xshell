@@ -7,7 +7,8 @@ use std::os::fd::AsRawFd;
 /// The control commands, without their `//`.
 const COMMANDS: &[&str] = &[
     "agent", "attach", "audit", "close", "connect", "detach", "exit", "help", "history", "limits",
-    "model", "new", "quit", "resume", "sessions", "status", "stop", "switch", "tools", "view",
+    "model", "models", "name", "new", "quit", "resume", "session", "sessions", "status", "stop",
+    "switch", "tools", "view",
 ];
 
 /// Edits (insert, delete, replace, swap two neighbours) from `a` to `b`.
@@ -53,8 +54,12 @@ pub(crate) fn suggest(name: &str) -> Option<&'static str> {
         .copied()
         .filter(|command| command.starts_with(&name))
         .collect();
-    if let [only] = starts.as_slice() {
-        return Some(only);
+    // The only command it begins, or the shortest when the others are that
+    // one spelled longer (session, sessions).
+    if let Some(shortest) = starts.iter().min_by_key(|command| command.len())
+        && starts.iter().all(|command| command.starts_with(shortest))
+    {
+        return Some(shortest);
     }
     let allowed = if name.chars().count() <= 3 { 1 } else { 2 };
     let mut scored: Vec<(usize, &str)> = COMMANDS
@@ -127,14 +132,17 @@ mod tests {
 
     #[test]
     fn near_misses_find_the_command() {
+        assert_eq!(suggest("sesion"), Some("session"));
         assert_eq!(suggest("sesions"), Some("sessions"));
+        assert_eq!(suggest("modles"), Some("models"));
         assert_eq!(suggest("sessoins"), Some("sessions"));
         assert_eq!(suggest("hepl"), Some("help"));
         assert_eq!(suggest("modle"), Some("model"));
         assert_eq!(suggest("stauts"), Some("status"));
         assert_eq!(suggest("swtich"), Some("switch"));
         assert_eq!(suggest("nwe"), Some("new"));
-        assert_eq!(suggest("ses"), Some("sessions"));
+        assert_eq!(suggest("ses"), Some("session"));
+        assert_eq!(suggest("nam"), Some("name"));
         assert_eq!(suggest("Help"), Some("help"));
     }
 

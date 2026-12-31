@@ -319,7 +319,7 @@ pub(crate) fn run_pty_focus_loop(
     escape_prefix: u8,
 ) -> Result<TerminalFocusOutcome> {
     loop {
-        let result = stream.relay(escape_prefix);
+        let result = stream.relay_inset(escape_prefix, crate::chat::inset());
         sessions.remember_pty_cursor(stream.cursor());
         let action = result?;
         if !matches!(action, xshell_pty::DuplexPtyOutcome::Exited(_)) {

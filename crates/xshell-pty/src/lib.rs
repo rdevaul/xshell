@@ -399,6 +399,19 @@ pub fn relay_remote(
 pub fn relay_duplex(
     transport_fd: RawFd,
     escape_prefix: u8,
+    send: impl FnMut(DuplexPtyCommand) -> Result<()>,
+    receive: impl FnMut() -> Result<DuplexPtyEvent>,
+) -> Result<DuplexPtyOutcome> {
+    relay_duplex_inset(transport_fd, escape_prefix, Inset::default(), send, receive)
+}
+
+/// As [`relay_duplex`], with the program's output set in by `inset` outside
+/// the alternate screen, as [`run_inset`] does for a local command: the
+/// remote PTY is told the terminal is that much narrower.
+pub fn relay_duplex_inset(
+    transport_fd: RawFd,
+    escape_prefix: u8,
+    inset: Inset,
     mut send: impl FnMut(DuplexPtyCommand) -> Result<()>,
     mut receive: impl FnMut() -> Result<DuplexPtyEvent>,
 ) -> Result<DuplexPtyOutcome> {
@@ -413,6 +426,7 @@ pub fn relay_duplex(
         terminal_fd,
         transport_fd,
         escape_prefix,
+        inset,
         io::stdout(),
         &mut send,
         &mut receive,
@@ -421,14 +435,30 @@ pub fn relay_duplex(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn relay_duplex_inner(
     terminal_fd: RawFd,
     transport_fd: RawFd,
     escape_prefix: u8,
-    mut output: impl Write,
+    inset: Inset,
+    output: impl Write,
     send: &mut impl FnMut(DuplexPtyCommand) -> Result<()>,
     receive: &mut impl FnMut() -> Result<DuplexPtyEvent>,
 ) -> Result<DuplexPtyOutcome> {
+    let mut output = InsetOutput::new(output, inset.left);
+    // The size the remote program is told: narrower by the inset, except on
+    // the alternate screen, which is the program's own.
+    let told = |size: PtySize, alternate: bool| {
+        if alternate {
+            size
+        } else {
+            let taken = inset.left.saturating_add(inset.right);
+            PtySize {
+                columns: size.columns.saturating_sub(taken).max(20.min(size.columns)),
+                ..size
+            }
+        }
+    };
     let mut size = terminal_size(terminal_fd)
         .map(PtySize::from)
         .unwrap_or_default();
@@ -470,8 +500,17 @@ fn relay_duplex_inner(
         if descriptors[1].revents & libc::POLLIN != 0 {
             match receive()? {
                 DuplexPtyEvent::Output(bytes) => {
-                    output.write_all(&bytes)?;
-                    output.flush()?;
+                    // Into or out of the alternate screen: the program's
+                    // width changes with it.
+                    if output.feed(&bytes)?
+                        && size_sent
+                        && !send_duplex_command(
+                            send,
+                            DuplexPtyCommand::Resize(told(size, output.alternate)),
+                        )?
+                    {
+                        continue;
+                    }
                 }
                 DuplexPtyEvent::Exit(status) => return Ok(DuplexPtyOutcome::Exited(status)),
                 DuplexPtyEvent::Error(message) => bail!("remote PTY failed: {message}"),
@@ -481,7 +520,7 @@ fn relay_duplex_inner(
         }
 
         if !size_sent {
-            if !send_duplex_command(send, DuplexPtyCommand::Resize(size))? {
+            if !send_duplex_command(send, DuplexPtyCommand::Resize(told(size, output.alternate)))? {
                 continue;
             }
             size_sent = true;
@@ -504,11 +543,13 @@ fn relay_duplex_inner(
                 }
                 if let Some(action) = action {
                     if action == ControllerAction::Help {
-                        output.write_all(
+                        output.feed(
                             b"\r\n[xshell: d detach | s switch | l last | n/p next/previous | q terminate | ? help]\r\n",
                         )?;
-                        output.flush()?;
-                        if !send_duplex_command(send, DuplexPtyCommand::Resize(size))? {
+                        if !send_duplex_command(
+                            send,
+                            DuplexPtyCommand::Resize(told(size, output.alternate)),
+                        )? {
                             continue;
                         }
                     } else {
@@ -531,7 +572,10 @@ fn relay_duplex_inner(
             .map(PtySize::from)
             .unwrap_or(size);
         if updated != size {
-            if !send_duplex_command(send, DuplexPtyCommand::Resize(updated))? {
+            if !send_duplex_command(
+                send,
+                DuplexPtyCommand::Resize(told(updated, output.alternate)),
+            )? {
                 continue;
             }
             size = updated;
@@ -750,6 +794,12 @@ impl<W: Write> InsetOutput<W> {
 
     /// Write `bytes`, set in; returns whether the alternate screen changed.
     fn feed(&mut self, bytes: &[u8]) -> io::Result<bool> {
+        // No inset: as it comes (a cursor move of 0 would still move one).
+        if self.left == 0 {
+            self.inner.write_all(bytes)?;
+            self.inner.flush()?;
+            return Ok(false);
+        }
         let mut input = std::mem::take(&mut self.pending);
         input.extend_from_slice(bytes);
         let was = self.alternate;
@@ -1662,6 +1712,7 @@ mod tests {
             slave.as_raw_fd(),
             transport.as_raw_fd(),
             0x1d,
+            Inset::default(),
             Vec::new(),
             &mut |_| {
                 sent = true;

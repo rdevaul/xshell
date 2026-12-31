@@ -513,3 +513,62 @@ mod naming_tests {
         );
     }
 }
+
+/// The session picker: every session on the connected hosts, the current
+/// one first chosen, and a new session at the end. The answer is the
+/// command it stands for: //switch to it, //resume for the current one
+/// (anything left running in it), or //new.
+pub(crate) fn pick_session(
+    sessions: &mut SessionRuntime,
+) -> Result<Option<xshell_core::InputRoute>> {
+    use xshell_core::{ControlCommand, InputRoute};
+    let current = sessions.active().map(|session| session.id.clone());
+    let catalog = sessions.list()?;
+    let mut items: Vec<crate::picker::Item> = catalog
+        .iter()
+        .map(|session| {
+            let here = current.as_deref() == Some(session.id.as_str());
+            crate::picker::Item {
+                label: session.name.clone(),
+                detail: format!(
+                    "{} · {} · {}{}",
+                    session_activity_label(&session.activity),
+                    session.model.model,
+                    session.host_alias,
+                    if here { " · here" } else { "" }
+                ),
+            }
+        })
+        .collect();
+    items.push(crate::picker::Item {
+        label: "+ new session".into(),
+        detail: "asks for a name".into(),
+    });
+    let start = catalog
+        .iter()
+        .position(|session| current.as_deref() == Some(session.id.as_str()))
+        .unwrap_or(0);
+    let count = catalog.len();
+    let Some(chosen) = crate::picker::pick(
+        "sessions",
+        &format!(
+            "{count} on {}",
+            if count == 1 {
+                "this host"
+            } else {
+                "connected hosts"
+            }
+        ),
+        &items,
+        start,
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(match catalog.get(chosen) {
+        None => InputRoute::Control(ControlCommand::New(Vec::new())),
+        Some(session) if current.as_deref() == Some(session.id.as_str()) => {
+            InputRoute::Control(ControlCommand::Resume(Vec::new()))
+        }
+        Some(session) => InputRoute::Control(ControlCommand::Switch(vec![session.id.clone()])),
+    }))
+}

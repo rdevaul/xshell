@@ -1,3 +1,25 @@
+// xshell's own output keeps the chat screen's left margin: every
+// `println!` and `eprintln!` in this crate goes through `chat::say`, which
+// sets each line in while the chat screen is drawn and prints as usual
+// otherwise. Defined before the modules so it covers all of them.
+macro_rules! println {
+    () => {
+        $crate::chat::say("")
+    };
+    ($($arg:tt)*) => {
+        $crate::chat::say(&format!($($arg)*))
+    };
+}
+
+macro_rules! eprintln {
+    () => {
+        $crate::chat::say_err("")
+    };
+    ($($arg:tt)*) => {
+        $crate::chat::say_err(&format!($($arg)*))
+    };
+}
+
 mod approval_keys;
 mod attach;
 mod audit;
@@ -8,6 +30,7 @@ mod config;
 mod control;
 mod headless;
 mod model;
+mod picker;
 mod pty_ui;
 mod session;
 mod sessions_ui;
@@ -558,6 +581,26 @@ async fn run() -> Result<()> {
             _ => line,
         };
         let route = apply_sticky_shell_mode(classify_input(&line), &mut sticky_shell);
+        // //sessions, //session and //resume open the session picker;
+        // //resume NAME switches straight to it.
+        let route = match route {
+            InputRoute::Control(ControlCommand::Resume(names)) if !names.is_empty() => {
+                InputRoute::Control(ControlCommand::Switch(names))
+            }
+            InputRoute::Control(ControlCommand::Sessions | ControlCommand::Resume(_))
+                if sessions.enabled() && chat::active() =>
+            {
+                match sessions_ui::pick_session(&mut sessions) {
+                    Ok(Some(route)) => route,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        eprintln!("xshell: {}", crate::util::shown(&error));
+                        continue;
+                    }
+                }
+            }
+            route => route,
+        };
         if !matches!(route, InputRoute::Empty) {
             // Control commands never reach the daemon; always record them.
             // Agent and shell input is recorded by whichever process runs it.

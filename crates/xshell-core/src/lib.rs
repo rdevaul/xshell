@@ -90,10 +90,12 @@ fn parse_control(input: &str) -> ControlCommand {
         "audit" => ControlCommand::Audit(args),
         "tools" => ControlCommand::Tools,
         "model" => ControlCommand::Model(args),
+        // //models is //model list.
+        "models" if args.is_empty() => ControlCommand::Model(vec!["list".into()]),
         "limits" => ControlCommand::Limits(args),
         "agent" => ControlCommand::Agent(args),
         "connect" => ControlCommand::Connect(args),
-        "sessions" => ControlCommand::Sessions,
+        "sessions" | "session" => ControlCommand::Sessions,
         "resume" => ControlCommand::Resume(args),
         "stop" => ControlCommand::Stop(args),
         "new" => ControlCommand::New(args),
@@ -1157,6 +1159,14 @@ mod tests {
         assert_eq!(
             classify_input("//new bees --durable"),
             InputRoute::Control(ControlCommand::New(vec!["bees".into(), "--durable".into()]))
+        );
+        assert_eq!(
+            classify_input("//session"),
+            InputRoute::Control(ControlCommand::Sessions)
+        );
+        assert_eq!(
+            classify_input("//models"),
+            InputRoute::Control(ControlCommand::Model(vec!["list".into()]))
         );
         assert_eq!(
             classify_input("//name my-project"),
