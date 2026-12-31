@@ -33,7 +33,7 @@ grey.
 
 | Role | 24-bit | 256 | Used for |
 |---|---|---|---|
-| Background | `#0b0b0e` | — | Set with OSC 11 for the session, put back with OSC 111; `XSHELL_WELCOME_BACKGROUND=terminal` keeps the terminal's |
+| Background | the terminal's own | — | Never painted over by default. `XSHELL_WELCOME_BACKGROUND=design` sets the design's `#0b0b0e` with OSC 11 for the session and puts the terminal's back with OSC 111 |
 | Text | terminal default | — | Replies, typed input, questions being asked, key names |
 | Red | `#ec2a1e` (236, 42, 30) | 160 / 197 | The `xshell` word, the model dot when it answers, the prompt `›`, ✓, `current` in pickers. Warm, toward fire, in 24-bit colour |
 | Red gradient | `#fc5414` → `#e81e28` | 197 → 160 | The `xshell` word and the model name: orange-red into red |
