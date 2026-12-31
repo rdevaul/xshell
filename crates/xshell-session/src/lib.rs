@@ -10,6 +10,7 @@ mod model;
 mod protocol;
 mod pty;
 mod pty_stream;
+mod recap;
 mod registry;
 pub mod skills;
 mod turns;
@@ -42,9 +43,9 @@ pub use model::{
     PtySize, PtyTicket, RENAME_PROTOCOL_VERSION, SESSION_PROTOCOL_VERSION, SKILLS_PROTOCOL_VERSION,
     SUBAGENT_MODELS_PROTOCOL_VERSION, SensitivityAction, SensitivityClass, SessionActivity,
     SessionConfig, SessionCreation, SessionDescriptor, SessionEvent, SessionEventKind,
-    SessionSkill, SessionSnapshot, SessionStatus, SessionTools, ShellCompletionCandidate,
-    ShellCompletionResult, SubagentBindings, TurnAuditRef, TurnFailureReason, TurnInput,
-    ViewResource, Visibility, negotiate_protocol, speaks_protocol,
+    SessionRecap, SessionSkill, SessionSnapshot, SessionStatus, SessionTools,
+    ShellCompletionCandidate, ShellCompletionResult, SubagentBindings, TurnAuditRef,
+    TurnFailureReason, TurnInput, ViewResource, Visibility, negotiate_protocol, speaks_protocol,
 };
 pub use protocol::{ClientRequest, MAX_UPLOAD_IMAGE_BYTES, ServerResponse};
 pub use pty::{PtyAudit, PtyClaim, PtyCoordinator, PtyReadResult};

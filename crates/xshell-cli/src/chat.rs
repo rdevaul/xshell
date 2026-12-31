@@ -87,7 +87,7 @@ fn tool_gold() -> String {
     gold()
 }
 fn hot_red() -> String {
-    fg(225, 15, 50, 197)
+    fg(236, 42, 30, 197)
 }
 
 fn size() -> (usize, usize) {
@@ -142,6 +142,28 @@ static AWAITING: AtomicBool = AtomicBool::new(false);
 /// ended: the bottom row blends into the scanner and back.
 static AWAIT_START: Mutex<Option<Instant>> = Mutex::new(None);
 static AWAIT_END: Mutex<Option<Instant>> = Mutex::new(None);
+/// What puts the cursor back after a redraw: shown where typing goes (the
+/// prompt, an approval, a question), left hidden through a turn or a
+/// picker.
+fn cursor_back() -> &'static str {
+    let typing = !CURSOR_HIDDEN.load(Ordering::Relaxed)
+        && (!WORKING.load(Ordering::Relaxed)
+            || AWAITING.load(Ordering::Relaxed)
+            || ASKING.load(Ordering::Relaxed));
+    if typing { "\x1b[?25h" } else { "" }
+}
+
+/// A picker is open: the cursor stays hidden until it closes.
+static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Keep the cursor hidden (a picker draws its own choice), or let it show.
+pub(crate) fn hide_cursor(hidden: bool) {
+    CURSOR_HIDDEN.store(hidden, Ordering::Relaxed);
+    if !hidden {
+        write_now("\x1b[?25h");
+    }
+}
+
 /// xshell itself is asking the person something (outside a turn): the
 /// bottom row runs the waiting scanner as it does for an approval.
 static ASKING: AtomicBool = AtomicBool::new(false);
@@ -258,7 +280,8 @@ fn redraw_after_resize(columns: usize, rows: usize) {
     out.push_str(&format!("\x1b[{BAR_ROWS}A\x1b7\x1b[1E\x1b[J"));
     out.push_str(&format!("\x1b[1;{}r", rows - BAR_ROWS));
     out.push_str(&bars_body(columns, rows));
-    out.push_str("\x1b8\x1b[?25h");
+    out.push_str("\x1b8");
+    out.push_str(cursor_back());
     write_now(&out);
     if let Ok(mut last) = LAST_BAR.lock() {
         last.clear();
@@ -268,6 +291,119 @@ fn redraw_after_resize(columns: usize, rows: usize) {
 /// The rows under the scroll region: two blank rows, the session row, the
 /// rule and the model bar.
 const BAR_ROWS: usize = 5;
+
+/// The session whose recap the chat shows: the local daemon's socket and
+/// the session's id.
+static RECAP_WATCH: Mutex<Option<(std::path::PathBuf, String)>> = Mutex::new(None);
+static RECAP_WATCHING: AtomicBool = AtomicBool::new(false);
+
+/// Follow the active session's recap (docs/recap.md): xshelld writes one
+/// once the session has been idle a while, and the chat shows it above the
+/// input, as it does a session's recap on switching to it. Only for a
+/// session on this machine; `None` stops showing them.
+pub(crate) fn watch_recaps(target: Option<(std::path::PathBuf, String)>) {
+    if !active() {
+        return;
+    }
+    if let Ok(mut watch) = RECAP_WATCH.lock() {
+        *watch = target;
+    }
+    if RECAP_WATCHING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let every = std::env::var("XSHELL_RECAP_WATCH_SECS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .map_or(Duration::from_secs(5), Duration::from_secs);
+    std::thread::spawn(move || {
+        // The recap last shown, and for which session.
+        let mut shown: Option<(String, u64)> = None;
+        while active() {
+            std::thread::sleep(every);
+            let busy = WORKING.load(Ordering::Relaxed) || ASKING.load(Ordering::Relaxed);
+            let Some((socket, session_id)) =
+                RECAP_WATCH.lock().ok().and_then(|watch| watch.clone())
+            else {
+                continue;
+            };
+            if busy {
+                continue;
+            }
+            let recap = xshell_session::SessionClient::connect(&socket, env!("CARGO_PKG_VERSION"))
+                .and_then(|mut client| client.list())
+                .ok()
+                .and_then(|sessions| {
+                    sessions
+                        .into_iter()
+                        .find(|session| session.id == session_id)
+                })
+                .and_then(|session| session.recap);
+            let Some(recap) = recap else {
+                continue;
+            };
+            let key = (session_id.clone(), recap.made_at_unix_ms);
+            if shown.as_ref() == Some(&key) {
+                continue;
+            }
+            shown = Some(key);
+            show_recap(&recap.title, &recap.summary);
+        }
+        RECAP_WATCHING.store(false, Ordering::Relaxed);
+    });
+}
+
+/// The recap row: a grey bar in the margin, then "Recap: " and the title
+/// in bold, then the sentence, all grey, cut with … to fit between the
+/// margins.
+pub(crate) fn recap_line(title: &str, summary: &str, columns: usize) -> String {
+    let room = columns.saturating_sub(MARGIN.len() + RIGHT_PAD);
+    let head = format!("Recap: {title}.");
+    let head_shown: String = head.chars().take(room).collect();
+    let left = room.saturating_sub(head_shown.chars().count());
+    let rest = format!(" {summary}");
+    let rest = if rest.chars().count() <= left {
+        rest
+    } else if left == 0 {
+        String::new()
+    } else {
+        let mut cut: String = rest.chars().take(left - 1).collect();
+        cut.push('…');
+        cut
+    };
+    if !styled() {
+        return format!("{MARGIN}{head_shown}{rest}");
+    }
+    format!(
+        "{}▌{RESET} \x1b[1m{}{head_shown}{RESET}{}{rest}{RESET}",
+        fg(110, 106, 101, 243),
+        grey(),
+        grey()
+    )
+}
+
+/// Put the recap row above the line being typed, leaving that line and
+/// the cursor as they are. The scroll region moves up two rows (index at
+/// its foot, which every terminal does), the input line with it; then two
+/// rows open above the input, pushing it back down, and the recap goes in
+/// the first. The cursor is saved again before each restore, since some
+/// terminals restore a saved cursor only once.
+fn show_recap(title: &str, summary: &str) {
+    let (columns, rows) = size();
+    if rows < 8 {
+        return;
+    }
+    let line = recap_line(title, summary, columns);
+    let foot = rows - BAR_ROWS;
+    write_now(&format!(
+        "\x1b[?25l\x1b7\x1b[{foot};1H\x1bD\x1bD\x1b8\x1b7\x1b[2A\r\x1b[2L{line}\x1b[K\x1b8{}",
+        cursor_back()
+    ));
+}
+
+/// The terminal's width.
+pub(crate) fn columns() -> usize {
+    size().0
+}
 
 /// The margins a program's output keeps in the chat screen; none outside it.
 pub(crate) fn inset() -> xshell_pty::Inset {
@@ -495,7 +631,9 @@ pub(crate) fn before_prompt(first: bool) {
     }
     AT_LINE_START.store(true, Ordering::Relaxed);
     set_title();
+    // The prompt is where typing goes: the cursor shows there.
     let mut out = String::from(RESET);
+    out.push_str("\x1b[?25h");
     out.push_str(&frame_text());
     // One blank row before the next input; a reply already ends with one,
     // so it gets two.
@@ -671,11 +809,15 @@ fn redraw_model_bar() {
         }
         last.clone_from(&line);
     }
+    // The cursor is shown again only where typing goes: at the prompt, an
+    // approval or a question. Through a turn or a picker it stays hidden,
+    // or each frame would flash it wherever the output stopped.
+    let show = cursor_back();
     write_now(&format!(
         // Overwritten in place, then the rest of the row cleared: no flicker.
         // The cursor is hidden while it visits the bar, so a slow link
         // never shows it jumping.
-        "\x1b[?25l\x1b7\x1b[{rows};1H{line}\x1b[K\x1b8\x1b[?25h"
+        "\x1b[?25l\x1b7\x1b[{rows};1H{line}\x1b[K\x1b8{show}"
     ));
     set_title();
 }
@@ -1717,6 +1859,36 @@ pub(crate) fn highlight_prompt(prompt: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_recap_row_fits_between_the_margins() {
+        let strip = |text: &str| -> String {
+            let mut out = String::new();
+            let mut escape = false;
+            for ch in text.chars() {
+                match (escape, ch) {
+                    (false, '\x1b') => escape = true,
+                    (true, ch) if ch.is_ascii_alphabetic() => escape = false,
+                    (true, _) => {}
+                    (false, ch) => out.push(ch),
+                }
+            }
+            out
+        };
+        let line = strip(&recap_line(
+            "Designing the xshell recap",
+            "We're working in this session to build the idle recap feature of xshell.",
+            60,
+        ));
+        assert_eq!(line.chars().count(), 58, "{line}");
+        // Styled, the margin holds a grey bar; plain, it stays blank.
+        let body = line.trim_start_matches(['▌', ' ']);
+        assert!(
+            body.starts_with("Recap: Designing the xshell recap. We're"),
+            "{line}"
+        );
+        assert!(line.ends_with('…'), "{line}");
+    }
 
     #[test]
     fn printed_lines_keep_both_margins() {

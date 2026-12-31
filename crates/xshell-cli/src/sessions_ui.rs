@@ -438,6 +438,7 @@ mod tests {
                 tools: Default::default(),
                 shell: Default::default(),
                 skills: Vec::new(),
+                recap: None,
             },
             history: Vec::new(),
         };
@@ -524,25 +525,36 @@ pub(crate) fn pick_session(
     use xshell_core::{ControlCommand, InputRoute};
     let current = sessions.active().map(|session| session.id.clone());
     let catalog = sessions.list()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64);
     let mut items: Vec<crate::picker::Item> = catalog
         .iter()
         .map(|session| {
             let here = current.as_deref() == Some(session.id.as_str());
+            let (state, tone) = session_state(session, here, now);
+            // The recap when there is one: its words in bold, then the
+            // sentence. Otherwise the model and host.
+            let (bold, detail) = match &session.recap {
+                Some(recap) => (format!("{}.", recap.title), format!(" {}", recap.summary)),
+                None => (
+                    String::new(),
+                    format!("{} · {}", session.model.model, session.host_alias),
+                ),
+            };
             crate::picker::Item {
                 label: session.name.clone(),
-                detail: format!(
-                    "{} · {} · {}{}",
-                    session_activity_label(&session.activity),
-                    session.model.model,
-                    session.host_alias,
-                    if here { " · here" } else { "" }
-                ),
+                state,
+                tone,
+                bold,
+                detail,
             }
         })
         .collect();
     items.push(crate::picker::Item {
         label: "+ new session".into(),
         detail: "asks for a name".into(),
+        ..crate::picker::Item::default()
     });
     let start = catalog
         .iter()
@@ -571,4 +583,124 @@ pub(crate) fn pick_session(
         }
         Some(session) => InputRoute::Control(ControlCommand::Switch(vec![session.id.clone()])),
     }))
+}
+
+/// A session's state for the picker: `current` in red for the one this
+/// xshell is in, `running` or `waiting` (gold) for a turn, `program` for an
+/// interactive process, else how long it has been idle.
+pub(crate) fn session_state(
+    session: &xshell_session::SessionDescriptor,
+    here: bool,
+    now_ms: u64,
+) -> (String, crate::picker::Tone) {
+    use crate::picker::Tone;
+    if here {
+        return ("current".into(), Tone::Red);
+    }
+    match &session.activity {
+        xshell_session::SessionActivity::AgentTurn { phase, .. } => match phase {
+            xshell_session::AgentTurnPhase::WaitingApproval => ("waiting".into(), Tone::Gold),
+            _ => ("running".into(), Tone::Grey),
+        },
+        xshell_session::SessionActivity::InteractiveProcess { .. } => {
+            ("program".into(), Tone::Grey)
+        }
+        xshell_session::SessionActivity::Idle => {
+            let seconds = now_ms.saturating_sub(session.last_active_at_unix_ms) / 1000;
+            let idle = match seconds {
+                0..60 => "idle".to_owned(),
+                60..3600 => format!("idle {}m", seconds / 60),
+                3600..86_400 => format!("idle {}h", seconds / 3600),
+                _ => format!("idle {}d", seconds / 86_400),
+            };
+            (idle, Tone::Grey)
+        }
+    }
+}
+
+/// The session picker with sessions off: this chat, and a new one in its
+/// place.
+pub(crate) fn pick_local_session() -> Option<xshell_core::InputRoute> {
+    use xshell_core::{ControlCommand, InputRoute};
+    let items = vec![
+        crate::picker::Item {
+            label: "this chat".into(),
+            state: "current".into(),
+            tone: crate::picker::Tone::Red,
+            detail: "sessions are off · xshell setup turns them on".into(),
+            ..crate::picker::Item::default()
+        },
+        crate::picker::Item {
+            label: "+ new chat".into(),
+            detail: "starts over here".into(),
+            ..crate::picker::Item::default()
+        },
+    ];
+    match crate::picker::pick("sessions", "1 local chat", &items, 0)? {
+        1 => Some(InputRoute::Control(ControlCommand::New(Vec::new()))),
+        _ => None,
+    }
+}
+
+/// The model picker: every profile in the configuration, the one in use
+/// marked current in red. Choosing another is //model NAME.
+pub(crate) fn pick_model(
+    config: &crate::config::XshellConfig,
+    active: &crate::config::ActiveModel,
+) -> Option<xshell_core::InputRoute> {
+    use xshell_core::{ControlCommand, InputRoute};
+    let names: Vec<&String> = config.models.keys().collect();
+    let current = active.profile_name.as_deref();
+    let items: Vec<crate::picker::Item> = config
+        .models
+        .iter()
+        .map(|(name, profile)| {
+            let here = current == Some(name.as_str());
+            let host = profile
+                .base_url
+                .as_deref()
+                .map(|url| {
+                    url.trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .split('/')
+                        .next()
+                        .unwrap_or("")
+                        .to_owned()
+                })
+                .unwrap_or_default();
+            crate::picker::Item {
+                label: name.clone(),
+                state: if here {
+                    "current".into()
+                } else {
+                    String::new()
+                },
+                tone: if here {
+                    crate::picker::Tone::Red
+                } else {
+                    crate::picker::Tone::Grey
+                },
+                bold: profile.model.clone(),
+                detail: format!(" · {} · {host}", profile.provider.as_str()),
+            }
+        })
+        .collect();
+    if items.is_empty() {
+        eprintln!("xshell: no model profiles are configured; xshell setup adds one");
+        return None;
+    }
+    let start = names
+        .iter()
+        .position(|name| Some(name.as_str()) == current)
+        .unwrap_or(0);
+    let count = items.len();
+    let chosen = crate::picker::pick(
+        "models",
+        &format!("{count} configured · choosing one starts a fresh conversation"),
+        &items,
+        start,
+    )?;
+    let name = names.get(chosen)?;
+    (Some(name.as_str()) != current)
+        .then(|| InputRoute::Control(ControlCommand::Model(vec![(*name).clone()])))
 }

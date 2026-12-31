@@ -6,11 +6,25 @@
 use std::io::{IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
 
-/// One row: what it is, and a grey note after it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One row: what it is, a short state, and a grey note after it whose
+/// first part (`bold`) stands out.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Item {
     pub label: String,
+    pub state: String,
+    pub tone: Tone,
+    pub bold: String,
     pub detail: String,
+}
+
+/// The state's colour: grey, red for the current one, gold for one that
+/// waits on a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Tone {
+    #[default]
+    Grey,
+    Red,
+    Gold,
 }
 
 /// How many rows show at once; the chosen one stays in view.
@@ -53,6 +67,39 @@ fn keys(bytes: &[u8]) -> Vec<Key> {
 
 /// The rows to draw for `items` with `chosen` picked.
 fn rows(title: &str, hint: &str, items: &[Item], chosen: usize) -> Vec<String> {
+    rows_in(title, hint, items, chosen, crate::chat::columns())
+}
+
+/// `text` in rows of at most `room` characters, broken at spaces (a word
+/// longer than a row is cut into pieces).
+fn wrap(text: &str, room: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    for word in text.split_whitespace() {
+        let mut word = word.to_owned();
+        while word.chars().count() > room {
+            if !row.is_empty() {
+                rows.push(std::mem::take(&mut row));
+            }
+            let head: String = word.chars().take(room).collect();
+            word = word.chars().skip(room).collect();
+            rows.push(head);
+        }
+        if !row.is_empty() && row.chars().count() + 1 + word.chars().count() > room {
+            rows.push(std::mem::take(&mut row));
+        }
+        if !row.is_empty() {
+            row.push(' ');
+        }
+        row.push_str(&word);
+    }
+    if !row.is_empty() || rows.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
+fn rows_in(title: &str, hint: &str, items: &[Item], chosen: usize, columns: usize) -> Vec<String> {
     let styled = crate::chat::styled();
     let paint = |code: &str, text: &str| {
         if styled {
@@ -63,6 +110,12 @@ fn rows(title: &str, hint: &str, items: &[Item], chosen: usize) -> Vec<String> {
     };
     const GOLD: &str = "\x1b[38;5;214m";
     const GREY: &str = "\x1b[38;5;245m";
+    const RED: &str = "\x1b[38;5;160m";
+    let state_width = items
+        .iter()
+        .map(|item| item.state.chars().count())
+        .max()
+        .unwrap_or(0);
     let margin = crate::chat::MARGIN;
     let width = items
         .iter()
@@ -79,15 +132,51 @@ fn rows(title: &str, hint: &str, items: &[Item], chosen: usize) -> Vec<String> {
     for (index, item) in items.iter().enumerate().skip(first).take(WINDOW) {
         let label: String = item.label.chars().take(28).collect();
         let pad = " ".repeat(width.saturating_sub(label.chars().count()));
-        let line = if index == chosen {
-            format!(
-                "{margin}{} {label}{pad}  {}",
-                paint(&format!("\x1b[1m{GOLD}"), "›"),
-                paint(GREY, &item.detail)
-            )
+        let marker = if index == chosen {
+            paint(&format!("\x1b[1m{GOLD}"), "›")
         } else {
-            format!("{margin}  {label}{pad}  {}", paint(GREY, &item.detail))
+            " ".into()
         };
+        let mut line = format!("{margin}{marker} {label}{pad}  ");
+        let mut used = margin.len() + 2 + width + 2;
+        if state_width > 0 {
+            let tone = match item.tone {
+                Tone::Grey => GREY,
+                Tone::Red => RED,
+                Tone::Gold => GOLD,
+            };
+            line.push_str(&paint(tone, &format!("{:<state_width$}", item.state)));
+            line.push_str("  ");
+            used += state_width + 2;
+        }
+        // The note in full, between the margins: it wraps at spaces onto
+        // rows that start under it. Its first part is bold.
+        let room = columns
+            .saturating_sub(used + crate::chat::RIGHT_PAD)
+            .max(12);
+        let bold_words = item.bold.split_whitespace().count();
+        let text = format!("{}{}", item.bold, item.detail);
+        let mut word_index = 0;
+        for (row_index, row) in wrap(&text, room).into_iter().enumerate() {
+            if row_index > 0 {
+                out.push(line);
+                line = " ".repeat(used);
+            }
+            let mut first = true;
+            for word in row.split(' ') {
+                if !first {
+                    line.push(' ');
+                }
+                first = false;
+                let tone = if word_index < bold_words {
+                    format!("\x1b[1m{GREY}")
+                } else {
+                    GREY.to_owned()
+                };
+                line.push_str(&paint(&tone, word));
+                word_index += 1;
+            }
+        }
         out.push(line);
     }
     if items.len() > WINDOW {
@@ -106,6 +195,17 @@ fn rows(title: &str, hint: &str, items: &[Item], chosen: usize) -> Vec<String> {
 /// Let the person choose one of `items`, starting on `start`. None when
 /// they close it, or when there is no terminal to ask on.
 pub(crate) fn pick(title: &str, hint: &str, items: &[Item], start: usize) -> Option<usize> {
+    // The last row closes the list, as esc does.
+    let mut rows = items.to_vec();
+    rows.push(Item {
+        label: "close".into(),
+        detail: "esc".into(),
+        ..Item::default()
+    });
+    pick_rows(title, hint, &rows, start).filter(|chosen| *chosen < items.len())
+}
+
+fn pick_rows(title: &str, hint: &str, items: &[Item], start: usize) -> Option<usize> {
     let stdin = std::io::stdin();
     if items.is_empty() || !stdin.is_terminal() || !std::io::stdout().is_terminal() {
         return None;
@@ -125,6 +225,7 @@ pub(crate) fn pick(title: &str, hint: &str, items: &[Item], start: usize) -> Opt
     unsafe {
         libc::tcsetattr(fd, libc::TCSAFLUSH, &raw);
     }
+    crate::chat::hide_cursor(true);
     crate::chat::waiting(true);
     let mut out = std::io::stdout();
     let mut chosen = start.min(items.len() - 1);
@@ -173,6 +274,7 @@ pub(crate) fn pick(title: &str, hint: &str, items: &[Item], start: usize) -> Opt
     let _ = out.write_all(format!("\r\x1b[{}A\x1b[J\x1b[?25h", drawn.max(1)).as_bytes());
     let _ = out.flush();
     crate::chat::waiting(false);
+    crate::chat::hide_cursor(false);
     // SAFETY: `saved` is the termios tcgetattr filled above.
     unsafe {
         libc::tcsetattr(fd, libc::TCSAFLUSH, &saved);
@@ -201,12 +303,46 @@ mod tests {
         let items: Vec<Item> = (0..20)
             .map(|n| Item {
                 label: format!("chat-{n}"),
-                detail: String::new(),
+                ..Item::default()
             })
             .collect();
-        let shown = rows("sessions", "", &items, 15).join("\n");
+        let shown = rows_in("sessions", "", &items, 15, 80).join("\n");
         assert!(shown.contains("chat-15"), "{shown}");
         assert!(!shown.contains("chat-3 "), "{shown}");
         assert!(shown.contains("16 of 20"), "{shown}");
+    }
+
+    #[test]
+    fn a_recap_wraps_under_its_column() {
+        let items = vec![Item {
+            label: "bees".into(),
+            state: "current".into(),
+            tone: Tone::Red,
+            bold: "Fixing hive drift.".into(),
+            detail: " Recalibrated the humidity probes and logged the offsets.".into(),
+        }];
+        let strip = |text: &str| {
+            let mut out = String::new();
+            let mut escape = false;
+            for ch in text.chars() {
+                match (escape, ch) {
+                    (false, '\x1b') => escape = true,
+                    (true, 'm') => escape = false,
+                    (true, _) => {}
+                    (false, ch) => out.push(ch),
+                }
+            }
+            out
+        };
+        let rows = rows_in("sessions", "", &items, 0, 60);
+        let first = strip(&rows[1]);
+        let second = strip(&rows[2]);
+        assert!(first.contains("current  Fixing hive drift."), "{first}");
+        assert!(first.chars().count() <= 58 && second.chars().count() <= 58);
+        // The rest goes on, under the recap's column, nothing cut.
+        let column = first[..first.find("Fixing").unwrap()].chars().count();
+        assert_eq!(second.len() - second.trim_start().len(), column, "{second}");
+        assert!(!first.contains('…') && !second.contains('…'));
+        assert!(format!("{first} {}", second.trim()).ends_with("logged the offsets."));
     }
 }

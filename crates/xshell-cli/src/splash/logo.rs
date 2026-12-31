@@ -38,13 +38,22 @@ const GLYPHS: &[char] = &[
 ];
 
 /// Red (true red in 256 colours, xterm 196) → hot red (xterm 197) → crimson (161) → orange (208) → red.
+/// In 24-bit colour the reds lean warm, toward fire; in 256 colours they
+/// map to the same xterm reds as before.
 const PALETTE: [(f32, [f32; 3]); 5] = [
-    (0.0, [255.0, 30.0, 55.0]),
-    (0.25, [255.0, 0.0, 60.0]),
-    (0.5, [225.0, 15.0, 50.0]),
+    (0.0, [255.0, 48.0, 30.0]),
+    (0.25, [255.0, 22.0, 42.0]),
+    (0.5, [232.0, 30.0, 36.0]),
     (0.75, [255.0, 135.0, 0.0]),
-    (1.0, [255.0, 30.0, 55.0]),
+    (1.0, [255.0, 48.0, 30.0]),
 ];
+
+/// The orange the mark takes first, before the wave turns it red.
+const FIRE: [f32; 3] = [255.0, 122.0, 12.0];
+/// After the colour arrives, how long the mark stays orange, then how long
+/// the red wave takes to cross it.
+const FIRE_HOLD: f32 = 0.7;
+const FIRE_WAVE: f32 = 1.3;
 
 const BAYER: [[f32; 4]; 4] = [
     [0.0, 8.0, 2.0, 10.0],
@@ -208,6 +217,9 @@ pub struct Mark {
     colour: f32,
     target: f32,
     pan: Option<Pan>,
+    /// When the colour finished arriving: the mark is orange, then a wave
+    /// turns it red.
+    fired_at: Option<f32>,
     glitch: Glitch,
     rng: Rng,
     still: bool,
@@ -222,6 +234,7 @@ impl Mark {
             spin: 1.0,
             now: 0.0,
             colour: 0.0,
+            fired_at: None,
             target: 0.0,
             pan: None,
             glitch: Glitch {
@@ -245,6 +258,25 @@ impl Mark {
     /// How coloured the mark is now, 0–1.
     pub fn colour(&self) -> f32 {
         self.colour
+    }
+
+    /// Whether the mark has its colour and the red wave has crossed it:
+    /// what the galaxy waits for.
+    pub fn fired(&self) -> bool {
+        self.still
+            || self
+                .fired_at
+                .is_some_and(|at| self.now - at >= FIRE_HOLD + FIRE_WAVE)
+    }
+
+    /// How far the red wave has gone, 0 (all orange) to 1 (all red).
+    fn wave(&self) -> f32 {
+        if self.still {
+            return 1.0;
+        }
+        self.fired_at.map_or(0.0, |at| {
+            ((self.now - at - FIRE_HOLD) / FIRE_WAVE).clamp(0.0, 1.0)
+        })
     }
 
     /// Colour in (1) or out (0); the change pans across.
@@ -320,6 +352,7 @@ impl Mark {
             let p = (now - pan.start) / PAN;
             if p >= 1.0 {
                 self.colour = if pan.arriving { 1.0 } else { 0.0 };
+                self.fired_at = pan.arriving.then_some(now);
                 self.pan = None;
             } else if p >= 0.0 {
                 pan_p = Some(p);
@@ -329,7 +362,25 @@ impl Mark {
         } else {
             self.colour = self.target;
         }
+        if self.colour < 1.0 && self.pan.is_some() {
+            self.fired_at = None;
+        }
         let colour = self.colour;
+        // The red wave: a ragged diagonal front from the top left, a few
+        // pixels soft. Behind it the mark is red, ahead of it orange.
+        let wave = self.wave();
+        let red_at = |x: usize, py: usize| -> f32 {
+            if wave >= 1.0 {
+                return 1.0;
+            }
+            let reach = wave * (W + H) as f32 * 1.15 - 4.0;
+            let ragged = (mix(py as i32, (now * 12.0) as i32, 13) % 5) as f32 - 2.0;
+            ((reach - (x + py) as f32 + ragged) / 4.0).clamp(0.0, 1.0)
+        };
+        let fire = |hue: [f32; 3]| -> [f32; 3] {
+            let level = hue.iter().copied().fold(0.0, f32::max) / 255.0;
+            lerp(hue, FIRE.map(|q| q * level), 0.8)
+        };
         let bursting = !still && self.glitch.density >= 40;
         let progress = |p: f32| if pan_arriving { p } else { 1.0 - p };
         let colour_at = |x: usize, py: usize| -> f32 {
@@ -384,6 +435,7 @@ impl Mark {
                     let hue = palette(t * 0.6 + phase).map(|q| (q * light * 1.25).min(255.0));
                     ([l, l, l], hue)
                 };
+                let hue = lerp(fire(hue), hue, red_at(x, py));
                 px[py * W + x] = Some(lerp(mono, hue, colour_at(x, py)));
             }
         }

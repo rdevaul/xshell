@@ -156,6 +156,16 @@ impl SessionRuntime {
         self.connection.is_some()
     }
 
+    /// The local daemon's socket and the active session there, when the
+    /// active session is on this machine.
+    pub fn local_active(&self) -> Option<(PathBuf, String)> {
+        let connection = self.connection.as_ref()?;
+        let ConnectionEndpoint::Local(socket) = &connection.endpoint else {
+            return None;
+        };
+        Some((socket.clone(), self.active.as_ref()?.id.clone()))
+    }
+
     pub fn remote_completion_client(&self) -> Result<Option<(SessionClient, String)>> {
         let Some(connection) = &self.connection else {
             return Ok(None);
@@ -1161,6 +1171,7 @@ mod tests {
                     tools: Default::default(),
                     shell: Default::default(),
                     skills: Vec::new(),
+                    recap: None,
                 },
                 history,
             }

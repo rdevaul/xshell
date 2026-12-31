@@ -1439,7 +1439,7 @@ fn finish_locked(state: &mut ExecutionState, turn_id: &str) {
 
 /// The adapter settings for `model`, with this host's credential command
 /// for it when it asks for one.
-fn adapter_config(model: &ModelBinding, routes: &CredentialRoutes) -> AdapterConfig {
+pub(crate) fn adapter_config(model: &ModelBinding, routes: &CredentialRoutes) -> AdapterConfig {
     AdapterConfig {
         provider: model.provider.clone(),
         model: model.model.clone(),

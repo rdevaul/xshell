@@ -543,6 +543,7 @@ mod tests {
             tools: Default::default(),
             shell: Default::default(),
             skills: Vec::new(),
+            recap: None,
         }
     }
 

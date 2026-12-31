@@ -64,7 +64,10 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 //
 // Version 44 adds `ClientRequest::Rename`. The minimum stays: a client does
 // not send it to an older daemon, which would not know it.
-pub const SESSION_PROTOCOL_VERSION: u32 = 44;
+//
+// Version 45 adds `recap` on `SessionDescriptor`. The minimum stays: an
+// older client ignores the field, and an older daemon sends none.
+pub const SESSION_PROTOCOL_VERSION: u32 = 45;
 /// The protocol that added renaming a session.
 pub const RENAME_PROTOCOL_VERSION: u32 = 44;
 
@@ -717,6 +720,24 @@ pub struct SessionDescriptor {
     /// session's life; none when omitted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<SessionSkill>,
+    /// What the session is about, written by the daemon once it has been
+    /// idle a while (docs/recap.md). None until the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recap: Option<SessionRecap>,
+}
+
+/// A session's recap: a few words, then a sentence.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionRecap {
+    /// Up to five words: what the session is doing.
+    pub title: String,
+    /// One sentence saying more.
+    pub summary: String,
+    pub made_at_unix_ms: u64,
+    /// How many messages the history held when it was made: a recap is
+    /// made again only once there are more.
+    #[serde(default)]
+    pub messages: usize,
 }
 
 /// A skill a session was given, pinned to one version

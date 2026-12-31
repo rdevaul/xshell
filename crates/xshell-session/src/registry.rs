@@ -285,6 +285,7 @@ close one to create another",
             tools: creation.tools,
             shell: creation.shell,
             skills,
+            recap: None,
         };
         // A new session's store is empty, so history from the client may not
         // reference any image yet.
@@ -406,10 +407,13 @@ close one to create another",
         operation_id: &str,
         route: &str,
     ) -> Result<()> {
+        // Work starting is activity: the session is not idle (docs/recap.md).
+        let now = timestamp_ms()?;
         let record = self
             .sessions
-            .get(session_id)
+            .get_mut(session_id)
             .with_context(|| format!("unknown session {session_id:?}"))?;
+        record.snapshot.descriptor.last_active_at_unix_ms = now;
         if record.snapshot.descriptor.persistence != PersistenceMode::Durable {
             return Ok(());
         }
@@ -513,6 +517,55 @@ close one to create another",
                 .expect("checked above");
             record.snapshot.descriptor.name = name;
             Ok(descriptor_with_status(record))
+        })
+    }
+
+    /// Sessions due a recap: idle at least `after_ms`, with something new
+    /// since their last recap, and something said in them. Each comes with
+    /// its model and history.
+    pub fn recap_due(
+        &self,
+        now_ms: u64,
+        after_ms: u64,
+    ) -> Vec<(String, ModelBinding, Vec<xshell_core::ChatMessage>)> {
+        self.sessions
+            .iter()
+            .filter(|(id, record)| {
+                let descriptor = &record.snapshot.descriptor;
+                let idle = now_ms.saturating_sub(descriptor.last_active_at_unix_ms) >= after_ms;
+                let stale = descriptor
+                    .recap
+                    .as_ref()
+                    .is_none_or(|recap| recap.messages != record.snapshot.history.len());
+                let said = record
+                    .snapshot
+                    .history
+                    .iter()
+                    .any(|message| message.role == xshell_core::MessageRole::User);
+                idle && stale && said && !self.in_flight.contains_key(*id)
+            })
+            .map(|(id, record)| {
+                (
+                    id.clone(),
+                    record.snapshot.descriptor.model.clone(),
+                    record.snapshot.history.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Keep `recap` with the session. Not activity: the idle time stands.
+    pub fn set_recap(&mut self, session_id: &str, recap: crate::SessionRecap) -> Result<()> {
+        if !self.sessions.contains_key(session_id) {
+            bail!("unknown session {session_id:?}");
+        }
+        self.commit(session_id, |registry| {
+            let record = registry
+                .sessions
+                .get_mut(session_id)
+                .expect("checked above");
+            record.snapshot.descriptor.recap = Some(recap);
+            Ok(())
         })
     }
 

@@ -35,8 +35,9 @@ grey.
 |---|---|---|---|
 | Background | `#0b0b0e` | — | Set with OSC 11 for the session, put back with OSC 111; `XSHELL_WELCOME_BACKGROUND=terminal` keeps the terminal's |
 | Text | terminal default | — | Replies, typed input, questions being asked, key names |
-| Red | `#e10f32` (225, 15, 50) | 160 / 197 | The `xshell` word, the model dot when it answers, the prompt `›`, the chosen answer, ✓, the input caret |
-| Red gradient | `#ff1e37` → `#e10f32` | 197 → 160 | The `xshell` word and the model name on the welcome screen |
+| Red | `#ec2a1e` (236, 42, 30) | 160 / 197 | The `xshell` word, the model dot when it answers, the prompt `›`, ✓, `current` in pickers. Warm, toward fire, in 24-bit colour |
+| Red gradient | `#fc5414` → `#e81e28` | 197 → 160 | The `xshell` word and the model name: orange-red into red |
+| Fire orange | `#ff7a0c` | 208 | The mark when it first takes colour, before the red wave crosses it |
 | Gold | `#ffaf00` (255, 175, 0) | 214 | What waits on the person: `$` commands, Approve, `[y/N/q]`, "did you mean //…", "name this session", waiting for xshelld, and the `›` of every question xshell asks |
 | Orange | `#ff8700` | 208 | The galaxy's arms; secondary accents in the audit browser |
 | Grey | `#928e89` (146, 142, 137) | 245 | Descriptions, status, tool output, key meanings |
@@ -73,9 +74,12 @@ Bold is for the chosen answer and for problems only. Italics are for asides
   own output goes through `chat::say` (every `println!` in the crate does),
   and `$` commands run with the margin as an inset, locally and through
   xshelld. Tool output and notes indent three columns.
-- **Pickers** (sessions) open under the prompt: a gold title, rows with the
-  chosen one marked by a gold `›`, grey details, and the keys on the last
-  row. They clear themselves once answered.
+- **Pickers** (sessions, models) open under the prompt: a gold title, rows
+  with the chosen one marked by a gold `›`, a state column (`current` in
+  red), grey details wrapped under their column, a *close* row, and the
+  keys on the last row. They clear themselves once answered.
+- **Recaps** sit above the input in grey behind a grey bar, one row cut
+  with …; in pickers they wrap in full ([recaps](recap.md)).
 - **Centred screen, left-aligned blocks.** The welcome screen centres its
   lines, but anything that reads as a list or a form (saved chats, models,
   the setup questions) is one block: centred as a whole, its lines aligned
@@ -91,7 +95,12 @@ Bold is for the chosen answer and for problems only. Italics are for asides
 - 20 frames a second, over SSH too (`XSHELL_FRAME_MS` overrides).
   `XSHELL_REDUCED_MOTION=1` holds every animation still.
 - The mark turns slowly, is black and white until the model answers, then
-  takes colour. Glitches are rare and spread evenly.
+  takes colour: orange first, then a ragged red wave crosses it from the
+  top left, and only then does the galaxy grow in. Glitches are rare and
+  spread evenly.
+- The cursor shows only where typing goes (the prompt, an approval, a
+  question). Through a turn or while a picker is open it stays hidden, so
+  redraws never flash it.
 - Pixels fade between frames (eased) rather than switch.
 - In the chat, the `xshell` word glitches into a six-cell pixel galaxy while
   the model thinks, and a gold scanner runs on a grey bar while an approval

@@ -58,14 +58,14 @@ const GREY: Rgb = Rgb(144, 140, 135);
 const DIM: Rgb = Rgb(124, 120, 115);
 /// One red for the screen's text, as on the chat's bottom row (#e10f32;
 /// xterm 160 in 256 colours).
-const CRIMSON: Rgb = Rgb(225, 15, 50);
+const CRIMSON: Rgb = Rgb(236, 42, 30);
 
 /// The colour of character `index` of `count` in a word set in xshell's
 /// red: a subtle gradient from a slightly orange red to a slightly crimson
 /// one, averaging the red above.
 pub(crate) fn red_gradient(index: usize, count: usize) -> Rgb {
-    const FROM: [f32; 3] = [238.0, 52.0, 30.0];
-    const TO: [f32; 3] = [214.0, 6.0, 70.0];
+    const FROM: [f32; 3] = [252.0, 84.0, 20.0];
+    const TO: [f32; 3] = [232.0, 30.0, 40.0];
     let t = if count > 1 {
         index as f32 / (count - 1) as f32
     } else {
@@ -555,7 +555,8 @@ fn show(
         }
         if app.online() {
             mark.set_colour(1.0);
-            if mark.colour() > 0.5 {
+            // The galaxy follows once the red wave has crossed the mark.
+            if mark.fired() {
                 galaxy.grow();
             }
         } else {

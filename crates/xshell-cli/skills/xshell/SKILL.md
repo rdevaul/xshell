@@ -28,7 +28,7 @@ the `//command` rather than running shell commands for it.
 
 - `//help` — every route and command.
 - `//status` — model, session, working directory, approval mode, audit.
-- `//model`, `//model list` (or `//models`), `//model NAME` — show, list, or switch the model
+- `//model`, `//models` (a picker), `//model NAME` — show, choose, or switch the model
   profile (a switch starts a fresh conversation).
 - `//limits`, `//limits NAME` — turn limits (`default`, `relaxed`, or one
   from the configuration).
@@ -104,6 +104,13 @@ uninstall`. It runs as a launchd agent on macOS (allowed under System
 Settings › General › Login Items) and a `systemd --user` unit on Linux
 (`loginctl enable-linger USER` keeps it running after logout). `xshell setup`
 reopens the welcome screen and its setup.
+
+## Recaps
+
+After a session has been idle a while (ten minutes by default), xshelld
+writes a short recap of it, shown above the input and in `//sessions`.
+`[agent] recap` picks the model ("primary", a profile name, or "off") and
+`recap_after` the wait.
 
 ## Interactive programs
 

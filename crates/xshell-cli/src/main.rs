@@ -489,6 +489,7 @@ async fn run() -> Result<()> {
         };
 
         chat::set_place(&session_label(&sessions), &compact_path(&cwd));
+        chat::watch_recaps(sessions.local_active());
         chat::set_model(&active_model.model, active_model.context_tokens);
         chat::before_prompt(first_prompt);
         first_prompt = false;
@@ -587,6 +588,23 @@ async fn run() -> Result<()> {
         let route = match route {
             InputRoute::Control(ControlCommand::Resume(names)) if !names.is_empty() => {
                 InputRoute::Control(ControlCommand::Switch(names))
+            }
+            InputRoute::Control(ControlCommand::Sessions | ControlCommand::Resume(_))
+                if !sessions.enabled() && chat::active() =>
+            {
+                match sessions_ui::pick_local_session() {
+                    Some(route) => route,
+                    None => continue,
+                }
+            }
+            // //models (and //model list) open the model picker.
+            InputRoute::Control(ControlCommand::Model(model_args))
+                if model_args == ["list"] && chat::active() =>
+            {
+                match sessions_ui::pick_model(&model_config, &active_model) {
+                    Some(route) => route,
+                    None => continue,
+                }
             }
             InputRoute::Control(ControlCommand::Sessions | ControlCommand::Resume(_))
                 if sessions.enabled() && chat::active() =>

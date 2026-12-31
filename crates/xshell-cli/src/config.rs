@@ -245,6 +245,14 @@ pub struct AgentConfig {
     /// agent's instructions. The welcome screen's setup turns it on.
     #[serde(default)]
     pub guide: bool,
+    /// Which model writes session recaps: "primary" (the session's own,
+    /// the default), a profile name, or "off". Read by xshelld, which
+    /// writes them (docs/recap.md).
+    #[allow(dead_code)]
+    pub recap: Option<String>,
+    /// How long a session sits idle before its recap: "10m" by default.
+    #[allow(dead_code)]
+    pub recap_after: Option<String>,
 }
 
 /// The built-in guide to xshell for the agent, without its front matter.
