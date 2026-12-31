@@ -480,6 +480,42 @@ close one to create another",
         })
     }
 
+    /// Rename the session `session_id`, which `client_id` must be attached
+    /// to. Names stay unique on the host.
+    pub fn rename(
+        &mut self,
+        client_id: &str,
+        session_id: &str,
+        name: String,
+    ) -> Result<SessionDescriptor> {
+        validate_name(&name)?;
+        let record = self
+            .sessions
+            .get(session_id)
+            .with_context(|| format!("unknown session {session_id:?}"))?;
+        if !record.attachments.contains(client_id) {
+            bail!(
+                "client is not attached to session {:?}",
+                record.snapshot.descriptor.name
+            );
+        }
+        if self
+            .sessions
+            .iter()
+            .any(|(id, record)| id != session_id && record.snapshot.descriptor.name == name)
+        {
+            bail!("a session named {name:?} already exists on this host");
+        }
+        self.commit(session_id, |registry| {
+            let record = registry
+                .sessions
+                .get_mut(session_id)
+                .expect("checked above");
+            record.snapshot.descriptor.name = name;
+            Ok(descriptor_with_status(record))
+        })
+    }
+
     pub fn close(&mut self, client_id: &str, selector: &str) -> Result<String> {
         let id = self.resolve(selector)?;
         let record = self.sessions.get(&id).expect("resolved session exists");
@@ -870,6 +906,51 @@ mod tests {
             .unwrap();
         registry.detach("client", &ephemeral.descriptor.id).unwrap();
         assert_eq!(registry.list().len(), 1);
+    }
+
+    #[test]
+    fn an_attached_client_renames_a_session_to_a_free_name() {
+        let temp = TempDir::new().unwrap();
+        let mut registry = SessionRegistry::load(
+            temp.path().into(),
+            "host".into(),
+            "local".into(),
+            "rich".into(),
+        )
+        .unwrap();
+        let make = |registry: &mut SessionRegistry, name: &str| {
+            registry
+                .create(
+                    "client",
+                    creation(
+                        name,
+                        temp.path(),
+                        PersistenceMode::Durable,
+                        Visibility::Fabric,
+                        Vec::new(),
+                    ),
+                )
+                .unwrap()
+                .descriptor
+                .id
+        };
+        let first = make(&mut registry, "chat-1");
+        make(&mut registry, "bees");
+        let renamed = registry.rename("client", &first, "wasps".into()).unwrap();
+        assert_eq!(renamed.name, "wasps");
+        assert_eq!(registry.snapshot("wasps").unwrap().descriptor.id, first);
+        // Taken, invalid, or not attached: refused, and nothing changes.
+        assert!(registry.rename("client", &first, "bees".into()).is_err());
+        assert!(
+            registry
+                .rename("client", &first, "no spaces".into())
+                .is_err()
+        );
+        assert!(registry.rename("someone", &first, "moths".into()).is_err());
+        assert!(registry.snapshot("wasps").is_ok());
+        // A durable session keeps its new name across a restart.
+        let reloaded = load(temp.path()).unwrap();
+        assert!(reloaded.snapshot("wasps").is_ok());
     }
 
     #[test]

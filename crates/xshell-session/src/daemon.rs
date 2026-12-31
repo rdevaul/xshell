@@ -957,6 +957,7 @@ fn reject_remote_request(
             selector: Some(selector),
         } => Some(selector.as_str()),
         ClientRequest::CompleteShell { session_id, .. } => Some(session_id.as_str()),
+        ClientRequest::Rename { session_id, .. } => Some(session_id.as_str()),
         ClientRequest::ViewSource { session_id, .. } => Some(session_id.as_str()),
         ClientRequest::UploadImage { session_id, .. } => Some(session_id.as_str()),
         ClientRequest::AttachImage { session_id, .. } => Some(session_id.as_str()),
@@ -1602,6 +1603,12 @@ on its model profile to attach images"
                 *attached_session = None;
             }
             Ok(ServerResponse::Closed { session_id })
+        }
+        ClientRequest::Rename { session_id, name } => {
+            let session = registry
+                .lock_recover()
+                .rename(client_id, &session_id, name)?;
+            Ok(ServerResponse::Updated { session })
         }
         ClientRequest::Open { .. } => bail!("connection is already open"),
     }

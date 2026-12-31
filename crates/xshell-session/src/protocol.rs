@@ -112,6 +112,12 @@ pub enum ClientRequest {
     Close {
         selector: Option<String>,
     },
+    /// Give a session a new name. Only a client attached to it may, and no
+    /// other session on the host may have the name.
+    Rename {
+        session_id: String,
+        name: String,
+    },
     /// Add an image to the session's store, for the client to attach to its
     /// next agent message. The daemon decodes and re-encodes it itself, so
     /// the dimensions it reports are its own, never the client's.
@@ -224,6 +230,7 @@ impl ClientRequest {
             | Self::SkillList
             | Self::SkillVerify { .. }
             | Self::SkillRemove { .. } => crate::SKILLS_PROTOCOL_VERSION,
+            Self::Rename { .. } => crate::RENAME_PROTOCOL_VERSION,
             Self::Open { .. }
             | Self::List
             | Self::Attach { .. }

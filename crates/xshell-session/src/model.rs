@@ -61,7 +61,12 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 // Version 43 adds `openai` on `ModelBinding`. The minimum stays: a client
 // does not send a binding with OpenAI settings to an older daemon, which
 // would speak Chat Completions without them.
-pub const SESSION_PROTOCOL_VERSION: u32 = 43;
+//
+// Version 44 adds `ClientRequest::Rename`. The minimum stays: a client does
+// not send it to an older daemon, which would not know it.
+pub const SESSION_PROTOCOL_VERSION: u32 = 44;
+/// The protocol that added renaming a session.
+pub const RENAME_PROTOCOL_VERSION: u32 = 44;
 
 /// The session protocol that added the skill requests.
 pub const SKILLS_PROTOCOL_VERSION: u32 = 41;

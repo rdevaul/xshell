@@ -313,6 +313,7 @@ Useful session commands include:
 //history                             # list input entered in this client
 //new bees --durable                  # durable conversation and cwd
 //new ornithopter --model local-qwen  # create with a selected model
+//name wasps                          # rename the current session (protocol 44)
 //switch bees                         # switch by local session name
 //switch local:default                # explicitly select this host
 //resume                              # return to this session's active work

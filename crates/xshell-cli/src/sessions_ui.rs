@@ -211,6 +211,40 @@ pub(crate) fn create_session(
     Ok(())
 }
 
+/// A session name from what a person typed: spaces become `-`, and
+/// characters a name cannot hold are dropped.
+pub(crate) fn session_name(typed: &str) -> String {
+    typed
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')))
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+        .chars()
+        .take(64)
+        .collect()
+}
+
+/// `//name NAME`: rename the current session.
+pub(crate) fn name_session(sessions: &mut SessionRuntime, args: &[String]) -> Result<()> {
+    if !sessions.enabled() {
+        bail!("sessions are off, so there is nothing to name");
+    }
+    if args.is_empty() {
+        bail!("usage: //name NAME");
+    }
+    let current = sessions
+        .active()
+        .map(|session| session.name.clone())
+        .unwrap_or_default();
+    let name = session_name(&args.join(" "));
+    if name.is_empty() {
+        bail!("a session name needs letters or digits");
+    }
+    sessions.rename(name.clone())?;
+    println!("{current} is now {name}");
+    Ok(())
+}
+
 pub(crate) fn print_sessions(sessions: &mut SessionRuntime) -> Result<()> {
     let active_id = sessions.active().map(|session| session.id.clone());
     let catalog = sessions.list()?;
@@ -305,6 +339,14 @@ pub(crate) fn refresh_shell_completions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_session_names_are_normalised() {
+        assert_eq!(session_name("my project"), "my-project");
+        assert_eq!(session_name("  bees & wasps!  "), "bees-wasps");
+        assert_eq!(session_name("ok_name-2"), "ok_name-2");
+        assert_eq!(session_name("???"), "");
+    }
 
     #[test]
     fn parses_new_session_lifecycle_visibility_and_model() {
