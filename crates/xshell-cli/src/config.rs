@@ -255,6 +255,9 @@ pub struct AgentConfig {
     pub recap_after: Option<String>,
 }
 
+/// Text that marks a system prompt as carrying the guide.
+pub const GUIDE_MARK: &str = "# Working inside xshell";
+
 /// The built-in guide to xshell for the agent, without its front matter.
 pub const GUIDE: &str = include_str!("../skills/xshell/SKILL.md");
 

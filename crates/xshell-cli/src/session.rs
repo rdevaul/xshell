@@ -48,6 +48,9 @@ pub struct SessionRuntime {
     /// Set when focus moves to another session, so the next resume redraws
     /// that session's recent output instead of leaving the previous one's.
     redraw_pending: bool,
+    /// A turn was just submitted from here: following it is not a
+    /// reattachment, so it is not announced as one.
+    just_submitted: bool,
 }
 
 impl SessionRuntime {
@@ -108,6 +111,7 @@ impl SessionRuntime {
             event_cursors,
             pty_cursors: HashMap::new(),
             redraw_pending: false,
+            just_submitted: false,
         };
         runtime.rebuild_display_host_aliases();
         Ok((runtime, Some(snapshot)))
@@ -123,6 +127,7 @@ impl SessionRuntime {
             event_cursors: HashMap::new(),
             pty_cursors: HashMap::new(),
             redraw_pending: false,
+            just_submitted: false,
         }
     }
 
@@ -154,6 +159,11 @@ impl SessionRuntime {
 
     pub fn enabled(&self) -> bool {
         self.connection.is_some()
+    }
+
+    /// Whether a turn was just submitted from here (and forget it).
+    pub fn take_just_submitted(&mut self) -> bool {
+        std::mem::take(&mut self.just_submitted)
     }
 
     /// The local daemon's socket and the active session there, when the
@@ -505,6 +515,7 @@ session's interactive process is running; stop it first"
         limits: xshell_execution::TurnLimits,
         policy: Option<xshell_execution::PolicyConfig>,
     ) -> Result<String> {
+        self.just_submitted = true;
         let session_id = self.active_session_id()?;
         let turn_id = self.client_mut()?.submit_with_limits(
             session_id.clone(),
@@ -1253,6 +1264,7 @@ mod tests {
                     event_cursors: HashMap::new(),
                     pty_cursors: HashMap::new(),
                     redraw_pending: false,
+                    just_submitted: false,
                 }
             }
         }

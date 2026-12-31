@@ -276,9 +276,10 @@ fn redraw_after_resize(columns: usize, rows: usize) {
     // The terminal has one saved-cursor slot: each save is restored before
     // the next.
     let mut out = String::from("\x1b[?25l\x1b[0m\x1b7\x1b[r\x1b8");
-    out.push_str(&"\x1bD".repeat(BAR_ROWS));
-    out.push_str(&format!("\x1b[{BAR_ROWS}A\x1b7\x1b[1E\x1b[J"));
-    out.push_str(&format!("\x1b[1;{}r", rows - BAR_ROWS));
+    let bar_rows = bar_rows();
+    out.push_str(&"\x1bD".repeat(bar_rows));
+    out.push_str(&format!("\x1b[{bar_rows}A\x1b7\x1b[1E\x1b[J"));
+    out.push_str(&format!("\x1b[1;{}r", rows - bar_rows));
     out.push_str(&bars_body(columns, rows));
     out.push_str("\x1b8");
     out.push_str(cursor_back());
@@ -289,8 +290,13 @@ fn redraw_after_resize(columns: usize, rows: usize) {
 }
 
 /// The rows under the scroll region: two blank rows, the session row, the
-/// rule and the model bar.
+/// rule and the model bar; subagent rows go below these.
 const BAR_ROWS: usize = 5;
+
+/// All the rows under the scroll region, subagents' included.
+fn bar_rows() -> usize {
+    BAR_ROWS + extra_rows()
+}
 
 /// The session whose recap the chat shows: the local daemon's socket and
 /// the session's id.
@@ -393,7 +399,7 @@ fn show_recap(title: &str, summary: &str) {
         return;
     }
     let line = recap_line(title, summary, columns);
-    let foot = rows - BAR_ROWS;
+    let foot = rows - bar_rows();
     write_now(&format!(
         "\x1b[?25l\x1b7\x1b[{foot};1H\x1bD\x1bD\x1b8\x1b7\x1b[2A\r\x1b[2L{line}\x1b[K\x1b8{}",
         cursor_back()
@@ -523,9 +529,9 @@ fn frame_text() -> String {
     // The transcript region starts at the top row: lines scrolled off a
     // region that starts lower are dropped, not kept in the scrollback.
     // A blank row between the transcript and the bar pads the input.
-    let mut out = format!("\x1b[1;{}r", rows - 5);
+    let mut out = format!("\x1b[1;{}r", rows - bar_rows());
     out.push_str(&bars_text(columns, rows));
-    out.push_str(&format!("\x1b[{};1H", rows - 5));
+    out.push_str(&format!("\x1b[{};1H", rows - bar_rows()));
     out
 }
 
@@ -607,16 +613,26 @@ fn bars_body(columns: usize, rows: usize) -> String {
         .and_then(|bars| bars.clone())
         .unwrap_or_default();
     let rule = format!("{}{}{RESET}", rule_colour(), "─".repeat(columns));
-    format!(
-        "\x1b[{};1H\x1b[2K\x1b[{};1H\x1b[2K\x1b[{};1H{}\x1b[K\x1b[{};1H\x1b[2K{}\x1b[{rows};1H{}\x1b[K",
-        rows - 4,
-        rows - 3,
-        rows - 2,
+    // The model bar's row: the bottom one, unless subagents are listed
+    // under it.
+    let base = rows - extra_rows();
+    let mut out = format!(
+        "\x1b[{};1H\x1b[2K\x1b[{};1H\x1b[2K\x1b[{};1H{}\x1b[K\x1b[{};1H\x1b[2K{}",
+        base - 4,
+        base - 3,
+        base - 2,
         header_line(columns),
-        rows - 1,
+        base - 1,
         clip(&rule, columns),
-        clip(&model_bar_line(&bars, columns), columns),
-    )
+    );
+    for (offset, line) in model_rows(&bars, columns).iter().enumerate() {
+        out.push_str(&format!(
+            "\x1b[{};1H{}\x1b[K",
+            base + offset,
+            clip(line, columns)
+        ));
+    }
+    out
 }
 
 /// Draw the frame again: before each prompt, since a program run through
@@ -801,7 +817,17 @@ fn redraw_model_bar() {
         .ok()
         .and_then(|bars| bars.clone())
         .unwrap_or_default();
-    let line = clip(&model_bar_line(&bars, columns), columns);
+    let _drawing = DRAWING.lock();
+    let base = rows - extra_rows();
+    let lines = model_rows(&bars, columns);
+    let mut line = String::new();
+    for (offset, text) in lines.iter().enumerate() {
+        line.push_str(&format!(
+            "\x1b[{};1H{}\x1b[K",
+            base + offset,
+            clip(text, columns)
+        ));
+    }
     // Only sent when it changed: over SSH every write crosses the network.
     if let Ok(mut last) = LAST_BAR.lock() {
         if *last == line {
@@ -817,7 +843,7 @@ fn redraw_model_bar() {
         // Overwritten in place, then the rest of the row cleared: no flicker.
         // The cursor is hidden while it visits the bar, so a slow link
         // never shows it jumping.
-        "\x1b[?25l\x1b7\x1b[{rows};1H{line}\x1b[K\x1b8{show}"
+        "\x1b[?25l\x1b7{line}\x1b8{show}"
     ));
     set_title();
 }
@@ -858,6 +884,14 @@ pub(crate) fn turn_finished(failed: bool) {
         *ended = Some(Instant::now());
     }
     WORKING.store(false, Ordering::Relaxed);
+    // Subagents end with their turn.
+    let before = extra_rows();
+    if let Ok(mut subs) = SUBS.lock() {
+        let left: u64 = subs.iter().map(Sub::tokens).sum();
+        SUB_DONE_TOKENS.fetch_add(left, Ordering::Relaxed);
+        subs.clear();
+    }
+    relayout(before);
     // A reply ends with its own blank line.
     SPACED.store(true, Ordering::Relaxed);
     if let Ok(mut stats) = STATS.lock()
@@ -976,28 +1010,37 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
         }
         _ => (0, short(used)),
     };
-    // The model name gives way (ending in …) so the gauge keeps its room.
-    let right_width = 12 + 1 + 10;
-    let fixed = NAME_COLUMN + 2 + 9 + 1 + 10 + 1 + 6;
-    let room = columns.saturating_sub(fixed + right_width + 3).clamp(8, 48);
-    let model: String = if bars.model.chars().count() > room {
-        let mut cut: String = bars.model.chars().take(room - 1).collect();
-        cut.push('…');
-        cut
+    let layout = Layout::for_width(columns);
+    let model = cell(&bars.model, layout.model);
+    // Tokens the session's agents have written: the main model's and its
+    // subagents', the running turn's as they stream.
+    let written = tokens
+        + SUB_DONE_TOKENS.load(Ordering::Relaxed)
+        + SUBS
+            .lock()
+            .map_or(0, |subs| subs.iter().map(Sub::tokens).sum::<u64>());
+    let written = if written > 0 {
+        format!("{} tok", short(written))
     } else {
-        bars.model.clone()
+        String::new()
     };
-    let left_width = fixed + model.chars().count();
-    let gap = columns.saturating_sub(left_width + right_width + 2);
+    let gap = columns.saturating_sub(layout.left() + layout.right() + 2);
     if !styled() {
         return format!(
-            "* {model}  {} {} {:>6}{}{}{} {numbers:>10}",
+            "* {model}  {} {}{:>6}{}{}{numbers:>10}  {written:>9}",
             cell(status, 9),
-            cell(&speed, 10),
+            if layout.speed {
+                format!("{} ", cell(&speed, 10))
+            } else {
+                String::new()
+            },
             time,
             " ".repeat(gap),
-            "━".repeat(full),
-            "─".repeat(12 - full)
+            if layout.gauge {
+                format!("{}{} ", "━".repeat(full), "─".repeat(12 - full))
+            } else {
+                String::new()
+            },
         );
     }
     let since = |slot: &Mutex<Option<Instant>>| {
@@ -1032,28 +1075,325 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
     } else {
         dot_cells(stage(working, seconds, ended), seconds, failed)
     };
+    let speed = if layout.speed {
+        format!("{}{}{RESET} ", grey(), cell(&speed, 10))
+    } else {
+        String::new()
+    };
     let mut line = format!(
-        "{MARGIN}{dot}{}{}{model}{RESET}  {}{}{RESET} {}{}{RESET} {}{time:>6}{RESET}",
+        "{MARGIN}{dot}{}{}{model}{RESET}  {}{}{RESET} {speed}{}{time:>6}{RESET}",
         " ".repeat(NAME_COLUMN - MARGIN.len() - DOT_CELLS),
         white(),
         grey(),
         cell(status, 9),
-        grey(),
-        cell(&speed, 10),
         dim(),
     );
-    if gap > 0 {
-        line.push_str(&" ".repeat(gap));
+    line.push_str(&" ".repeat(gap));
+    if layout.gauge {
         line.push_str(&format!(
-            "{}{}{}{}{RESET} {}{numbers:>10}{RESET}",
+            "{}{}{}{}{RESET} ",
             text(),
             "━".repeat(full),
             fg(58, 58, 66, 237),
             "─".repeat(12 - full),
-            fg(154, 154, 154, 246),
         ));
     }
+    line.push_str(&format!(
+        "{}{numbers:>10}{RESET}  {}{written:>9}{RESET}",
+        fg(154, 154, 154, 246),
+        white(),
+    ));
     line
+}
+
+/// The model bar's columns, so the subagent rows under it line up:
+/// the model, then state (9), speed (10), seconds (6), and on the right
+/// the context gauge (12), the context (10) and the tokens (9). A narrow
+/// window drops the gauge, then the speed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Layout {
+    model: usize,
+    speed: bool,
+    gauge: bool,
+}
+
+impl Layout {
+    fn for_width(columns: usize) -> Self {
+        let mut layout = Self {
+            model: 24,
+            speed: true,
+            gauge: true,
+        };
+        for drop in 0..3 {
+            match drop {
+                1 => layout.gauge = false,
+                2 => layout.speed = false,
+                _ => {}
+            }
+            layout.model = 24;
+            let fixed = layout.left() - layout.model + layout.right() + 3;
+            let room = columns.saturating_sub(fixed);
+            if room >= 14 || drop == 2 {
+                layout.model = room.clamp(8, 24);
+                break;
+            }
+        }
+        layout
+    }
+
+    fn left(&self) -> usize {
+        NAME_COLUMN + self.model + 2 + 9 + 1 + if self.speed { 11 } else { 0 } + 6
+    }
+
+    fn right(&self) -> usize {
+        (if self.gauge { 13 } else { 0 }) + 10 + 2 + 9
+    }
+}
+
+/// The model bar and, under it, a row for each running subagent (up to
+/// three, then "… N more").
+fn model_rows(bars: &Bars, columns: usize) -> Vec<String> {
+    let mut rows = vec![model_bar_line(bars, columns)];
+    let Ok(subs) = SUBS.lock() else {
+        return rows;
+    };
+    let layout = Layout::for_width(columns);
+    let gap = columns.saturating_sub(layout.left() + layout.right() + 2);
+    let styled = styled();
+    for sub in subs.iter().take(SUBS_SHOWN) {
+        let model = cell(&sub.model, layout.model.saturating_sub(5));
+        let state = if sub.waiting { "waiting" } else { "running" };
+        let seconds = format!("{:.1}s", sub.started.elapsed().as_secs_f64());
+        let tokens = match sub.tokens() {
+            0 => String::new(),
+            count => format!("{} tok", short(count)),
+        };
+        let speed = if layout.speed {
+            " ".repeat(11)
+        } else {
+            String::new()
+        };
+        let right = " ".repeat(layout.right() - 9);
+        if !styled {
+            rows.push(format!(
+                "{}↳ ## {model}  {} {speed}{seconds:>6}{}{right}{tokens:>9}",
+                " ".repeat(NAME_COLUMN),
+                cell(state, 9),
+                " ".repeat(gap),
+            ));
+            continue;
+        }
+        let tone = if sub.waiting { gold() } else { grey() };
+        rows.push(format!(
+            "{}{}↳{RESET} {} {}{model}{RESET}  {tone}{}{RESET} {speed}{}{seconds:>6}{RESET}{}{right}{}{tokens:>9}{RESET}",
+            " ".repeat(NAME_COLUMN),
+            grey(),
+            sub_square(sub.seed, sub.started.elapsed().as_secs_f32()),
+            grey(),
+            cell(state, 9),
+            dim(),
+            " ".repeat(gap),
+            grey(),
+        ));
+    }
+    if subs.len() > SUBS_SHOWN {
+        rows.push(format!(
+            "{}{}…  {} more{RESET}",
+            " ".repeat(NAME_COLUMN),
+            dim(),
+            subs.len() - SUBS_SHOWN
+        ));
+    }
+    rows
+}
+
+/// A running subagent: where its row comes from.
+struct Sub {
+    agent: String,
+    model: String,
+    started: Instant,
+    /// Tokens its responses reported.
+    reported: u64,
+    /// Text streamed since the last report, counted at four bytes a token
+    /// until the report arrives.
+    streamed: u64,
+    /// Its square's own pattern.
+    seed: u32,
+    waiting: bool,
+}
+
+impl Sub {
+    fn tokens(&self) -> u64 {
+        self.reported + self.streamed / 4
+    }
+}
+
+/// Subagent rows shown before "… N more".
+const SUBS_SHOWN: usize = 3;
+static SUBS: Mutex<Vec<Sub>> = Mutex::new(Vec::new());
+/// Tokens written by subagents that have finished, this session.
+static SUB_DONE_TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Held while the bottom rows are drawn or moved, so the animation never
+/// draws them where they just were.
+static DRAWING: Mutex<()> = Mutex::new(());
+
+/// Rows the subagents take under the model bar.
+fn extra_rows() -> usize {
+    SUBS.lock().map_or(0, |subs| rows_for(subs.len()))
+}
+
+fn rows_for(count: usize) -> usize {
+    count.min(SUBS_SHOWN) + usize::from(count > SUBS_SHOWN)
+}
+
+/// A subagent started: its row appears under the model bar.
+pub(crate) fn subagent_started(agent: &str, model: Option<&str>) {
+    let model = model.map(str::to_owned).unwrap_or_else(|| {
+        BARS.lock()
+            .ok()
+            .and_then(|bars| bars.as_ref().map(|bars| bars.model.clone()))
+            .unwrap_or_default()
+    });
+    // Each square its own: the agent's name and the clock pick its pattern.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_nanos());
+    let seed = crate::splash_hash(
+        agent.len() as i32 * 131 + agent.bytes().map(i32::from).sum::<i32>(),
+        nanos as i32,
+    );
+    let before = extra_rows();
+    if let Ok(mut subs) = SUBS.lock() {
+        // Its start can be reported twice (the live turn and its backlog).
+        if subs.iter().any(|sub| sub.agent == agent) {
+            return;
+        }
+        subs.push(Sub {
+            agent: agent.to_owned(),
+            model,
+            started: Instant::now(),
+            reported: 0,
+            streamed: 0,
+            seed,
+            waiting: false,
+        });
+    }
+    relayout(before);
+}
+
+/// Something a subagent did: its text and token reports count toward its
+/// tokens; an approval it waits for shows as waiting.
+pub(crate) fn subagent_event(agent: &str, event: &xshell_execution::ExecutionEvent) {
+    use xshell_execution::ExecutionEvent;
+    let Ok(mut subs) = SUBS.lock() else {
+        return;
+    };
+    let Some(sub) = subs.iter_mut().find(|sub| sub.agent == agent) else {
+        return;
+    };
+    match event {
+        ExecutionEvent::TextDelta { text } => sub.streamed += text.len() as u64,
+        ExecutionEvent::AgentResponse { usage, content, .. } => {
+            sub.reported += usage
+                .as_ref()
+                .map_or(content.len() as u64 / 4, |usage| usage.output);
+            sub.streamed = 0;
+        }
+        ExecutionEvent::ApprovalRequested { .. } => sub.waiting = true,
+        ExecutionEvent::ToolDecision { .. } => sub.waiting = false,
+        _ => {}
+    }
+}
+
+/// A subagent came back: its row goes, its tokens stay in the session's.
+pub(crate) fn subagent_finished(agent: &str) {
+    let before = extra_rows();
+    if let Ok(mut subs) = SUBS.lock() {
+        let mut done = 0;
+        subs.retain(|sub| {
+            let finished = sub.agent == agent;
+            if finished {
+                done += sub.tokens();
+            }
+            !finished
+        });
+        SUB_DONE_TOKENS.fetch_add(done, Ordering::Relaxed);
+    }
+    relayout(before);
+}
+
+/// The rows under the scroll region changed from `before` subagent rows:
+/// move the scroll region's foot and draw the bottom rows again. More rows
+/// first scroll the transcript up out of their way (index at the region's
+/// foot), so nothing written is covered; fewer rows clear the ones that
+/// were bars. The cursor stays with the text it was on.
+fn relayout(before: usize) {
+    let after = extra_rows();
+    if after == before || !active() {
+        return;
+    }
+    let (columns, rows) = size();
+    if rows < 8 + after {
+        return;
+    }
+    let _drawing = DRAWING.lock();
+    let mut out = String::from("\x1b[?25l\x1b[0m");
+    if after > before {
+        let grow = after - before;
+        let foot = rows - BAR_ROWS - before;
+        out.push_str(&format!(
+            "\x1b7\x1b[{foot};1H{}\x1b8\x1b[{grow}A\x1b7",
+            "\x1bD".repeat(grow)
+        ));
+    } else {
+        out.push_str("\x1b7");
+        for row in rows - BAR_ROWS - before + 1..=rows {
+            out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
+        }
+    }
+    out.push_str(&format!("\x1b[1;{}r", rows - BAR_ROWS - after));
+    out.push_str(&bars_body(columns, rows));
+    out.push_str("\x1b8");
+    out.push_str(cursor_back());
+    write_now(&out);
+    if let Ok(mut last) = LAST_BAR.lock() {
+        last.clear();
+    }
+}
+
+/// A subagent's square: two cells of half blocks, four square pixels, each
+/// drifting through the fire colours on its own clock. `seed` makes every
+/// subagent's pattern and pace its own.
+fn sub_square(seed: u32, seconds: f32) -> String {
+    const FIRE: [[f32; 3]; 5] = [
+        [255.0, 122.0, 12.0],
+        [236.0, 42.0, 30.0],
+        [255.0, 175.0, 0.0],
+        [150.0, 20.0, 30.0],
+        [255.0, 80.0, 20.0],
+    ];
+    let pixel = |index: u32| -> [f32; 3] {
+        let pace = 0.6 + (crate::splash_hash(seed as i32, index as i32 + 7) % 100) as f32 / 100.0;
+        let x =
+            seconds * pace + (crate::splash_hash(seed as i32, index as i32) % 1000) as f32 / 100.0;
+        let step = x.floor();
+        let t = x - step;
+        let t = t * t * (3.0 - 2.0 * t);
+        let pick = |k: f32| {
+            FIRE[crate::splash_hash(seed as i32 ^ index as i32, k as i32) as usize % FIRE.len()]
+        };
+        let (a, b) = (pick(step), pick(step + 1.0));
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+        ]
+    };
+    format!(
+        "{}{}",
+        pixel_cell(Some(pixel(0)), Some(pixel(2)), 1.0),
+        pixel_cell(Some(pixel(1)), Some(pixel(3)), 1.0)
+    )
 }
 
 /// The column where the model name starts: the margin, "xshell" and three

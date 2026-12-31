@@ -89,6 +89,9 @@ requested \"{requested}\" was not applied"
                     // text is not streamed: its final answer reaches the
                     // terminal as the delegate_task tool result.
                     let (agent, event) = event.into_innermost();
+                    if let Some(agent) = &agent {
+                        crate::chat::subagent_event(agent, &event);
+                    }
                     let tag = agent_tag(agent.as_deref());
                     match event {
                         ExecutionEvent::TextDelta { text } => {
@@ -260,6 +263,7 @@ client, so it cannot be approved from here. Answer n to deny the call or q to en
                             model,
                         } => {
                             print_subagent_started(&agent, &task, &tools, model.as_deref());
+                            crate::chat::subagent_started(&agent, model.as_deref());
                             audit.append_execution(AuditEvent::SubagentStarted {
                                 agent,
                                 task,
@@ -273,6 +277,7 @@ client, so it cannot be approved from here. Answer n to deny the call or q to en
                             message,
                         } => {
                             print_subagent_finished(&agent, &outcome, message.as_deref());
+                            crate::chat::subagent_finished(&agent);
                             audit.append_execution(AuditEvent::SubagentFinished {
                                 agent,
                                 outcome,
@@ -554,6 +559,9 @@ impl TurnObserver for LocalObserver<'_> {
         // Shown as in `follow_daemon_turn`: tagged, with subagent text left
         // to arrive as the delegate_task tool result.
         let (agent, event) = event.into_innermost();
+        if let Some(agent) = &agent {
+            crate::chat::subagent_event(agent, &event);
+        }
         let tag = agent_tag(agent.as_deref());
         let result: Result<()> = match event {
             ExecutionEvent::TextDelta { .. } if agent.is_some() => Ok(()),
@@ -708,6 +716,7 @@ impl TurnObserver for LocalObserver<'_> {
                 model,
             } => {
                 print_subagent_started(&agent, &task, &tools, model.as_deref());
+                crate::chat::subagent_started(&agent, model.as_deref());
                 self.audit.append(AuditEvent::SubagentStarted {
                     agent,
                     task,
@@ -721,6 +730,7 @@ impl TurnObserver for LocalObserver<'_> {
                 message,
             } => {
                 print_subagent_finished(&agent, &outcome, message.as_deref());
+                crate::chat::subagent_finished(&agent);
                 self.audit.append(AuditEvent::SubagentFinished {
                     agent,
                     outcome,

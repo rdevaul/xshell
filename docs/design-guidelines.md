@@ -78,6 +78,13 @@ Bold is for the chosen answer and for problems only. Italics are for asides
   with the chosen one marked by a gold `›`, a state column (`current` in
   red), grey details wrapped under their column, a *close* row, and the
   keys on the last row. They clear themselves once answered.
+- **Subagent rows** sit under the model bar while subagents run: `↳` under
+  the model's first letter, a 2×2 square of fire colours with its own
+  random pattern, the subagent's model, its state, seconds and tokens in
+  the model bar's own columns (the cell rule). More than three show as
+  `… N more`. A row goes the moment its answer comes back. The bar's right
+  edge carries the session's tokens. Narrow windows drop the context gauge,
+  then the speed, never the time or tokens.
 - **Recaps** sit above the input in grey behind a grey bar, one row cut
   with …; in pickers they wrap in full ([recaps](recap.md)).
 - **Centred screen, left-aligned blocks.** The welcome screen centres its

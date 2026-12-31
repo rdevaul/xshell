@@ -75,6 +75,16 @@ pub(crate) fn restore_session_state(
     if history.is_empty() {
         history.push(ChatMessage::system(default_system_prompt));
     }
+    // A session made before the guide was turned on (or before it existed)
+    // keeps the prompt it was made with; it gets this xshell's, guide and
+    // all, so its agent knows where it runs.
+    if default_system_prompt.contains(crate::config::GUIDE_MARK)
+        && let Some(first) = history.first_mut()
+        && first.role == xshell_core::MessageRole::System
+        && !first.content.contains(crate::config::GUIDE_MARK)
+    {
+        *first = ChatMessage::system(default_system_prompt);
+    }
     Ok(())
 }
 
