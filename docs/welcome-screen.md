@@ -206,6 +206,18 @@ offered when two are equally close.
 colours, on a session when one is named; `//audit status` reports the audit
 connection as before. With auditing off it says so instead.
 
+`//audit on` turns auditing on for this user: it writes `[audit]`
+(`enabled` and `required`, the socket and a private log directory under
+xshell's state directory), installs `xshell-auditd` as a launchd agent or
+`systemd --user` unit, waits for it to answer, and starts recording in this
+xshell at once. With sessions on it offers to restart xshelld (which reads
+the configuration when it starts) and start xshell again, so session
+activity is recorded too. This is the same-user deployment of
+[auditing](auditing.md): it shows accidents and changes from other
+accounts, not changes made as this user; the protected deployment is set
+up by hand. `//audit off` does not turn it off: an agent could type it. It
+names the configuration line to change instead.
+
 Colours, glyphs, layout and motion for all of these are in
 [design guidelines](design-guidelines.md).
 

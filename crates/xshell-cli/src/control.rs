@@ -70,6 +70,7 @@ control commands:
   //close           delete the current session and return to the previous one
   //audit [SESSION] browse the audit trail (auditing must be on)
   //audit status    show audit session state
+  //audit on        record signed, tamper-evident logs (turning off is a config change)
   //model           show the active model profile
   //model list      list configured model profiles (also //models)
   //model NAME      switch profiles and start a fresh conversation

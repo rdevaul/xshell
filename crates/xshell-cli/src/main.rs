@@ -23,6 +23,7 @@ macro_rules! eprintln {
 mod approval_keys;
 mod attach;
 mod audit;
+mod audit_setup;
 mod backlog;
 mod chat;
 mod completion;
@@ -290,7 +291,7 @@ async fn run() -> Result<()> {
         .await?;
         std::process::exit(code);
     }
-    let (model_config, config_path) = XshellConfig::load(args.config.as_deref())?;
+    let (mut model_config, config_path) = XshellConfig::load(args.config.as_deref())?;
     // The built-in guide to xshell, after the system prompt, when the
     // configuration asks for it.
     if model_config.agent.guide {
@@ -743,6 +744,85 @@ async fn run() -> Result<()> {
                 }
                 break "quit";
             }
+            // //audit on sets auditing up. Turning it off is a change to the
+            // configuration only, so an agent typing //audit off cannot
+            // stop the record.
+            InputRoute::Control(ControlCommand::Audit(audit_args)) if audit_args == ["off"] => {
+                if model_config.audit.enabled {
+                    eprintln!(
+                        "xshell: auditing stays on until the configuration says otherwise: \
+                         [audit] enabled = false in {}, then start xshell again",
+                        crate::util::compact_path(&config_path)
+                    );
+                } else {
+                    println!("auditing is off");
+                }
+            }
+            InputRoute::Control(ControlCommand::Audit(audit_args)) if audit_args == ["on"] => {
+                if model_config.audit.enabled {
+                    println!("auditing is already on · //audit browses the trail");
+                    continue;
+                }
+                crate::chat::notice("starting the audit service…");
+                let paths = match audit_setup::turn_on(&config_path) {
+                    Ok(paths) => paths,
+                    Err(error) => {
+                        eprintln!("xshell: auditing is not on: {}", crate::util::shown(&error));
+                        continue;
+                    }
+                };
+                match XshellConfig::load(Some(&config_path)) {
+                    Ok((fresh, _)) => model_config.audit = fresh.audit,
+                    Err(error) => {
+                        eprintln!("xshell: {}", crate::util::shown(&error));
+                        continue;
+                    }
+                }
+                // This process records from now on.
+                match AuditRuntime::start(&model_config.audit) {
+                    Ok(started) => {
+                        audit = started;
+                        if sessions.enabled() {
+                            audit.delegate_execution_events();
+                        }
+                        audit.append(AuditEvent::SessionStarted {
+                            client_version: env!("CARGO_PKG_VERSION").into(),
+                            cwd: cwd.display().to_string(),
+                            model_profile: active_model_label(&active_model).into(),
+                            provider: format!("{:?}", active_model.provider),
+                            model: active_model.model.clone(),
+                            endpoint: active_model.base_url.clone(),
+                            system_prompt: args.system_prompt.clone(),
+                            approval: args.approval.to_string(),
+                        })?;
+                        audit_logical_session_attached(&mut audit, &sessions, "audit on")?;
+                    }
+                    Err(error) => {
+                        eprintln!("xshell: {}", crate::util::shown(&error));
+                        continue;
+                    }
+                }
+                println!(
+                    "auditing is on · signed logs in {} · //audit browses them",
+                    paths.directory.display()
+                );
+                println!(
+                    "the service runs as you: it shows accidents and changes from other \
+                     accounts, not ones made as you (docs/auditing.md has the protected setup)"
+                );
+                if sessions.enabled() {
+                    // xshelld reads the configuration when it starts.
+                    let restart = crate::chat::ask(
+                        "restart xshelld and xshell so sessions are recorded too?",
+                        "⏎ restart now (ends the chats it holds) · esc later",
+                    );
+                    if restart.is_some_and(|answer| answer.is_empty()) {
+                        restart_with_audit();
+                    } else {
+                        println!("xshelld records once it restarts: xshelld service restart");
+                    }
+                }
+            }
             // //audit status reports; //audit [SESSION] opens the browser.
             InputRoute::Control(ControlCommand::Audit(audit_args))
                 if audit_args.first().is_none_or(|first| first != "status") =>
@@ -1169,6 +1249,36 @@ fn pty_escape_warning(configured: &str, escape_prefix: u8) -> Option<String> {
          that key no longer reaches the prompt or an attached program. \
          Press it twice to send it literally, or choose another prefix."
     ))
+}
+
+/// Restart xshelld so it reads the configuration again, then start this
+/// xshell over in its place, with the same arguments.
+fn restart_with_audit() {
+    use std::os::unix::process::CommandExt;
+    let xshelld = splash::daemon::find();
+    let Some(xshelld) = xshelld else {
+        eprintln!("xshell: xshelld is not installed beside xshell; restart it by hand");
+        return;
+    };
+    let status = std::process::Command::new(&xshelld)
+        .args(["service", "restart"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !status.is_ok_and(|status| status.success()) {
+        eprintln!("xshell: xshelld did not restart: run xshelld service restart");
+        return;
+    }
+    chat::leave_now();
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let error = std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .exec();
+    std::eprintln!("xshell: could not start again: {error}; start xshell yourself");
+    std::process::exit(1);
 }
 
 #[cfg(test)]

@@ -31,6 +31,8 @@ fi
 cargo install --locked --path crates/xshell-cli
 # The session service, for sessions that outlive the terminal.
 cargo install --locked --path crates/xshell-session
+# The audit service and its tools, for //audit on.
+cargo install --locked --path crates/xshell-audit
 
 bin="${CARGO_HOME:-$HOME/.cargo}/bin"
 for program in xshell xshelld; do

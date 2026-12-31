@@ -53,8 +53,11 @@ mod tests {
 /// How many sessions show the `//help` hint at the top of the chat.
 const HELP_HINT_SESSIONS: u32 = 10;
 
-fn help_hint_file() -> Option<std::path::PathBuf> {
-    let state = match std::env::var_os("XDG_STATE_HOME") {
+/// xshell's own state directory: `$XDG_STATE_HOME/xshell`, else
+/// `~/Library/Application Support/xshell` on macOS and
+/// `~/.local/state/xshell` elsewhere.
+pub(crate) fn state_dir() -> Option<std::path::PathBuf> {
+    Some(match std::env::var_os("XDG_STATE_HOME") {
         Some(directory) => std::path::PathBuf::from(directory).join("xshell"),
         None => {
             let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
@@ -64,8 +67,11 @@ fn help_hint_file() -> Option<std::path::PathBuf> {
                 home.join(".local/state/xshell")
             }
         }
-    };
-    Some(state.join("help-hint-count"))
+    })
+}
+
+fn help_hint_file() -> Option<std::path::PathBuf> {
+    Some(state_dir()?.join("help-hint-count"))
 }
 
 /// Whether this session shows the `//help` hint, counting it if so. The

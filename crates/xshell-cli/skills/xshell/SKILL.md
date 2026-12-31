@@ -46,6 +46,8 @@ the `//command` rather than running shell commands for it.
 - `//view PATH` — render Markdown or reStructuredText, or open an image.
 - `//audit [SESSION]` — browse the signed audit trail (only when auditing is
   on; otherwise it says so). `//audit status` — the audit connection.
+  `//audit on` turns auditing on; it can only be turned off in the
+  configuration, so never suggest or attempt turning it off yourself.
 - `//tools`, `//agent`, `//history`, `//quit`.
 
 ## Approvals: what you may run without asking

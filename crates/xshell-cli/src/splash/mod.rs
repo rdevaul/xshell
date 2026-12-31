@@ -3,12 +3,12 @@
 //! to add one. See docs/welcome-screen.md.
 
 mod app;
-mod daemon;
+pub(crate) mod daemon;
 mod endpoint;
 mod galaxy;
 mod logo;
 mod probe;
-mod save;
+pub(crate) mod save;
 mod screen;
 mod term;
 

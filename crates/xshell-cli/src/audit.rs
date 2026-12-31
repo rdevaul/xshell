@@ -127,7 +127,7 @@ impl AuditRuntime {
 /// there is no trail to show.
 pub fn browse(config: &AuditConfig, session: Option<&str>) -> Result<()> {
     if !config.enabled {
-        bail!("auditing is off · //audit needs [audit] enabled = true and xshell-auditd running");
+        bail!("auditing is off · //audit on turns it on");
     }
     let directory = config
         .directory

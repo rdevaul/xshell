@@ -302,15 +302,46 @@ pub(crate) fn say_err(text: &str) {
     }
 }
 
-/// `text` with each line moved in past the margin. A line that starts by
-/// moving the cursor itself (a carriage return) is left alone.
+/// `text` with each line moved in past the margin, and a line too long for
+/// the room between the margins wrapped at spaces, its rest set in under
+/// its start. A line that moves the cursor itself (a carriage return) or
+/// carries colour is left as it is.
 fn set_in(text: &str) -> String {
+    set_in_width(
+        text,
+        size().0.saturating_sub(MARGIN.len() + RIGHT_PAD).max(20),
+    )
+}
+
+fn set_in_width(text: &str, room: usize) -> String {
     let mut out = String::new();
     for line in text.split('\n') {
-        if !line.is_empty() && !line.starts_with('\r') && !line.starts_with(MARGIN) {
-            out.push_str(MARGIN);
+        if line.is_empty() || line.starts_with('\r') || line.contains('\x1b') {
+            out.push_str(line);
+            out.push('\n');
+            continue;
         }
-        out.push_str(line);
+        // The line's own indent, at least the margin; rows it wraps onto
+        // start there too.
+        let words = line.trim_start();
+        let indent = (line.len() - words.len()).max(MARGIN.len());
+        let prefix = " ".repeat(indent);
+        let fits = (room + MARGIN.len()).saturating_sub(indent).max(10);
+        let mut row = String::new();
+        for word in words.split(' ') {
+            let width = row.chars().count();
+            if width > 0 && width + 1 + word.chars().count() > fits {
+                out.push_str(&prefix);
+                out.push_str(&row);
+                out.push('\n');
+                row.clear();
+            } else if width > 0 {
+                row.push(' ');
+            }
+            row.push_str(word);
+        }
+        out.push_str(&prefix);
+        out.push_str(&row);
         out.push('\n');
     }
     out
@@ -322,6 +353,11 @@ pub(crate) fn repaint() {
         let (columns, rows) = size();
         redraw_after_resize(columns, rows);
     }
+}
+
+/// Put the terminal back now, before this process is replaced.
+pub(crate) fn leave_now() {
+    leave();
 }
 
 fn leave() {
@@ -1681,6 +1717,17 @@ pub(crate) fn highlight_prompt(prompt: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn printed_lines_keep_both_margins() {
+        let text = set_in_width("one two three four five six", 12);
+        assert_eq!(text, "  one two\n  three four\n  five six\n");
+        // An indented line wraps under its own indent.
+        let text = set_in_width("    alpha beta gamma", 14);
+        assert_eq!(text, "    alpha beta\n    gamma\n");
+        // Blank lines stay blank; coloured lines are left alone.
+        assert_eq!(set_in_width("a\n\n\x1b[1mb", 12), "  a\n\n\x1b[1mb\n");
+    }
 
     #[test]
     fn counts_are_short() {
