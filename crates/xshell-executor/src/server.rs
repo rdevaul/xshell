@@ -8,8 +8,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 /// The most commands one executor runs at once, unless configured.
@@ -26,6 +26,67 @@ pub struct ServeConfig {
     pub service_uid: u32,
     /// The most commands to run at once; further requests are refused.
     pub max_commands: usize,
+    /// Exit, ending every running command, once this process is no longer
+    /// the executor's parent. A session host that starts its own executor
+    /// passes its pid, so the executor does not outlive it.
+    pub exit_with_parent: Option<u32>,
+}
+
+/// Set by [`stop_on_termination`]'s handler.
+static TERMINATED: AtomicBool = AtomicBool::new(false);
+
+/// End every running command and exit when this process is asked to stop
+/// (SIGTERM or SIGINT), rather than leaving the commands running with
+/// nothing supervising them. For the executor binary; call it once, before
+/// [`Server::run`].
+pub fn stop_on_termination() {
+    extern "C" fn terminated(_signal: libc::c_int) {
+        TERMINATED.store(true, Ordering::SeqCst);
+    }
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: the handler only stores to an atomic, which is
+        // async-signal-safe, and has the signature signal(2) expects.
+        unsafe {
+            libc::signal(
+                signal,
+                terminated as extern "C" fn(libc::c_int) as libc::sighandler_t,
+            );
+        }
+    }
+}
+
+/// The process groups of the commands running now.
+type Running = Arc<Mutex<Vec<Weak<Group>>>>;
+
+fn parent_pid() -> u32 {
+    // SAFETY: getppid(2) takes no arguments and cannot fail.
+    unsafe { libc::getppid() as u32 }
+}
+
+/// Watch for a reason to stop: a termination signal, or the parent this
+/// executor was started for having gone. Then end every running command
+/// and exit.
+fn watch_for_stop(running: Running, parent: Option<u32>) {
+    let spawned = std::thread::Builder::new()
+        .name("executor-stop".into())
+        .spawn(move || {
+            loop {
+                let orphaned = parent.is_some_and(|parent| parent_pid() != parent);
+                if orphaned || TERMINATED.load(Ordering::SeqCst) {
+                    let running = running
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for group in running.iter().filter_map(Weak::upgrade) {
+                        group.kill();
+                    }
+                    std::process::exit(0);
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+    if let Err(error) = spawned {
+        eprintln!("xshell-executor: cannot watch for a stop: {error}");
+    }
 }
 
 /// A bound executor.
@@ -64,6 +125,8 @@ impl Server {
     /// Serve connections until the listener fails.
     pub fn run(self) -> Result<()> {
         let active = Arc::new(AtomicUsize::new(0));
+        let running: Running = Arc::default();
+        watch_for_stop(Arc::clone(&running), self.config.exit_with_parent);
         for stream in self.listener.incoming() {
             let stream = match stream {
                 Ok(stream) => stream,
@@ -72,10 +135,11 @@ impl Server {
             };
             let config = self.config.clone();
             let active = Arc::clone(&active);
+            let running = Arc::clone(&running);
             let spawned = std::thread::Builder::new()
                 .name("executor-command".into())
                 .spawn(move || {
-                    if let Err(error) = serve_connection(stream, &config, &active) {
+                    if let Err(error) = serve_connection(stream, &config, &active, &running) {
                         eprintln!("xshell-executor: {error:#}");
                     }
                 });
@@ -133,7 +197,12 @@ impl Drop for Slot<'_> {
     }
 }
 
-fn serve_connection(stream: UnixStream, config: &ServeConfig, active: &AtomicUsize) -> Result<()> {
+fn serve_connection(
+    stream: UnixStream,
+    config: &ServeConfig,
+    active: &AtomicUsize,
+    running: &Running,
+) -> Result<()> {
     // Who is asking comes from the kernel. Nothing is read from, or said
     // to, any account but the session host's.
     let peer = xshell_platform::peer_uid(&stream).context("cannot identify the peer")?;
@@ -200,7 +269,7 @@ fn serve_connection(stream: UnixStream, config: &ServeConfig, active: &AtomicUsi
             );
         }
     };
-    supervise(stream, child)
+    supervise(stream, child, running)
 }
 
 fn refuse(stream: &UnixStream, message: &str) -> Result<()> {
@@ -272,11 +341,18 @@ impl Group {
 
 /// Relay the command's streams, and end its whole process group when it
 /// exits or when the connection closes, whichever comes first.
-fn supervise(stream: UnixStream, mut child: Child) -> Result<()> {
+fn supervise(stream: UnixStream, mut child: Child, running: &Running) -> Result<()> {
     let group = Arc::new(Group {
         pid: child.id(),
         reaped: Mutex::new(false),
     });
+    {
+        let mut running = running
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        running.retain(|group| group.strong_count() > 0);
+        running.push(Arc::downgrade(&group));
+    }
     let writer = Arc::new(Mutex::new(stream.try_clone()?));
     send(&writer, &Frame::Started { pid: child.id() });
 

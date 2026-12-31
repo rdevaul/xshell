@@ -189,6 +189,9 @@ pub struct SessionConfig {
     /// Signed skills: off unless the operator turns them on (see
     /// docs/signed-skills.md).
     pub skills: crate::SkillsConfig,
+    /// Run agent shell commands through an executor rather than starting
+    /// them here (docs/fabric-executor-design.md). Off by default.
+    pub executor: crate::ExecutorConfig,
 }
 
 /// Built-in `max_sessions`.
@@ -386,6 +389,7 @@ impl Default for SessionConfig {
             max_concurrent_turns: DEFAULT_MAX_CONCURRENT_TURNS,
             shell: crate::ShellBounds::default(),
             skills: crate::SkillsConfig::default(),
+            executor: crate::ExecutorConfig::default(),
         }
     }
 }

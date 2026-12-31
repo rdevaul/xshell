@@ -30,6 +30,11 @@ enum Mode {
         /// The most commands to run at once.
         #[arg(long, default_value_t = DEFAULT_MAX_COMMANDS)]
         max_commands: usize,
+        /// Exit, ending every running command, once the process with this
+        /// pid is no longer this executor's parent. Used by a session host
+        /// that starts its own executor.
+        #[arg(long, value_name = "PID")]
+        exit_with_parent: Option<u32>,
     },
     /// Run one command through an executor and exit with its status.
     Relay {
@@ -73,11 +78,14 @@ fn run(args: Args) -> Result<i32> {
             socket,
             service_uid,
             max_commands,
+            exit_with_parent,
         } => {
+            xshell_executor::stop_on_termination();
             Server::bind(ServeConfig {
                 socket,
                 service_uid,
                 max_commands,
+                exit_with_parent,
             })?
             .run()?;
             Ok(0)

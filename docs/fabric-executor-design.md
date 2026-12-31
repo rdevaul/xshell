@@ -1,8 +1,9 @@
 # Per-user executors: design and staged plan
 
 **Status:** proposed. Stage E1 (the executor, its protocol and the relay) is
-implemented in `crates/xshell-executor` and is not yet used by `xshelld`;
-nothing else is built.
+implemented in `crates/xshell-executor`. Stage E2 is implemented behind
+`[session_fabric.executor] enabled = true`, off by default, for the agent's
+`run_shell` only. Nothing else is built.
 **Updated:** 31 December 2026. The decisions of that date are in §11.
 
 ## 1. Summary
@@ -290,6 +291,35 @@ Decided on 31 December 2026:
    path.
 5. **The environment list in §4 stands** as a starting point.
 
+Decided on 31 December 2026, later the same day:
+
+6. **A same-account daemon starts its own executor.** An existing home-lab
+   install has a daemon and no executor, so without this every turn would
+   fail after an upgrade. When the daemon and the person are one account
+   and no executor answers on the socket, `xshelld` starts
+   `xshell-executor serve` as its child and uses it. Nothing has to be
+   installed and nothing needs root. It is still one code path: every
+   command goes through a relay and an executor, and only who started the
+   executor differs.
+
+   - The executor is given the daemon's pid and exits, ending its commands,
+     once the daemon is no longer its parent, however the daemon ended.
+   - An executor that already answers is used as it is, so one installed as
+     a service of its own takes precedence.
+   - Because the executor is the daemon's child, the agent's commands are
+     still the daemon's descendants, and the rule that refuses control
+     connections from descendants (F27) keeps covering them. A home lab
+     therefore does not lose that protection; a separate-account deployment
+     does (§3).
+   - A daemon under a separate account never does this. It cannot become
+     another account, and a missing executor stays a failure there.
+
+**A home lab needs no root.** The daemon and the executor are ordinary user
+services, or a foreground process each, and the socket lives in the
+daemon's own state directory. The one step that can need an administrator
+is unrelated to executors and exists today: keeping a user service running
+after logout on Linux (lingering).
+
 Still open:
 
 - **What a second approver looks like** (decision 1): its protocol, and
@@ -297,9 +327,6 @@ Still open:
 - **Starting an executor for someone who is not logged in** (decision 3):
   lingering on Linux, and whatever macOS allows outside a login session.
   The privileged tier in §10 is the other answer.
-- **The same-account transition** (decision 4): an existing home-lab
-  install has no executor running. Upgrading must either start one for it
-  or say clearly why turns stopped.
 
 ## 12. The high-security profile
 
@@ -329,10 +356,11 @@ depend on the wizard having run.
 | Stage | What | Depends on |
 |---|---|---|
 | E1 | `xshell-executor`: `serve` and `relay`, the request and stream protocol, peer checks both ways, process-group supervision, tests | — |
-| E2 | Executor runner behind `ShellRunner`; `[session_fabric.executor]`; `run_shell` and `$` commands through it; the failure when no executor answers | E1 |
+| E2 | Executor runner behind `ShellRunner`; `[session_fabric.executor]`; `run_shell` through it; the daemon starting its own executor in a same-account deployment | E1 |
+| E2b | Processes a command leaves running become jobs, as on the direct path; then on by default for home lab | E2 |
 | E3 | Clients from other accounts: `client_uids`, `owner_uid` on sessions, per-owner listing, `service_uid` on the client, protocol version | — |
 | E4 | File tools, working directory and context files through the executor, with the decision kept in the daemon | E1 |
-| E5 | Interactive programs and completion through the executor | E1 |
+| E5 | `$` commands, interactive programs and completion through the executor | E1 |
 | E6 | The executor's own audit record | E1 |
 | E7 | The high-security profile's start-up checks | E3, E4, E6 |
 | E8 | Setup: accounts, services, the rendezvous directory, profiles, and enabling a person (`adduser`) | E7 |
@@ -357,7 +385,14 @@ a directory the service account may be unable to enter. In E1 whatever a
 command leaves running is ended when the command exits; handing such
 processes on as jobs, as the ambient runner does, is part of E2.
 
-E1 and E2 can merge without changing any existing deployment: with no
-executor configured the ambient runner is used as now. That is a transition
-only. Home lab moves to the executor as well, and E9 removes the direct
-path (§11, decision 4).
+**What E2 does and does not cover.** With
+`[session_fabric.executor] enabled = true`, the agent's `run_shell` commands
+go through an executor, which the daemon starts for itself when none
+answers (§11, decision 6). Not yet through it: `$` commands a person types,
+interactive programs, and the file tools (E4, E5). And one difference
+remains from the direct path: whatever a command leaves running is ended
+when the command exits, where the direct path keeps it as a job until the
+turn ends. The setting stays off by default until that is matched, so E1
+and E2 can merge without changing any existing deployment. Home lab then
+moves to the executor by default, and E9 removes the direct path (§11,
+decision 4).

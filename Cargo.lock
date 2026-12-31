@@ -2267,6 +2267,7 @@ dependencies = [
  "xshell-audit",
  "xshell-core",
  "xshell-execution",
+ "xshell-executor",
  "xshell-platform",
  "xshell-pty",
  "xshell-skills",

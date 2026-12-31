@@ -20,6 +20,7 @@ serde_json.workspace = true
 xshell-platform = { path = "../xshell-platform" }
 
 [dev-dependencies]
+libc.workspace = true
 tempfile = "3.21"
 
 [lints]
