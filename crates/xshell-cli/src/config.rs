@@ -250,7 +250,7 @@ pub struct AgentConfig {
     /// writes them (docs/recap.md).
     #[allow(dead_code)]
     pub recap: Option<String>,
-    /// How long a session sits idle before its recap: "10m" by default.
+    /// How long a session sits idle before its recap: "5m" by default.
     #[allow(dead_code)]
     pub recap_after: Option<String>,
 }

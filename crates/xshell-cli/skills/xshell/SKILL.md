@@ -140,7 +140,7 @@ reopens the welcome screen and its setup.
 
 ## Recaps
 
-After a session has been idle a while (ten minutes by default), xshelld
+After a session has been idle a while, or a turn has run that long (five minutes by default), xshelld
 writes a short recap of it, shown above the input and in `//sessions`.
 `[agent] recap` picks the model ("primary", a profile name, or "off") and
 `recap_after` the wait.

@@ -1,14 +1,19 @@
-//! Recaps: once a session has sat idle for a while, the daemon asks a model
-//! what it is about and keeps the answer with the session, so whoever comes
-//! back to it (the chat, `//sessions`, the welcome screen) sees at a glance
-//! what was going on (docs/recap.md).
+//! Recaps: once a session has sat idle for a while, or a turn has run that
+//! long, the daemon asks a model what it is about and keeps the answer with
+//! the session, so whoever looks at it (the chat, `//sessions`) sees at a
+//! glance what is going on (docs/recap.md).
+//!
+//! The request is the session's own conversation as its turns sent it (same
+//! system prompt, messages and tools), with the running turn's progress and
+//! the recap question after it, so a server that caches prompt prefixes
+//! (vLLM, Anthropic) answers from what it already holds.
 //!
 //! Configured under `[agent]`, which the client reads too:
 //!
 //! ```toml
 //! [agent]
 //! recap = "primary"   # the session's own model (default), a profile name, or "off"
-//! recap_after = "10m"
+//! recap_after = "5m"
 //! ```
 
 use crate::credentials::{ConfiguredModel, CredentialRoutes};
@@ -46,8 +51,8 @@ pub struct RecapSettings {
     pub after: Duration,
 }
 
-/// The default wait: ten idle minutes.
-pub const DEFAULT_RECAP_AFTER: Duration = Duration::from_secs(10 * 60);
+/// The default wait: five minutes idle, or five minutes into a turn.
+pub const DEFAULT_RECAP_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// `30s`, `10m`, `2h`; a bare number is seconds.
 pub fn parse_duration(text: &str) -> Result<Duration> {
@@ -86,19 +91,63 @@ impl RecapConfig {
     }
 }
 
-/// What the model is asked.
-const INSTRUCTIONS: &str = "You write a recap of a conversation between a person and an \
-engineering assistant in a terminal, so that someone returning to it later knows at once \
-what was going on. Answer with exactly two lines and nothing else:\n\
+/// A session the worker may recap.
+pub struct Candidate {
+    pub session_id: String,
+    pub model: ModelBinding,
+    pub history: Vec<ChatMessage>,
+    pub last_active_ms: u64,
+    pub recap: Option<SessionRecap>,
+    pub descriptor: crate::SessionDescriptor,
+}
+
+/// What the model is asked, after the conversation. It comes from xshell,
+/// not the person, and asks for no tools.
+const INSTRUCTIONS: &str = "[From xshell, not the person: a recap request. Do not call any \
+tool and do not continue the task.] Write a recap of this conversation so someone looking \
+at it later knows at once what is going on. Answer with exactly two lines and nothing else:\n\
 TITLE: what is being done, in at most five words, like \"Designing the xshell recap\"\n\
 SUMMARY: one sentence, at most 25 words, saying more: the goal and where it stands.\n\
 Write plainly, no quotes, no markdown.";
 
+/// Whether `candidate` is due a recap now: idle `after_ms` with more said
+/// since its last recap, or a turn running `after_ms` since it started or
+/// since the last recap, whichever is later.
+pub fn due(candidate: &Candidate, busy: bool, now_ms: u64, after_ms: u64) -> bool {
+    due_at(
+        candidate.last_active_ms,
+        candidate.recap.as_ref(),
+        candidate.history.len(),
+        busy,
+        now_ms,
+        after_ms,
+    )
+}
+
+fn due_at(
+    last_active_ms: u64,
+    recap: Option<&SessionRecap>,
+    messages: usize,
+    busy: bool,
+    now_ms: u64,
+    after_ms: u64,
+) -> bool {
+    if busy {
+        let since = recap.map_or(last_active_ms, |recap| {
+            recap.made_at_unix_ms.max(last_active_ms)
+        });
+        return now_ms.saturating_sub(since) >= after_ms;
+    }
+    now_ms.saturating_sub(last_active_ms) >= after_ms
+        && recap.is_none_or(|recap| recap.messages != messages)
+}
+
 /// How much of the conversation is sent: its latest text, not tool output.
 const RECAP_CONTEXT_CHARS: usize = 12_000;
 
-/// The conversation as the recap model sees it: who said what, most recent
-/// last, within `RECAP_CONTEXT_CHARS`.
+/// The conversation as text: who said what, most recent last, within
+/// `RECAP_CONTEXT_CHARS`. For a model that cannot take the history as it is.
+#[cfg_attr(not(test), allow(dead_code))]
 fn transcript(history: &[ChatMessage]) -> String {
     let mut parts = Vec::new();
     let mut used = 0;
@@ -198,42 +247,63 @@ fn binding_for(
     }
 }
 
-/// Ask `binding`'s model for a recap of `history`.
+/// Ask `binding`'s model for a recap of `history` (and `progress`, the
+/// running turn's work so far). The conversation is sent as its turns sent
+/// it, with `tools`, so a prefix cache serves it; if the model calls a tool
+/// instead of answering, it is asked once more without tools.
 fn ask(
     binding: &ModelBinding,
     routes: &CredentialRoutes,
     history: &[ChatMessage],
+    progress: &[ChatMessage],
+    tools: Vec<xshell_core::ToolDefinition>,
 ) -> Result<String> {
     let config = crate::execution::adapter_config(binding, routes);
     let mut adapter = xshell_execution::build_adapter(&config)?;
-    let request = ChatRequest {
-        messages: vec![
-            ChatMessage::system(INSTRUCTIONS),
-            ChatMessage::user(format!(
-                "The conversation so far:\n\n{}\n\nWrite the recap.",
-                transcript(history)
-            )),
-        ],
-        tools: Vec::new(),
-        images: Default::default(),
-        context: None,
-        idle_before: None,
-    };
+    let mut messages = history.to_vec();
+    if messages
+        .first()
+        .is_none_or(|first| first.role != MessageRole::System)
+    {
+        messages.insert(
+            0,
+            ChatMessage::system("You are a helpful engineering assistant."),
+        );
+    }
+    messages.extend(progress.iter().cloned());
+    messages.push(ChatMessage::user(INSTRUCTIONS));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let response = runtime.block_on(async {
-        tokio::time::timeout(
-            Duration::from_secs(120),
-            adapter.chat_stream(request, &mut |_| {}),
-        )
-        .await
-    });
-    match response {
-        Ok(Ok(response)) => Ok(response.content),
-        Ok(Err(error)) => bail!("the recap model failed: {error}"),
-        Err(_) => bail!("the recap model took too long"),
+    let mut tools = tools;
+    for _ in 0..2 {
+        let request = ChatRequest {
+            messages: messages.clone(),
+            tools: std::mem::take(&mut tools),
+            images: Default::default(),
+            context: None,
+            idle_before: None,
+        };
+        let response = runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(120),
+                adapter.chat_stream(request, &mut |_| {}),
+            )
+            .await
+        });
+        match response {
+            Ok(Ok(response))
+                if response.tool_calls.is_empty() || !response.content.trim().is_empty() =>
+            {
+                return Ok(response.content);
+            }
+            // A tool call, not an answer: once more, with no tools offered.
+            Ok(Ok(_)) => continue,
+            Ok(Err(error)) => bail!("the recap model failed: {error}"),
+            Err(_) => bail!("the recap model took too long"),
+        }
     }
+    bail!("the recap model called a tool instead of answering")
 }
 
 fn now_ms() -> u64 {
@@ -242,15 +312,29 @@ fn now_ms() -> u64 {
         .map_or(0, |since| since.as_millis() as u64)
 }
 
+/// What the recap worker needs from the daemon besides the registry: is a
+/// session's turn or program running, what has the running turn done, and
+/// which tools are its turns offered.
+pub struct Probes {
+    pub busy: Box<dyn Fn(&str) -> bool + Send>,
+    pub progress: ProgressProbe,
+    pub tools: ToolsProbe,
+}
+
+/// What a session's running turn has done so far, if one runs.
+pub type ProgressProbe = Box<dyn Fn(&str) -> Option<Vec<ChatMessage>> + Send>;
+/// The tools a session's turns are offered.
+pub type ToolsProbe =
+    Box<dyn Fn(&crate::SessionDescriptor) -> Vec<xshell_core::ToolDefinition> + Send>;
+
 /// Check every minute (`XSHELL_RECAP_POLL_SECS` for tests) for sessions due
-/// a recap, and write them one at a time. `busy` says whether a session has
-/// a turn or a program running, which is not idle whatever the clock says.
+/// a recap, and write them one at a time.
 pub fn start(
     registry: Arc<Mutex<SessionRegistry>>,
     routes: CredentialRoutes,
     models: BTreeMap<String, ConfiguredModel>,
     settings: RecapSettings,
-    busy: impl Fn(&str) -> bool + Send + 'static,
+    probes: Probes,
 ) {
     if settings.model == RecapModel::Off {
         return;
@@ -263,7 +347,7 @@ pub fn start(
         .name("xshelld-recap".into())
         .spawn(move || {
             // Sessions whose recap failed, and when: tried again only after
-            // another idle period, not every minute.
+            // another wait, not every minute.
             let mut failed: BTreeMap<String, u64> = BTreeMap::new();
             loop {
                 std::thread::sleep(poll);
@@ -273,37 +357,57 @@ pub fn start(
                     .ok()
                     .and_then(|value| value.parse::<u64>().ok())
                     .map_or(settings.after.as_millis() as u64, |seconds| seconds * 1000);
-                let due = match registry.lock() {
-                    Ok(registry) => registry.recap_due(now, after),
+                let candidates = match registry.lock() {
+                    Ok(registry) => registry.recap_candidates(),
                     Err(_) => return,
                 };
-                for (session_id, session_model, history) in due {
-                    if busy(&session_id)
+                for candidate in candidates {
+                    let busy = (probes.busy)(&candidate.session_id);
+                    if !due(&candidate, busy, now, after)
                         || failed
-                            .get(&session_id)
+                            .get(&candidate.session_id)
                             .is_some_and(|at| now.saturating_sub(*at) < after)
                     {
                         continue;
                     }
-                    let Some(binding) = binding_for(&settings, &session_model, &models) else {
+                    let Some(binding) = binding_for(&settings, &candidate.model, &models) else {
                         continue;
                     };
-                    let recap = ask(&binding, &routes, &history).and_then(|answer| {
-                        parse_recap(&answer, now_ms(), history.len())
-                            .context("the recap model's answer had no TITLE and SUMMARY")
-                    });
+                    let progress = if busy {
+                        (probes.progress)(&candidate.session_id).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    // Something must have been said: in the history, or in
+                    // the turn still running (whose messages join the
+                    // history only when it ends).
+                    let said = candidate
+                        .history
+                        .iter()
+                        .chain(&progress)
+                        .any(|message| message.role == MessageRole::User);
+                    if !said {
+                        continue;
+                    }
+                    let tools = (probes.tools)(&candidate.descriptor);
+                    let messages = candidate.history.len();
+                    let recap = ask(&binding, &routes, &candidate.history, &progress, tools)
+                        .and_then(|answer| {
+                            parse_recap(&answer, now_ms(), messages)
+                                .context("the recap model's answer had no TITLE and SUMMARY")
+                        });
                     match recap {
                         Ok(recap) => {
-                            failed.remove(&session_id);
+                            failed.remove(&candidate.session_id);
                             if let Ok(mut registry) = registry.lock()
-                                && let Err(error) = registry.set_recap(&session_id, recap)
+                                && let Err(error) = registry.set_recap(&candidate.session_id, recap)
                             {
                                 eprintln!("xshelld recap: {error:#}");
                             }
                         }
                         Err(error) => {
-                            eprintln!("xshelld recap for {session_id}: {error:#}");
-                            failed.insert(session_id, now);
+                            eprintln!("xshelld recap for {}: {error:#}", candidate.session_id);
+                            failed.insert(candidate.session_id, now);
                         }
                     }
                 }
@@ -350,7 +454,7 @@ mod tests {
     fn settings_default_to_the_primary_model_after_ten_minutes() {
         let settings = RecapConfig::default().settings().unwrap();
         assert_eq!(settings.model, RecapModel::Primary);
-        assert_eq!(settings.after, DEFAULT_RECAP_AFTER);
+        assert_eq!(settings.after, Duration::from_secs(300));
         let off = RecapConfig {
             recap: Some("off".into()),
             recap_after: Some("2h".into()),
@@ -369,6 +473,55 @@ mod tests {
             .settings()
             .is_err()
         );
+    }
+
+    #[test]
+    fn idle_and_long_running_sessions_come_due() {
+        let recap = |made_at_unix_ms, messages| SessionRecap {
+            title: "t".into(),
+            summary: "s".into(),
+            made_at_unix_ms,
+            messages,
+        };
+        let after = 300_000;
+        // Idle: due after the wait, and not again until more is said.
+        assert!(!due_at(1_000, None, 2, false, 200_000, after));
+        assert!(due_at(1_000, None, 2, false, 301_000, after));
+        assert!(!due_at(
+            1_000,
+            Some(&recap(301_000, 2)),
+            2,
+            false,
+            900_000,
+            after
+        ));
+        assert!(due_at(
+            1_000,
+            Some(&recap(301_000, 1)),
+            2,
+            false,
+            900_000,
+            after
+        ));
+        // Running: due after the wait into the turn, then every wait.
+        assert!(!due_at(1_000, None, 2, true, 200_000, after));
+        assert!(due_at(1_000, None, 2, true, 301_000, after));
+        assert!(!due_at(
+            1_000,
+            Some(&recap(301_000, 2)),
+            2,
+            true,
+            500_000,
+            after
+        ));
+        assert!(due_at(
+            1_000,
+            Some(&recap(301_000, 2)),
+            2,
+            true,
+            601_000,
+            after
+        ));
     }
 
     #[test]

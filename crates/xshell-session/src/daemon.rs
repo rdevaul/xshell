@@ -299,16 +299,22 @@ fn run(args: Args, tools: Arc<ToolRegistry>, context: Option<ContextSource>) -> 
         // A session with a turn or a program running is not idle.
         let execution = execution.clone();
         let ptys = ptys.clone();
+        let progress = execution.clone();
+        let tools = execution.clone();
         crate::recap::start(
             Arc::clone(&registry),
             recap_routes,
             models.clone(),
             recap_settings.clone(),
-            move |session_id| {
-                !matches!(
-                    session_activity(&execution, &ptys, session_id),
-                    SessionActivity::Idle
-                )
+            crate::recap::Probes {
+                busy: Box::new(move |session_id| {
+                    !matches!(
+                        session_activity(&execution, &ptys, session_id),
+                        SessionActivity::Idle
+                    )
+                }),
+                progress: Box::new(move |session_id| progress.turn_progress(session_id)),
+                tools: Box::new(move |descriptor| tools.session_tool_definitions(descriptor)),
             },
         );
     }

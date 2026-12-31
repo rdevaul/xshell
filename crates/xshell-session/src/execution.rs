@@ -332,6 +332,82 @@ create a session that asks for one"
         }
     }
 
+    /// The tool definitions a session's turns are offered, so a recap
+    /// request can match the prompt the server has cached.
+    pub(crate) fn session_tool_definitions(
+        &self,
+        descriptor: &crate::SessionDescriptor,
+    ) -> Vec<xshell_core::ToolDefinition> {
+        // As a turn offers them: no `view_image` for a model that does not
+        // take images, since such a turn has no image store.
+        let tools = self.session_toolset(descriptor);
+        let tools = if descriptor.model.vision {
+            tools
+        } else {
+            tools.without(xshell_execution::Tool::ViewImage)
+        };
+        tools.definitions()
+    }
+
+    /// What the running turn has done so far, as messages: the person's
+    /// message, then the agent's responses and the tools it called. None
+    /// when no turn is running.
+    pub(crate) fn turn_progress(&self, session_id: &str) -> Option<Vec<xshell_core::ChatMessage>> {
+        use xshell_core::ChatMessage;
+        let batch = self.events(session_id, 0, 0);
+        let turn = batch.active_turn_id?;
+        let mut messages = Vec::new();
+        let mut said = String::new();
+        // The response still streaming, until its whole text arrives.
+        let mut streaming = String::new();
+        for event in batch
+            .events
+            .into_iter()
+            .filter(|event| event.turn_id == turn)
+        {
+            match event.event {
+                crate::SessionEventKind::Execution {
+                    event: ExecutionEvent::TextDelta { text },
+                } => streaming.push_str(&text),
+                crate::SessionEventKind::TurnStarted {
+                    input: crate::TurnInput::Agent { message, .. },
+                    ..
+                } => messages.push(ChatMessage::user(message)),
+                crate::SessionEventKind::Execution {
+                    event: ExecutionEvent::AgentResponse { content, .. },
+                } => {
+                    streaming.clear();
+                    if !content.trim().is_empty() {
+                        said.push_str(content.trim());
+                        said.push_str("\n\n");
+                    }
+                }
+                crate::SessionEventKind::Execution {
+                    event: ExecutionEvent::ToolRequested { call },
+                } => {
+                    let arguments: String = call.arguments.to_string().chars().take(160).collect();
+                    said.push_str(&format!("[called {} {arguments}]\n", call.name));
+                }
+                _ => {}
+            }
+        }
+        said.push_str(streaming.trim());
+        if !said.trim().is_empty() {
+            let tail: String = said
+                .chars()
+                .rev()
+                .take(8_000)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            messages.push(ChatMessage::assistant(format!(
+                "(Work so far in the turn still running:)\n{tail}"
+            )));
+        }
+        Some(messages)
+    }
+
     /// Pin the skills a new session asks for (docs/signed-skills.md §6.1).
     /// `creation.tools` and `creation.shell` must already be checked.
     pub fn resolve_skills(

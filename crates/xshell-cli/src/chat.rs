@@ -326,13 +326,12 @@ pub(crate) fn watch_recaps(target: Option<(std::path::PathBuf, String)>) {
         let mut shown: Option<(String, u64)> = None;
         while active() {
             std::thread::sleep(every);
-            let busy = WORKING.load(Ordering::Relaxed) || ASKING.load(Ordering::Relaxed);
             let Some((socket, session_id)) =
                 RECAP_WATCH.lock().ok().and_then(|watch| watch.clone())
             else {
                 continue;
             };
-            if busy {
+            if ASKING.load(Ordering::Relaxed) {
                 continue;
             }
             let recap = xshell_session::SessionClient::connect(&socket, env!("CARGO_PKG_VERSION"))
@@ -352,10 +351,54 @@ pub(crate) fn watch_recaps(target: Option<(std::path::PathBuf, String)>) {
                 continue;
             }
             shown = Some(key);
-            show_recap(&recap.title, &recap.summary);
+            if WORKING.load(Ordering::Relaxed) {
+                // Through a long turn it stays at the foot of the screen,
+                // and goes into the transcript when the turn ends.
+                pin_recap(&recap.title, &recap.summary);
+            } else {
+                show_recap(&recap.title, &recap.summary);
+            }
         }
         RECAP_WATCHING.store(false, Ordering::Relaxed);
     });
+}
+
+/// A recap made while a turn runs, held at the foot of the screen (the
+/// first of the blank rows above the session row) until the turn ends.
+static PINNED: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+fn pin_recap(title: &str, summary: &str) {
+    if let Ok(mut pinned) = PINNED.lock() {
+        *pinned = Some((title.to_owned(), summary.to_owned()));
+    }
+    let (columns, rows) = size();
+    if rows < 8 {
+        return;
+    }
+    let _drawing = DRAWING.lock();
+    write_now(&format!(
+        "\x1b[?25l{}{}",
+        bars_text(columns, rows),
+        cursor_back()
+    ));
+}
+
+/// The turn ended: a pinned recap goes into the transcript, under the
+/// reply, and leaves the foot of the screen.
+fn unpin_recap() {
+    let Some((title, summary)) = PINNED.lock().ok().and_then(|mut pinned| pinned.take()) else {
+        return;
+    };
+    let (columns, rows) = size();
+    if rows < 8 {
+        return;
+    }
+    let _drawing = DRAWING.lock();
+    write_now(&format!(
+        "\r\x1b[K{}\x1b[K\n{}",
+        recap_line(&title, &summary, columns),
+        bars_text(columns, rows)
+    ));
 }
 
 /// The recap row: a grey bar in the margin, then "Recap: " and the title
@@ -616,8 +659,14 @@ fn bars_body(columns: usize, rows: usize) -> String {
     // The model bar's row: the bottom one, unless subagents are listed
     // under it.
     let base = rows - extra_rows();
+    let pinned = PINNED
+        .lock()
+        .ok()
+        .and_then(|pinned| pinned.clone())
+        .map(|(title, summary)| recap_line(&title, &summary, columns))
+        .unwrap_or_default();
     let mut out = format!(
-        "\x1b[{};1H\x1b[2K\x1b[{};1H\x1b[2K\x1b[{};1H{}\x1b[K\x1b[{};1H\x1b[2K{}",
+        "\x1b[{};1H\x1b[2K{pinned}\x1b[{};1H\x1b[2K\x1b[{};1H{}\x1b[K\x1b[{};1H\x1b[2K{}",
         base - 4,
         base - 3,
         base - 2,
@@ -884,6 +933,7 @@ pub(crate) fn turn_finished(failed: bool) {
         *ended = Some(Instant::now());
     }
     WORKING.store(false, Ordering::Relaxed);
+    unpin_recap();
     // Subagents end with their turn.
     let before = extra_rows();
     if let Ok(mut subs) = SUBS.lock() {

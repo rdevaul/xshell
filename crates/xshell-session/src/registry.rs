@@ -520,36 +520,18 @@ close one to create another",
         })
     }
 
-    /// Sessions due a recap: idle at least `after_ms`, with something new
-    /// since their last recap, and something said in them. Each comes with
-    /// its model and history.
-    pub fn recap_due(
-        &self,
-        now_ms: u64,
-        after_ms: u64,
-    ) -> Vec<(String, ModelBinding, Vec<xshell_core::ChatMessage>)> {
+    /// Every session, for the recap worker to judge: its id, model,
+    /// history, last activity and last recap.
+    pub fn recap_candidates(&self) -> Vec<crate::recap::Candidate> {
         self.sessions
             .iter()
-            .filter(|(id, record)| {
-                let descriptor = &record.snapshot.descriptor;
-                let idle = now_ms.saturating_sub(descriptor.last_active_at_unix_ms) >= after_ms;
-                let stale = descriptor
-                    .recap
-                    .as_ref()
-                    .is_none_or(|recap| recap.messages != record.snapshot.history.len());
-                let said = record
-                    .snapshot
-                    .history
-                    .iter()
-                    .any(|message| message.role == xshell_core::MessageRole::User);
-                idle && stale && said && !self.in_flight.contains_key(*id)
-            })
-            .map(|(id, record)| {
-                (
-                    id.clone(),
-                    record.snapshot.descriptor.model.clone(),
-                    record.snapshot.history.clone(),
-                )
+            .map(|(id, record)| crate::recap::Candidate {
+                session_id: id.clone(),
+                model: record.snapshot.descriptor.model.clone(),
+                history: record.snapshot.history.clone(),
+                last_active_ms: record.snapshot.descriptor.last_active_at_unix_ms,
+                recap: record.snapshot.descriptor.recap.clone(),
+                descriptor: record.snapshot.descriptor.clone(),
             })
             .collect()
     }
