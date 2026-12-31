@@ -18,9 +18,12 @@ const CONTROL_COMMANDS: &[&str] = &[
     "//history",
     "//limits",
     "//model",
+    "//models",
+    "//name",
     "//new",
     "//quit",
     "//resume",
+    "//session",
     "//sessions",
     "//status",
     "//stop",
@@ -144,7 +147,30 @@ impl Helper for XshellHelper {}
 impl Hinter for XshellHelper {
     type Hint = String;
 }
-impl Highlighter for XshellHelper {}
+impl Highlighter for XshellHelper {
+    fn highlight<'l>(&self, line: &'l str, pos: usize) -> std::borrow::Cow<'l, str> {
+        let _ = pos;
+        crate::chat::highlight_input(line)
+            .map_or(std::borrow::Cow::Borrowed(line), std::borrow::Cow::Owned)
+    }
+
+    /// Redraw on every change while the chat frame is drawn, so a leading
+    /// `$` turns gold as it is typed.
+    fn highlight_char(&self, line: &str, pos: usize, kind: rustyline::highlight::CmdKind) -> bool {
+        let _ = (line, pos, kind);
+        crate::chat::active()
+    }
+
+    fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
+        &'s self,
+        prompt: &'p str,
+        default: bool,
+    ) -> std::borrow::Cow<'b, str> {
+        let _ = default;
+        crate::chat::highlight_prompt(prompt)
+            .map_or(std::borrow::Cow::Borrowed(prompt), std::borrow::Cow::Owned)
+    }
+}
 impl Validator for XshellHelper {}
 
 impl Completer for XshellHelper {
@@ -481,6 +507,43 @@ fn profile_candidates(prefix: &str, profiles: &[String], replacement_prefix: &st
             replacement: format!("{replacement_prefix}{profile}"),
         })
         .collect()
+}
+
+/// Set when Ctrl-D is pressed with text on the line.
+static QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether Ctrl-D asked to leave; clears the request.
+pub(crate) fn take_quit() -> bool {
+    QUIT.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Ctrl-D: on an empty line the editor ends input as always; with text on
+/// the line it would delete a character, so instead it asks to leave.
+struct QuitKey;
+
+impl rustyline::ConditionalEventHandler for QuitKey {
+    fn handle(
+        &self,
+        _event: &rustyline::Event,
+        _count: rustyline::RepeatCount,
+        _positive: bool,
+        context: &rustyline::EventContext,
+    ) -> Option<rustyline::Cmd> {
+        if context.line().is_empty() {
+            return None;
+        }
+        QUIT.store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(rustyline::Cmd::Interrupt)
+    }
+}
+
+pub(crate) fn bind_quit_key(
+    editor: &mut rustyline::Editor<XshellHelper, rustyline::history::DefaultHistory>,
+) {
+    editor.bind_sequence(
+        rustyline::KeyEvent::ctrl('D'),
+        rustyline::EventHandler::Conditional(Box::new(QuitKey)),
+    );
 }
 
 #[cfg(test)]

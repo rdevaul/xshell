@@ -1,3 +1,5 @@
+mod parallel;
+
 use crate::budget::{BudgetExhausted, TurnBudget, TurnLimits};
 use crate::call_id::CallIds;
 use crate::environment::remove_credentials;
@@ -376,6 +378,9 @@ pub struct AdapterConfig {
     /// How many of the most recent images to send as images; earlier ones
     /// become placeholders. `None` sends them all.
     pub max_images: Option<usize>,
+    /// The model's context window in tokens. The Ollama provider runs the
+    /// model with it (`num_ctx`); the others leave it to the server.
+    pub context_tokens: Option<usize>,
     /// Settings for the Anthropic provider; ignored by the others, except
     /// `max_output_tokens`, which the OpenAI-compatible provider also sends.
     pub anthropic: xshell_core::AnthropicSettings,
@@ -432,7 +437,29 @@ pub trait TurnObserver: Send {
     fn emit(&mut self, event: ExecutionEvent);
     fn cancellation(&self) -> CancellationFlag;
     async fn approve(&mut self, call: &ToolCall, reason: GateReason) -> ApprovalAnswer;
+
+    /// What answers approval prompts for subagents that run at the same
+    /// time, without borrowing this observer, so the others' events keep
+    /// reaching [`TurnObserver::emit`] while one prompt waits. The engine
+    /// puts one prompt to it at a time, and emits the prompt's
+    /// `ApprovalRequested` just before.
+    ///
+    /// `None`, the default, runs the `delegate_task` calls of a response one
+    /// after another.
+    fn shared_approver(&self) -> Option<Arc<dyn SharedApprover>> {
+        None
+    }
 }
+
+/// Answers approval prompts for an observer whose subagents run at the same
+/// time (see [`TurnObserver::shared_approver`]).
+#[async_trait]
+pub trait SharedApprover: Send + Sync {
+    async fn approve(&self, call: &ToolCall, reason: GateReason) -> ApprovalAnswer;
+}
+
+/// Builds another adapter for an agent's own model.
+pub type ModelFactory = Arc<dyn Fn() -> Result<Box<dyn AgentAdapter>> + Send + Sync>;
 
 pub fn build_adapter(config: &AdapterConfig) -> Result<Box<dyn AgentAdapter>> {
     // The credential is xshell's, never a shell command's: keep it out of
@@ -458,7 +485,8 @@ pub fn build_adapter(config: &AdapterConfig) -> Result<Box<dyn AgentAdapter>> {
             Box::new(
                 OllamaAdapter::new(&config.base_url, &config.model)
                     .with_vision(config.vision)
-                    .with_max_images(config.max_images),
+                    .with_max_images(config.max_images)
+                    .with_context_tokens(config.context_tokens),
             )
         }
         "openai" => {
@@ -589,6 +617,11 @@ pub struct TurnPolicy {
     /// a source with nothing for that kind of subagent, runs the subagent
     /// on its parent's adapter.
     pub subagent_models: Option<Arc<dyn SubagentModels>>,
+    /// Builds another adapter for this agent's own model, so a subagent
+    /// without a model of its own can run beside others: it cannot share
+    /// its parent's adapter with them. `None` runs such subagents one at a
+    /// time on the parent's adapter.
+    pub model_factory: Option<ModelFactory>,
 }
 
 /// Which tools a `delegate_task` subagent was given, which is what picks its
@@ -644,6 +677,7 @@ impl std::fmt::Debug for TurnPolicy {
             .field("message_images", &self.message_images)
             .field("limits", &self.limits)
             .field("subagent_models", &self.subagent_models.is_some())
+            .field("model_factory", &self.model_factory.is_some())
             .finish()
     }
 }
@@ -666,6 +700,7 @@ impl Clone for TurnPolicy {
             limits: self.limits,
             retry_delay: self.retry_delay,
             subagent_models: self.subagent_models.clone(),
+            model_factory: self.model_factory.clone(),
         }
     }
 }
@@ -688,7 +723,15 @@ impl TurnPolicy {
             limits: TurnLimits::default(),
             retry_delay: crate::provider_retry_delay,
             subagent_models: None,
+            model_factory: None,
         }
+    }
+
+    /// Let subagents that would reuse this agent's adapter run at the same
+    /// time, each on an adapter `factory` builds.
+    pub fn with_model_factory(mut self, factory: ModelFactory) -> Self {
+        self.model_factory = Some(factory);
+        self
     }
 
     /// Give `delegate_task` subagents models from `models`.
@@ -1317,8 +1360,45 @@ Continue the task. If it is complete, say so."
             return Ok(());
         }
 
+        // Consecutive `delegate_task` calls are deferred and then run
+        // together; see [`parallel`].
+        let mut batch =
+            parallel::DelegationBatch::new(&response.tool_calls, policy, budget, observer);
         for (index, (call, scoped)) in response.tool_calls.iter().zip(&scoped_calls).enumerate() {
+            if batch.ends_before(index) {
+                let aborted = batch
+                    .run(
+                        &mut *agent,
+                        &response.tool_calls,
+                        &scoped_calls,
+                        history,
+                        cwd,
+                        policy,
+                        budget,
+                        observer,
+                    )
+                    .await;
+                if let Some(end) = parallel::after_batch(
+                    aborted,
+                    &response.tool_calls[index..],
+                    &scoped_calls[index..],
+                    history,
+                    &rollback_history,
+                    observed_tool_activity,
+                    observer,
+                ) {
+                    return end;
+                }
+            }
             if observer.cancellation().is_cancelled() {
+                batch.abandon(
+                    &response.tool_calls,
+                    &scoped_calls,
+                    history,
+                    observer,
+                    "tool not run because the agent turn was cancelled",
+                    ToolOutcome::Cancelled,
+                );
                 if observed_tool_activity {
                     stub_unfinished_tool_calls(
                         history,
@@ -1352,6 +1432,14 @@ Continue the task. If it is complete, say so."
                 continue;
             }
             if let Err(exhausted) = budget.charge_tool_call() {
+                batch.abandon(
+                    &response.tool_calls,
+                    &scoped_calls,
+                    history,
+                    observer,
+                    &format!("tool error: not run; {exhausted}"),
+                    ToolOutcome::Refused,
+                );
                 refuse_for_limit(
                     observer,
                     history,
@@ -1461,6 +1549,14 @@ Continue the task. If it is complete, say so."
                             let exhausted = in_time
                                 .err()
                                 .unwrap_or(BudgetExhausted::WallTime(budget.limits().wall_time));
+                            batch.abandon(
+                                &response.tool_calls,
+                                &scoped_calls,
+                                history,
+                                observer,
+                                &format!("tool error: not run; {exhausted}"),
+                                ToolOutcome::Refused,
+                            );
                             refuse_for_limit(
                                 observer,
                                 history,
@@ -1491,6 +1587,14 @@ Continue the task. If it is complete, say so."
             // observer can cancel when recording it fails; honor that before
             // executing the exact tool whose audit record is unavailable.
             if observer.cancellation().is_cancelled() {
+                batch.abandon(
+                    &response.tool_calls,
+                    &scoped_calls,
+                    history,
+                    observer,
+                    "tool not run because the agent turn was cancelled before execution",
+                    ToolOutcome::Cancelled,
+                );
                 if observed_tool_activity {
                     stub_unfinished_tool_calls(
                         history,
@@ -1507,6 +1611,14 @@ Continue the task. If it is complete, say so."
                 bail!("agent turn cancelled before tool execution");
             }
             if decision == ApprovalDecision::AbortTurn {
+                batch.abandon(
+                    &response.tool_calls,
+                    &scoped_calls,
+                    history,
+                    observer,
+                    "tool execution aborted by user; agent turn stopped",
+                    ToolOutcome::Cancelled,
+                );
                 for skipped in &response.tool_calls[index..] {
                     history.push(ChatMessage::tool_result(
                         skipped,
@@ -1521,6 +1633,21 @@ Continue the task. If it is complete, say so."
                 }
                 observer.emit(ExecutionEvent::TurnAborted);
                 return Ok(());
+            }
+
+            // A delegation that can run beside the ones around it waits for
+            // the end of their run, with a placeholder holding its place in
+            // the history. It counts as tool activity now, so the turn never
+            // rolls back over it.
+            if !denied_by_policy
+                && decision == ApprovalDecision::Approve
+                && tool.is(Tool::DelegateTask)
+                && batch.defers(index)
+            {
+                observed_tool_activity = true;
+                delegations += 1;
+                batch.defer(index, delegations, call, history);
+                continue;
             }
 
             let mut subagent_aborted = false;
@@ -1652,6 +1779,31 @@ Continue the task. If it is complete, say so."
                 bail!("agent turn cancelled during tool execution");
             }
         }
+        if batch.is_pending() {
+            let aborted = batch
+                .run(
+                    &mut *agent,
+                    &response.tool_calls,
+                    &scoped_calls,
+                    history,
+                    cwd,
+                    policy,
+                    budget,
+                    observer,
+                )
+                .await;
+            if let Some(end) = parallel::after_batch(
+                aborted,
+                &[],
+                &[],
+                history,
+                &rollback_history,
+                observed_tool_activity,
+                observer,
+            ) {
+                return end;
+            }
+        }
     }
 }
 
@@ -1738,6 +1890,87 @@ struct Delegation {
     aborted: bool,
 }
 
+impl Delegation {
+    fn refused(message: String) -> Self {
+        Self {
+            result: ToolOutput::error(format!("tool error: {message}")),
+            aborted: false,
+        }
+    }
+}
+
+/// A `delegate_task` call's arguments, checked.
+struct DelegationRequest {
+    task: String,
+    kind: DelegatedTools,
+    tools: ToolSet,
+    /// The subagent's scope.
+    name: String,
+}
+
+/// Check a `delegate_task` call and name its subagent, or say why it is
+/// refused.
+fn parse_delegation(
+    call: &ToolCall,
+    policy: &TurnPolicy,
+    number: usize,
+) -> std::result::Result<DelegationRequest, String> {
+    let task = match call
+        .arguments
+        .get("task")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(task) if !task.trim().is_empty() => task.to_owned(),
+        _ => return Err("delegate_task requires a non-empty string argument \"task\"".into()),
+    };
+    let (kind, requested) = match call
+        .arguments
+        .get("tools")
+        .and_then(serde_json::Value::as_str)
+    {
+        None | Some("read_only") => (DelegatedTools::ReadOnly, policy.tools.read_only_subset()),
+        Some("inherit") => (DelegatedTools::Inherit, policy.tools.clone()),
+        Some(other) => {
+            return Err(format!(
+                "delegate_task \"tools\" must be \"read_only\" or \"inherit\", not {other:?}"
+            ));
+        }
+    };
+    let tools = requested.without(Tool::DelegateTask);
+    let name = match &policy.agent_scope {
+        Some(scope) => format!("{scope}/delegate-{number}"),
+        None => format!("delegate-{number}"),
+    };
+    Ok(DelegationRequest {
+        task,
+        kind,
+        tools,
+        name,
+    })
+}
+
+/// The session's model for a subagent of `kind`, if it names one.
+fn subagent_model(policy: &TurnPolicy, kind: DelegatedTools) -> Result<Option<SubagentModel>> {
+    Ok(policy
+        .subagent_models
+        .as_ref()
+        .map(|models| models.model_for(kind))
+        .transpose()?
+        .flatten())
+}
+
+/// What a subagent runs on.
+enum DelegateModel<'a> {
+    /// A model of its own, from the session's [`SubagentModels`].
+    Own(SubagentModel),
+    /// Its parent's adapter, borrowed: the parent is not using it while a
+    /// tool runs.
+    Parent(&'a mut dyn AgentAdapter),
+    /// Another adapter for its parent's model, so it can run beside other
+    /// subagents.
+    ParentCopy(Box<dyn AgentAdapter>),
+}
+
 /// Run a `delegate_task` call as a nested turn and return its tool result.
 ///
 /// The subagent runs on the model the policy's [`SubagentModels`] give it, or
@@ -1756,47 +1989,33 @@ async fn run_delegation(
     observer: &mut dyn TurnObserver,
     number: usize,
 ) -> Delegation {
-    let refused = |message: String| Delegation {
-        result: ToolOutput::error(format!("tool error: {message}")),
-        aborted: false,
+    let request = match parse_delegation(call, policy, number) {
+        Ok(request) => request,
+        Err(message) => return Delegation::refused(message),
     };
-    let task = match call
-        .arguments
-        .get("task")
-        .and_then(serde_json::Value::as_str)
-    {
-        Some(task) if !task.trim().is_empty() => task.to_owned(),
-        _ => return refused("delegate_task requires a non-empty string argument \"task\"".into()),
-    };
-    let (kind, requested) = match call
-        .arguments
-        .get("tools")
-        .and_then(serde_json::Value::as_str)
-    {
-        None | Some("read_only") => (DelegatedTools::ReadOnly, policy.tools.read_only_subset()),
-        Some("inherit") => (DelegatedTools::Inherit, policy.tools.clone()),
-        Some(other) => {
-            return refused(format!(
-                "delegate_task \"tools\" must be \"read_only\" or \"inherit\", not {other:?}"
-            ));
-        }
-    };
-    let tools = requested.without(Tool::DelegateTask);
-    let name = match &policy.agent_scope {
-        Some(scope) => format!("{scope}/delegate-{number}"),
-        None => format!("delegate-{number}"),
-    };
-    let own_model = match policy
-        .subagent_models
-        .as_ref()
-        .map(|models| models.model_for(kind))
-        .transpose()
-    {
-        Ok(model) => model.flatten(),
+    let model = match subagent_model(policy, request.kind) {
+        Ok(Some(model)) => DelegateModel::Own(model),
+        Ok(None) => DelegateModel::Parent(agent),
         Err(error) => {
-            return refused(format!("cannot start the subagent's model: {error:#}"));
+            return Delegation::refused(format!("cannot start the subagent's model: {error:#}"));
         }
     };
+    run_subagent(request, model, cwd, policy, budget, observer).await
+}
+
+/// Run the subagent `request` describes on `model`, bracketed by its
+/// `SubagentStarted` and `SubagentFinished` events.
+async fn run_subagent(
+    request: DelegationRequest,
+    model: DelegateModel<'_>,
+    cwd: &Path,
+    policy: &TurnPolicy,
+    budget: &TurnBudget,
+    observer: &mut dyn TurnObserver,
+) -> Delegation {
+    let DelegationRequest {
+        task, tools, name, ..
+    } = request;
     // The subagent's task is text only: images attached to the parent's
     // message stay with the parent.
     let mut child_policy = policy
@@ -1809,29 +2028,33 @@ async fn run_delegation(
         .with_context(None);
     // A subagent never delegates, so it needs no models of its own.
     child_policy.subagent_models = None;
-    let (mut own_adapter, model) = match own_model {
-        Some(model) => {
+    child_policy.model_factory = None;
+    // Declared out here so the adapter outlives the turn that borrows it.
+    let mut own_adapter: Box<dyn AgentAdapter>;
+    let mut model_name = None;
+    let agent: &mut dyn AgentAdapter = match model {
+        DelegateModel::Own(model) => {
             if let Some(compactor) = model.compactor {
                 child_policy.compactor = compactor;
             }
             if !model.vision {
                 child_policy.images = None;
             }
-            (Some(model.adapter), Some(model.name))
+            model_name = Some(model.name);
+            own_adapter = model.adapter;
+            own_adapter.as_mut()
         }
-        None => (None, None),
-    };
-    // The parent is not using its adapter while a tool runs, so a subagent
-    // without a model of its own borrows it.
-    let agent: &mut dyn AgentAdapter = match own_adapter.as_mut() {
-        Some(adapter) => adapter.as_mut(),
-        None => agent,
+        DelegateModel::Parent(agent) => agent,
+        DelegateModel::ParentCopy(adapter) => {
+            own_adapter = adapter;
+            own_adapter.as_mut()
+        }
     };
     observer.emit(ExecutionEvent::SubagentStarted {
         agent: name.clone(),
         task: task.clone(),
         tools: tools.names(),
-        model,
+        model: model_name,
     });
 
     let mut history = vec![ChatMessage::system(format!(
@@ -2363,6 +2586,7 @@ mod tests {
             api_key_command: None,
             vision: false,
             max_images: None,
+            context_tokens: None,
             anthropic: Default::default(),
             openai: xshell_core::OpenAiSettings {
                 api: api.map(str::to_owned),
@@ -8282,5 +8506,728 @@ the agent returned an invalid response: invalid arguments for tool {F16_INJECTIO
         assert!(!system_prompt(&adapter.requests[1]).contains("Alice"));
         // Back in the parent, after the delegation.
         assert!(system_prompt(&adapter.requests[2]).contains("Alice"));
+    }
+
+    // Subagents that run at the same time.
+
+    /// How many subagent requests were in flight at once.
+    #[derive(Default)]
+    struct Gauge {
+        active: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+        requests: std::sync::atomic::AtomicUsize,
+    }
+
+    /// A subagent's model: it takes `delay` over each request, follows
+    /// `script`, then answers with its task.
+    struct Worker {
+        script: VecDeque<AssistantResponse>,
+        delay: Duration,
+        gauge: Arc<Gauge>,
+    }
+
+    #[async_trait]
+    impl AgentAdapter for Worker {
+        fn descriptor(&self) -> AgentDescriptor {
+            AgentDescriptor {
+                id: "worker".into(),
+                display_name: "worker".into(),
+                model: "test".into(),
+                capabilities: Vec::new(),
+            }
+        }
+
+        async fn chat_stream(
+            &mut self,
+            request: ChatRequest,
+            _events: &mut (dyn FnMut(AgentEvent) + Send),
+        ) -> Result<AssistantResponse, AdapterError> {
+            self.gauge.requests.fetch_add(1, Ordering::SeqCst);
+            let active = self.gauge.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.gauge.most.fetch_max(active, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            self.gauge.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(self.script.pop_front().unwrap_or_else(|| {
+                let task = request
+                    .messages
+                    .iter()
+                    .find(|message| message.role == MessageRole::User)
+                    .map(|message| message.content.clone())
+                    .unwrap_or_default();
+                answer(&format!("answer to {task}"))
+            }))
+        }
+    }
+
+    fn workers(
+        gauge: &Arc<Gauge>,
+        script: Vec<AssistantResponse>,
+        delay: Duration,
+    ) -> ModelFactory {
+        let gauge = Arc::clone(gauge);
+        Arc::new(move || {
+            Ok(Box::new(Worker {
+                script: script.clone().into(),
+                delay,
+                gauge: Arc::clone(&gauge),
+            }) as Box<dyn AgentAdapter>)
+        })
+    }
+
+    /// Answers prompts from a script, slowly, and records how many were
+    /// open at once.
+    #[derive(Default)]
+    struct ScriptedApprover {
+        decisions: std::sync::Mutex<VecDeque<ApprovalDecision>>,
+        open: std::sync::atomic::AtomicUsize,
+        most_open: std::sync::atomic::AtomicUsize,
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl SharedApprover for ScriptedApprover {
+        async fn approve(&self, call: &ToolCall, _reason: GateReason) -> ApprovalAnswer {
+            let open = self.open.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_open.fetch_max(open, Ordering::SeqCst);
+            self.asked.lock().unwrap().push(call.id.clone());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            self.open.fetch_sub(1, Ordering::SeqCst);
+            let decision = self
+                .decisions
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unscripted approval");
+            ApprovalAnswer::new(decision, ApprovalSource::new(Approver::Interactive))
+        }
+    }
+
+    /// Records every event and answers prompts through a shared approver,
+    /// as the daemon's and the terminal's observers do.
+    struct SharingObserver {
+        events: Vec<ExecutionEvent>,
+        cancellation: CancellationFlag,
+        approver: Arc<ScriptedApprover>,
+        /// Cancel the turn on a subagent's decision, as the daemon does
+        /// when it cannot record one.
+        cancel_on_subagent_decision: bool,
+    }
+
+    #[async_trait]
+    impl TurnObserver for SharingObserver {
+        fn emit(&mut self, event: ExecutionEvent) {
+            if self.cancel_on_subagent_decision
+                && matches!(&event, ExecutionEvent::Subagent { event, .. }
+                    if matches!(**event, ExecutionEvent::ToolDecision { .. }))
+            {
+                self.cancellation.cancel();
+            }
+            self.events.push(event);
+        }
+
+        fn cancellation(&self) -> CancellationFlag {
+            self.cancellation.clone()
+        }
+
+        async fn approve(&mut self, call: &ToolCall, reason: GateReason) -> ApprovalAnswer {
+            self.approver.approve(call, reason).await
+        }
+
+        fn shared_approver(&self) -> Option<Arc<dyn SharedApprover>> {
+            Some(Arc::clone(&self.approver) as Arc<dyn SharedApprover>)
+        }
+    }
+
+    fn sharing_observer(decisions: impl IntoIterator<Item = ApprovalDecision>) -> SharingObserver {
+        SharingObserver {
+            events: Vec::new(),
+            cancellation: CancellationFlag::default(),
+            approver: Arc::new(ScriptedApprover {
+                decisions: std::sync::Mutex::new(decisions.into_iter().collect()),
+                ..ScriptedApprover::default()
+            }),
+            cancel_on_subagent_decision: false,
+        }
+    }
+
+    fn delegations(count: usize) -> Vec<ToolCall> {
+        (1..=count)
+            .map(|n| delegate_call(&format!("d{n}"), &format!("task {n}"), None))
+            .collect()
+    }
+
+    fn parallel_policy(factory: ModelFactory, max_parallel_subagents: usize) -> TurnPolicy {
+        TurnPolicy::new(ApprovalPolicy::Ask)
+            .with_model_factory(factory)
+            .with_limits(TurnLimits {
+                max_parallel_subagents,
+                ..TurnLimits::default()
+            })
+    }
+
+    /// The position of each subagent's start and finish among the events.
+    fn brackets(events: &[ExecutionEvent]) -> (Vec<usize>, Vec<usize>) {
+        let at = |started: bool| {
+            events
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| match event {
+                    ExecutionEvent::SubagentStarted { .. } => started,
+                    ExecutionEvent::SubagentFinished { .. } => !started,
+                    _ => false,
+                })
+                .map(|(index, _)| index)
+                .collect()
+        };
+        (at(true), at(false))
+    }
+
+    /// The text of each tool result in `history`, in order.
+    fn history_results(history: &[ChatMessage]) -> Vec<(&str, &str)> {
+        history
+            .iter()
+            .filter_map(|message| {
+                message
+                    .tool_call_id
+                    .as_deref()
+                    .map(|id| (id, message.content.as_str()))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_responses_delegations_run_at_the_same_time_and_answer_in_call_order() {
+        let temporary = TempDir::new().unwrap();
+        let gauge = Arc::new(Gauge::default());
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([calls(delegations(4)), answer("all done")]),
+            requests: Vec::new(),
+        };
+        let mut observer = sharing_observer([]);
+        let mut history = Vec::new();
+        run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &parallel_policy(workers(&gauge, Vec::new(), Duration::from_millis(200)), 4),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+
+        // All four ran at once, each on an adapter of its own: the parent's
+        // served only its own two requests.
+        assert_eq!(gauge.most.load(Ordering::SeqCst), 4);
+        assert_eq!(adapter.requests.len(), 2);
+        let (starts, finishes) = brackets(&observer.events);
+        assert_eq!((starts.len(), finishes.len()), (4, 4));
+        assert!(
+            starts.iter().max() < finishes.iter().min(),
+            "every subagent started before any finished"
+        );
+        // Each is named for its call, in call order, and its events carry
+        // its own scope.
+        for n in 1..=4 {
+            let name = format!("delegate-{n}");
+            assert!(observer.events.contains(&ExecutionEvent::SubagentStarted {
+                agent: name.clone(),
+                task: format!("task {n}"),
+                tools: vec!["read_file".into(), "list_directory".into()],
+                model: None,
+            }));
+            assert!(subagent_events(&observer.events, &name).iter().any(|event| matches!(
+                event,
+                ExecutionEvent::AgentResponse { content, .. } if *content == format!("answer to task {n}")
+            )));
+        }
+        let expected: Vec<(String, String)> = (1..=4)
+            .map(|n| (format!("d{n}"), format!("answer to task {n}")))
+            .collect();
+        let owned = |pairs: Vec<(&str, &str)>| -> Vec<(String, String)> {
+            pairs
+                .into_iter()
+                .map(|(id, text)| (id.to_owned(), text.to_owned()))
+                .collect()
+        };
+        assert_eq!(owned(tool_results(&observer.events)), expected);
+        assert_eq!(owned(history_results(&history)), expected);
+        assert_tool_results_complete(&history);
+        assert_eq!(history.last().unwrap().content, "all done");
+    }
+
+    #[tokio::test]
+    async fn the_parallel_limit_caps_how_many_run_at_once() {
+        let temporary = TempDir::new().unwrap();
+        let gauge = Arc::new(Gauge::default());
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([calls(delegations(5)), answer("done")]),
+            requests: Vec::new(),
+        };
+        let mut observer = sharing_observer([]);
+        let mut history = Vec::new();
+        run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &parallel_policy(workers(&gauge, Vec::new(), Duration::from_millis(100)), 2),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(gauge.most.load(Ordering::SeqCst), 2);
+        assert_eq!(gauge.requests.load(Ordering::SeqCst), 5);
+        assert_eq!(finished(&observer.events).len(), 5);
+        assert!(
+            finished(&observer.events)
+                .iter()
+                .all(|(_, outcome)| *outcome == "completed")
+        );
+        let ids: Vec<&str> = history_results(&history)
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(ids, ["d1", "d2", "d3", "d4", "d5"]);
+    }
+
+    #[tokio::test]
+    async fn a_limit_of_one_runs_delegations_one_after_another_on_the_parents_adapter() {
+        let temporary = TempDir::new().unwrap();
+        let unused: ModelFactory = Arc::new(|| panic!("no adapter is built at a limit of one"));
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([
+                calls(delegations(2)),
+                answer("first"),
+                answer("second"),
+                answer("done"),
+            ]),
+            requests: Vec::new(),
+        };
+        let mut observer = sharing_observer([]);
+        let mut history = Vec::new();
+        run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &parallel_policy(unused, 1),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+
+        let (starts, finishes) = brackets(&observer.events);
+        assert!(starts[0] < finishes[0] && finishes[0] < starts[1] && starts[1] < finishes[1]);
+        // Each result follows its own delegation, as it always has.
+        let order: Vec<&str> = kinds(&observer.events)
+            .into_iter()
+            .filter(|kind| matches!(*kind, "subagent_started" | "subagent_finished" | "result"))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "subagent_started",
+                "subagent_finished",
+                "result",
+                "subagent_started",
+                "subagent_finished",
+                "result"
+            ]
+        );
+        assert_eq!(
+            history_results(&history),
+            [("d1", "first"), ("d2", "second")]
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_shared_approver_delegations_run_one_after_another() {
+        let temporary = TempDir::new().unwrap();
+        let unused: ModelFactory = Arc::new(|| panic!("no adapter is built without an approver"));
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([
+                calls(delegations(2)),
+                answer("first"),
+                answer("second"),
+                answer("done"),
+            ]),
+            requests: Vec::new(),
+        };
+        let mut observer = recording_observer([]);
+        let mut history = Vec::new();
+        run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &parallel_policy(unused, 4),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            history_results(&history),
+            [("d1", "first"), ("d2", "second")]
+        );
+    }
+
+    #[tokio::test]
+    async fn only_consecutive_delegations_run_together_and_other_calls_keep_their_place() {
+        let temporary = TempDir::new().unwrap();
+        let gauge = Arc::new(Gauge::default());
+        let mut response = vec![list_call("l1")];
+        response.extend(delegations(2));
+        response.push(list_call("l2"));
+        response.push(delegate_call("d3", "task 3", None));
+        // A delegation alone in its run runs as it always has, on the
+        // parent's adapter.
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([calls(response), answer("alone"), answer("done")]),
+            requests: Vec::new(),
+        };
+        let mut observer = sharing_observer([]);
+        let mut history = Vec::new();
+        run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &parallel_policy(workers(&gauge, Vec::new(), Duration::from_millis(100)), 4),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+
+        // d1 and d2 overlapped; d3 ran alone, after l2.
+        assert_eq!(gauge.most.load(Ordering::SeqCst), 2);
+        let ids: Vec<&str> = history_results(&history)
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(ids, ["l1", "d1", "d2", "l2", "d3"]);
+        let results: Vec<&str> = tool_results(&observer.events)
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(results, ["l1", "d1", "d2", "l2", "d3"]);
+        assert_eq!(history_results(&history)[2].1, "answer to task 2");
+        assert_eq!(history_results(&history)[4].1, "alone");
+    }
+
+    #[tokio::test]
+    async fn budget_exhaustion_in_parallel_subagents_stops_each_of_them() {
+        let temporary = TempDir::new().unwrap();
+        let gauge = Arc::new(Gauge::default());
+        let endless: Vec<AssistantResponse> = (0..50)
+            .map(|n| calls(vec![list_call(&format!("c{n}"))]))
+            .collect();
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([calls(delegations(3))]),
+            requests: Vec::new(),
+        };
+        let mut observer = sharing_observer([]);
+        let mut history = Vec::new();
+        let policy = parallel_policy(workers(&gauge, endless, Duration::from_millis(10)), 4)
+            .with_limits(TurnLimits {
+                provider_requests: 10,
+                ..TurnLimits::default()
+            });
+        let error = run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &policy,
+            &mut observer,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(exhaustion(&error), BudgetExhausted::ProviderRequests(10));
+        // One request was the parent's; the subagents shared the other nine.
+        assert_eq!(gauge.requests.load(Ordering::SeqCst), 9);
+        let mut outcomes = finished(&observer.events);
+        outcomes.sort_unstable();
+        assert_eq!(
+            outcomes,
+            [
+                ("delegate-1", "budget_exhausted"),
+                ("delegate-2", "budget_exhausted"),
+                ("delegate-3", "budget_exhausted")
+            ]
+        );
+        assert_tool_results_complete(&history);
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_turn_cancels_every_running_subagent() {
+        let temporary = TempDir::new().unwrap();
+        let gauge = Arc::new(Gauge::default());
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([calls(delegations(3))]),
+            requests: Vec::new(),
+        };
+        let mut observer = sharing_observer([]);
+        let cancellation = observer.cancellation.clone();
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancellation.cancel();
+        });
+        let started = std::time::Instant::now();
+        let mut history = Vec::new();
+        let error = run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &parallel_policy(workers(&gauge, Vec::new(), Duration::from_secs(30)), 4),
+            &mut observer,
+        )
+        .await
+        .unwrap_err();
+        canceller.await.unwrap();
+
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(error.to_string().contains("cancelled"), "{error:#}");
+        assert_eq!(gauge.most.load(Ordering::SeqCst), 3);
+        let mut outcomes = finished(&observer.events);
+        outcomes.sort_unstable();
+        assert_eq!(
+            outcomes,
+            [
+                ("delegate-1", "cancelled"),
+                ("delegate-2", "cancelled"),
+                ("delegate-3", "cancelled")
+            ]
+        );
+        assert_tool_results_complete(&history);
+    }
+
+    /// The scoped call id of each `ApprovalRequested` and `ToolDecision`, in
+    /// order, as `ask <id>` and `decide <id>`.
+    fn prompt_sequence(events: &[ExecutionEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event.innermost() {
+                ExecutionEvent::ApprovalRequested { call, .. } => Some(format!("ask {}", call.id)),
+                ExecutionEvent::ToolDecision {
+                    call_id,
+                    approval: Some(_),
+                    ..
+                } => Some(format!("decide {call_id}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn parallel_subagents_put_their_prompts_one_at_a_time() {
+        let temporary = TempDir::new().unwrap();
+        let gauge = Arc::new(Gauge::default());
+        let script = vec![calls(vec![shell_call("s", "true")])];
+        let delegates: Vec<ToolCall> = (1..=3)
+            .map(|n| delegate_call(&format!("d{n}"), &format!("task {n}"), Some("inherit")))
+            .collect();
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([calls(delegates), answer("done")]),
+            requests: Vec::new(),
+        };
+        let mut observer = sharing_observer([ApprovalDecision::Approve; 3]);
+        let mut history = Vec::new();
+        run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &parallel_policy(workers(&gauge, script, Duration::from_millis(50)), 4),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(gauge.most.load(Ordering::SeqCst), 3);
+        assert_eq!(observer.approver.most_open.load(Ordering::SeqCst), 1);
+        let mut asked = observer.approver.asked.lock().unwrap().clone();
+        asked.sort_unstable();
+        assert_eq!(asked, ["delegate-1/s", "delegate-2/s", "delegate-3/s"]);
+        // Each prompt is announced just before it is put, and decided
+        // before the next is announced.
+        let sequence = prompt_sequence(&observer.events);
+        assert_eq!(sequence.len(), 6);
+        for pair in sequence.chunks(2) {
+            assert_eq!(pair[0].replace("ask ", ""), pair[1].replace("decide ", ""));
+        }
+        assert!(
+            finished(&observer.events)
+                .iter()
+                .all(|(_, outcome)| *outcome == "completed")
+        );
+    }
+
+    #[tokio::test]
+    async fn aborting_one_parallel_subagent_stops_the_others_and_the_turn() {
+        let temporary = TempDir::new().unwrap();
+        let gauge = Arc::new(Gauge::default());
+        let script = vec![
+            calls(vec![shell_call("s", "touch marker")]),
+            answer("touched"),
+        ];
+        let mut delegates: Vec<ToolCall> = (1..=3)
+            .map(|n| delegate_call(&format!("d{n}"), &format!("task {n}"), Some("inherit")))
+            .collect();
+        delegates.push(list_call("after"));
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([calls(delegates)]),
+            requests: Vec::new(),
+        };
+        // One answer only: a second prompt would panic.
+        let mut observer = sharing_observer([ApprovalDecision::AbortTurn]);
+        let mut history = Vec::new();
+        run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &parallel_policy(workers(&gauge, script, Duration::from_millis(50)), 4),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+
+        assert!(!temporary.path().join("marker").exists());
+        assert_eq!(adapter.requests.len(), 1, "the parent did not go on");
+        assert_eq!(observer.approver.asked.lock().unwrap().len(), 1);
+        let outcomes = finished(&observer.events);
+        assert_eq!(outcomes.len(), 3);
+        assert!(outcomes.iter().any(|(_, outcome)| *outcome == "aborted"));
+        assert_eq!(observer.events.last(), Some(&ExecutionEvent::TurnAborted));
+        assert!(observer.events.contains(&ExecutionEvent::ToolSkipped {
+            call_id: "after".into(),
+            name: "list_directory".into(),
+        }));
+        assert_tool_results_complete(&history);
+    }
+
+    #[tokio::test]
+    async fn a_subagent_without_an_adapter_of_its_own_runs_after_the_others() {
+        let temporary = TempDir::new().unwrap();
+        let gauge = Arc::new(Gauge::default());
+        // The first adapter builds; the second cannot.
+        let built = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inner = workers(&gauge, Vec::new(), Duration::from_millis(50));
+        let factory: ModelFactory = {
+            let built = Arc::clone(&built);
+            Arc::new(move || {
+                if built.fetch_add(1, Ordering::SeqCst) == 0 {
+                    inner()
+                } else {
+                    bail!("no credential")
+                }
+            })
+        };
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([
+                calls(delegations(2)),
+                answer("borrowed answer"),
+                answer("done"),
+            ]),
+            requests: Vec::new(),
+        };
+        let mut observer = sharing_observer([]);
+        let mut history = Vec::new();
+        run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &parallel_policy(factory, 4),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            history_results(&history),
+            [("d1", "answer to task 1"), ("d2", "borrowed answer")]
+        );
+        assert_eq!(
+            finished(&observer.events),
+            [("delegate-1", "completed"), ("delegate-2", "completed")]
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_subagents_on_their_own_models_need_no_factory() {
+        let temporary = TempDir::new().unwrap();
+        let models = scripted_models(Some(("small", vec![answer("one"), answer("two")])), None);
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([calls(delegations(2)), answer("done")]),
+            requests: Vec::new(),
+        };
+        let mut observer = sharing_observer([]);
+        let mut history = Vec::new();
+        run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &TurnPolicy::new(ApprovalPolicy::Ask).with_subagent_models(Arc::new(models)),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+
+        // The models were built in call order, so each got its answer.
+        assert_eq!(history_results(&history), [("d1", "one"), ("d2", "two")]);
+        assert_eq!(
+            started_models(&observer.events),
+            [("delegate-1", Some("small")), ("delegate-2", Some("small"))]
+        );
+        assert_eq!(adapter.requests.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_subagent_does_not_act_on_a_decision_its_parent_could_not_record() {
+        let temporary = TempDir::new().unwrap();
+        let gauge = Arc::new(Gauge::default());
+        let script = vec![calls(vec![shell_call("s", "touch marker")])];
+        let delegates: Vec<ToolCall> = (1..=2)
+            .map(|n| delegate_call(&format!("d{n}"), &format!("task {n}"), Some("inherit")))
+            .collect();
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([calls(delegates)]),
+            requests: Vec::new(),
+        };
+        let mut observer = sharing_observer([]);
+        observer.cancel_on_subagent_decision = true;
+        let policy = parallel_policy(workers(&gauge, script, Duration::from_millis(20)), 4);
+        let policy = TurnPolicy {
+            approval: ApprovalPolicy::Auto,
+            ..policy
+        };
+        let error = run_agent_turn(
+            &mut adapter,
+            &mut Vec::new(),
+            "hello".into(),
+            temporary.path(),
+            &policy,
+            &mut observer,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("cancelled"), "{error:#}");
+        assert!(!temporary.path().join("marker").exists());
+        // Neither shell call started: each stopped at its decision.
+        for name in ["delegate-1", "delegate-2"] {
+            assert!(
+                !subagent_events(&observer.events, name)
+                    .iter()
+                    .any(|event| matches!(event, ExecutionEvent::ToolResult { .. })),
+                "{name} ran its tool"
+            );
+        }
     }
 }

@@ -857,6 +857,14 @@ impl SessionClient {
         }
     }
 
+    pub fn rename(&mut self, session_id: String, name: String) -> Result<SessionDescriptor> {
+        self.send(&ClientRequest::Rename { session_id, name })?;
+        match self.receive()? {
+            ServerResponse::Updated { session } => Ok(session),
+            response => response_error("rename", response),
+        }
+    }
+
     pub fn close(&mut self, selector: Option<String>) -> Result<String> {
         self.send(&ClientRequest::Close { selector })?;
         match self.receive()? {
@@ -1405,6 +1413,14 @@ mod tests {
         );
         // Every request this build has is one its oldest peer serves.
         assert!(ClientRequest::List.since_protocol() <= crate::MIN_SESSION_PROTOCOL_VERSION);
+        // Renaming is sent only to a daemon that knows it.
+        let rename = ClientRequest::Rename {
+            session_id: "s".into(),
+            name: "n".into(),
+        };
+        assert_eq!(rename.since_protocol(), crate::RENAME_PROTOCOL_VERSION);
+        assert!(check_request_protocol(rename.since_protocol(), 43, "old-host").is_err());
+        assert!(check_request_protocol(rename.since_protocol(), 44, "new-host").is_ok());
     }
 
     #[test]

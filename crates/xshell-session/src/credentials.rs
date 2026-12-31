@@ -50,6 +50,9 @@ const BUILTIN_KEY_ENVS: [(&str, &str); 2] = [
 #[derive(Debug, Clone, Deserialize)]
 pub struct ConfiguredModel {
     pub provider: String,
+    /// The model's name, for a recap made with this profile.
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(default)]
     pub base_url: Option<String>,
     #[serde(default)]

@@ -20,10 +20,10 @@ use xshell_core::ToolCall;
 use xshell_execution::{
     AdapterConfig, ApprovalAnswer, ApprovalDecision, ApprovalPolicy, ApprovalRules, ApprovalSource,
     Approver, BudgetExhausted, CancellationFlag, CompactionConfig, ContextProvider, ContextRequest,
-    DelegatedTools, ExecutionEvent, GateReason, ModelBudget, Policy, SensitivePaths, SubagentModel,
-    SubagentModels, ToolRegistry, ToolSet, TurnBudget, TurnContext, TurnLimits, TurnObserver,
-    TurnPolicy, TurnUsage, build_adapter, resolve_turn_context, run_agent_turn_with_budget,
-    run_direct_shell_streaming_cancellable,
+    DelegatedTools, ExecutionEvent, GateReason, ModelBudget, Policy, SensitivePaths,
+    SharedApprover, SubagentModel, SubagentModels, ToolRegistry, ToolSet, TurnBudget, TurnContext,
+    TurnLimits, TurnObserver, TurnPolicy, TurnUsage, build_adapter, resolve_turn_context,
+    run_agent_turn_with_budget, run_direct_shell_streaming_cancellable,
 };
 use xshell_platform::LockExt;
 
@@ -330,6 +330,82 @@ create a session that asks for one"
         } else {
             tools.with_provided_tool(crate::skills::SKILL_READ_TOOL)
         }
+    }
+
+    /// The tool definitions a session's turns are offered, so a recap
+    /// request can match the prompt the server has cached.
+    pub(crate) fn session_tool_definitions(
+        &self,
+        descriptor: &crate::SessionDescriptor,
+    ) -> Vec<xshell_core::ToolDefinition> {
+        // As a turn offers them: no `view_image` for a model that does not
+        // take images, since such a turn has no image store.
+        let tools = self.session_toolset(descriptor);
+        let tools = if descriptor.model.vision {
+            tools
+        } else {
+            tools.without(xshell_execution::Tool::ViewImage)
+        };
+        tools.definitions()
+    }
+
+    /// What the running turn has done so far, as messages: the person's
+    /// message, then the agent's responses and the tools it called. None
+    /// when no turn is running.
+    pub(crate) fn turn_progress(&self, session_id: &str) -> Option<Vec<xshell_core::ChatMessage>> {
+        use xshell_core::ChatMessage;
+        let batch = self.events(session_id, 0, 0);
+        let turn = batch.active_turn_id?;
+        let mut messages = Vec::new();
+        let mut said = String::new();
+        // The response still streaming, until its whole text arrives.
+        let mut streaming = String::new();
+        for event in batch
+            .events
+            .into_iter()
+            .filter(|event| event.turn_id == turn)
+        {
+            match event.event {
+                crate::SessionEventKind::Execution {
+                    event: ExecutionEvent::TextDelta { text },
+                } => streaming.push_str(&text),
+                crate::SessionEventKind::TurnStarted {
+                    input: crate::TurnInput::Agent { message, .. },
+                    ..
+                } => messages.push(ChatMessage::user(message)),
+                crate::SessionEventKind::Execution {
+                    event: ExecutionEvent::AgentResponse { content, .. },
+                } => {
+                    streaming.clear();
+                    if !content.trim().is_empty() {
+                        said.push_str(content.trim());
+                        said.push_str("\n\n");
+                    }
+                }
+                crate::SessionEventKind::Execution {
+                    event: ExecutionEvent::ToolRequested { call },
+                } => {
+                    let arguments: String = call.arguments.to_string().chars().take(160).collect();
+                    said.push_str(&format!("[called {} {arguments}]\n", call.name));
+                }
+                _ => {}
+            }
+        }
+        said.push_str(streaming.trim());
+        if !said.trim().is_empty() {
+            let tail: String = said
+                .chars()
+                .rev()
+                .take(8_000)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            messages.push(ChatMessage::assistant(format!(
+                "(Work so far in the turn still running:)\n{tail}"
+            )));
+        }
+        Some(messages)
     }
 
     /// Pin the skills a new session asks for (docs/signed-skills.md §6.1).
@@ -946,6 +1022,11 @@ with `cd`",
                             &snapshot.descriptor.skills,
                         ));
                     }
+                    // Subagents that run at the same time each need an
+                    // adapter of their own for the session's model.
+                    let parent_model = adapter_config(model, &self.inner.policy.credential_routes);
+                    policy =
+                        policy.with_model_factory(Arc::new(move || build_adapter(&parent_model)));
                     if let Some(models) = &model.subagents {
                         policy = policy.with_subagent_models(Arc::new(DaemonSubagentModels {
                             bindings: (**models).clone(),
@@ -1268,7 +1349,26 @@ impl TurnObserver for DaemonObserver {
         self.cancellation.clone()
     }
 
-    async fn approve(&mut self, call: &ToolCall, _reason: GateReason) -> ApprovalAnswer {
+    async fn approve(&mut self, call: &ToolCall, reason: GateReason) -> ApprovalAnswer {
+        self.approver().approve(call, reason).await
+    }
+
+    fn shared_approver(&self) -> Option<Arc<dyn SharedApprover>> {
+        Some(Arc::new(self.approver()))
+    }
+}
+
+/// Waits for a client's answer to a turn's prompt. It needs no observer, so
+/// subagents that run at the same time keep emitting while one waits.
+struct DaemonApprover {
+    turn_id: String,
+    execution: Arc<SessionExecution>,
+    cancellation: CancellationFlag,
+}
+
+#[async_trait]
+impl SharedApprover for DaemonApprover {
+    async fn approve(&self, call: &ToolCall, _reason: GateReason) -> ApprovalAnswer {
         let key = (self.turn_id.clone(), call.id.clone());
         loop {
             if self.cancellation.is_cancelled() {
@@ -1289,108 +1389,137 @@ impl TurnObserver for DaemonObserver {
 }
 
 impl DaemonObserver {
+    fn approver(&self) -> DaemonApprover {
+        DaemonApprover {
+            turn_id: self.turn_id.clone(),
+            execution: Arc::clone(&self.execution),
+            cancellation: self.cancellation.clone(),
+        }
+    }
+
     /// Record `event` at the execution boundary. A subagent's events are
     /// recorded like the parent's, between its `SubagentStarted` and
-    /// `SubagentFinished` records.
+    /// `SubagentFinished` records, each naming the subagent: by its scoped
+    /// call id, or by its `agent` field. Subagents can run at the same time,
+    /// so their records interleave.
     fn audit_execution(&mut self, event: &ExecutionEvent) {
-        match event {
-            ExecutionEvent::TextDelta { .. }
-            | ExecutionEvent::ApprovalRequested { .. }
-            | ExecutionEvent::WaitingForJobs { .. } => {}
-            ExecutionEvent::AgentResponse {
-                content,
-                tool_call_count,
-                partial,
-                reasoning,
-                finish_reason,
-                usage,
-            } => self.audit(AuditEvent::AgentResponse {
-                content: content.clone(),
-                tool_call_count: *tool_call_count,
-                partial: *partial,
-                reasoning: reasoning.clone(),
-                finish_reason: finish_reason.clone(),
-                usage: usage.map(Into::into),
-            }),
-            ExecutionEvent::AutoContinued { reason, prompt } => {
-                self.audit(AuditEvent::AutoContinued {
-                    reason: reason.clone(),
-                    prompt: prompt.clone(),
-                })
-            }
-            ExecutionEvent::ToolRequested { call } => self.audit(AuditEvent::ToolRequested {
-                call_id: call.id.clone(),
-                name: call.name.clone(),
-                arguments: call.arguments.clone(),
-            }),
-            ExecutionEvent::ToolDecision {
-                call_id,
-                decision,
-                basis,
-                approval,
-            } => self.audit(crate::audit_tool_decision(
-                call_id,
-                match decision {
-                    ApprovalDecision::Approve => "approve",
-                    ApprovalDecision::Deny => "deny",
-                    ApprovalDecision::AbortTurn => "abort_turn",
-                },
-                basis.as_ref(),
-                approval.as_ref(),
-            )),
-            ExecutionEvent::ToolSkipped { call_id, .. } => self.audit(crate::audit_tool_decision(
-                call_id,
-                "skipped_after_abort",
-                None,
-                None,
-            )),
-            ExecutionEvent::ToolResult {
-                call_id,
-                name,
-                result,
-                outcome,
-                images,
-            } => self.audit(AuditEvent::ToolResult {
-                call_id: call_id.clone(),
-                name: name.clone(),
-                result: result.clone(),
-                outcome: outcome.map(|outcome| outcome.as_str().to_owned()),
-                images: images.iter().map(crate::audit_image).collect(),
-            }),
-            ExecutionEvent::TurnAborted => {}
-            ExecutionEvent::HistoryCompacted { report } => {
-                self.audit(crate::audit_compaction(report))
-            }
-            // Not audited: a retry changes no state and grants nothing.
-            ExecutionEvent::ProviderRetry { .. } => {}
-            ExecutionEvent::CredentialRefreshed { profile, reason } => {
-                self.audit(AuditEvent::CredentialRefreshed {
-                    profile: profile.clone(),
-                    reason: reason.clone(),
-                })
-            }
-            ExecutionEvent::SubagentStarted {
-                agent,
-                task,
-                tools,
-                model,
-            } => self.audit(AuditEvent::SubagentStarted {
-                agent: agent.clone(),
-                task: task.clone(),
-                tools: tools.clone(),
-                model: model.clone(),
-            }),
-            ExecutionEvent::Subagent { event, .. } => self.audit_execution(event),
-            ExecutionEvent::SubagentFinished {
-                agent,
-                outcome,
-                message,
-            } => self.audit(AuditEvent::SubagentFinished {
-                agent: agent.clone(),
-                outcome: outcome.clone(),
-                message: message.clone(),
-            }),
+        if let Some(record) = audit_record(event) {
+            self.audit(record);
         }
+    }
+}
+
+/// The audit record for an execution event, if it has one.
+fn audit_record(event: &ExecutionEvent) -> Option<AuditEvent> {
+    let mut agent = None;
+    let mut event = event;
+    while let ExecutionEvent::Subagent {
+        agent: inner_agent,
+        event: inner,
+    } = event
+    {
+        agent = Some(inner_agent.clone());
+        event = inner;
+    }
+    match event {
+        ExecutionEvent::TextDelta { .. }
+        | ExecutionEvent::ApprovalRequested { .. }
+        | ExecutionEvent::WaitingForJobs { .. } => None,
+        ExecutionEvent::AgentResponse {
+            content,
+            tool_call_count,
+            partial,
+            reasoning,
+            finish_reason,
+            usage,
+        } => Some(AuditEvent::AgentResponse {
+            content: content.clone(),
+            tool_call_count: *tool_call_count,
+            partial: *partial,
+            reasoning: reasoning.clone(),
+            finish_reason: finish_reason.clone(),
+            usage: usage.map(Into::into),
+            agent,
+        }),
+        ExecutionEvent::AutoContinued { reason, prompt } => Some(AuditEvent::AutoContinued {
+            reason: reason.clone(),
+            prompt: prompt.clone(),
+            agent,
+        }),
+        ExecutionEvent::ToolRequested { call } => Some(AuditEvent::ToolRequested {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+        }),
+        ExecutionEvent::ToolDecision {
+            call_id,
+            decision,
+            basis,
+            approval,
+        } => Some(crate::audit_tool_decision(
+            call_id,
+            match decision {
+                ApprovalDecision::Approve => "approve",
+                ApprovalDecision::Deny => "deny",
+                ApprovalDecision::AbortTurn => "abort_turn",
+            },
+            basis.as_ref(),
+            approval.as_ref(),
+        )),
+        ExecutionEvent::ToolSkipped { call_id, .. } => Some(crate::audit_tool_decision(
+            call_id,
+            "skipped_after_abort",
+            None,
+            None,
+        )),
+        ExecutionEvent::ToolResult {
+            call_id,
+            name,
+            result,
+            outcome,
+            images,
+        } => Some(AuditEvent::ToolResult {
+            call_id: call_id.clone(),
+            name: name.clone(),
+            result: result.clone(),
+            outcome: outcome.map(|outcome| outcome.as_str().to_owned()),
+            images: images.iter().map(crate::audit_image).collect(),
+        }),
+        ExecutionEvent::TurnAborted => None,
+        ExecutionEvent::HistoryCompacted { report } => {
+            Some(crate::audit_compaction(report).with_agent(agent))
+        }
+        // Not audited: a retry changes no state and grants nothing.
+        ExecutionEvent::ProviderRetry { .. } => None,
+        ExecutionEvent::CredentialRefreshed { profile, reason } => {
+            Some(AuditEvent::CredentialRefreshed {
+                profile: profile.clone(),
+                reason: reason.clone(),
+                agent,
+            })
+        }
+        ExecutionEvent::SubagentStarted {
+            agent,
+            task,
+            tools,
+            model,
+        } => Some(AuditEvent::SubagentStarted {
+            agent: agent.clone(),
+            task: task.clone(),
+            tools: tools.clone(),
+            model: model.clone(),
+        }),
+        // Removed above.
+        ExecutionEvent::Subagent { .. } => None,
+        ExecutionEvent::SubagentFinished {
+            agent,
+            outcome,
+            message,
+        } => Some(AuditEvent::SubagentFinished {
+            agent: agent.clone(),
+            outcome: outcome.clone(),
+            message: message.clone(),
+        }),
     }
 }
 
@@ -1439,7 +1568,7 @@ fn finish_locked(state: &mut ExecutionState, turn_id: &str) {
 
 /// The adapter settings for `model`, with this host's credential command
 /// for it when it asks for one.
-fn adapter_config(model: &ModelBinding, routes: &CredentialRoutes) -> AdapterConfig {
+pub(crate) fn adapter_config(model: &ModelBinding, routes: &CredentialRoutes) -> AdapterConfig {
     AdapterConfig {
         provider: model.provider.clone(),
         model: model.model.clone(),
@@ -1448,6 +1577,7 @@ fn adapter_config(model: &ModelBinding, routes: &CredentialRoutes) -> AdapterCon
         api_key_command: routes.command(model),
         vision: model.vision,
         max_images: model.max_images,
+        context_tokens: model.context_tokens,
         anthropic: model.anthropic.clone(),
         openai: model.openai.clone(),
     }
@@ -1584,6 +1714,41 @@ mod tests {
             approver,
             detail: detail.map(str::to_owned),
         })
+    }
+
+    #[test]
+    fn a_subagents_records_name_it_since_subagents_can_run_at_once() {
+        let response = ExecutionEvent::AgentResponse {
+            content: "found it".into(),
+            tool_call_count: 0,
+            partial: false,
+            reasoning: None,
+            finish_reason: None,
+            usage: None,
+        };
+        let wrapped = ExecutionEvent::Subagent {
+            agent: "delegate-2".into(),
+            event: Box::new(response.clone()),
+        };
+        let agent_of =
+            |event: &ExecutionEvent| audit_record(event).unwrap().agent().map(str::to_owned);
+        assert_eq!(agent_of(&wrapped), Some("delegate-2".to_owned()));
+        assert_eq!(agent_of(&response), None);
+        // Tool records name it by their scoped call id, as before.
+        let result = ExecutionEvent::Subagent {
+            agent: "delegate-2".into(),
+            event: Box::new(ExecutionEvent::ToolResult {
+                call_id: "delegate-2/c1".into(),
+                name: "list_directory".into(),
+                result: "a".into(),
+                outcome: None,
+                images: Vec::new(),
+            }),
+        };
+        assert!(matches!(
+            audit_record(&result),
+            Some(AuditEvent::ToolResult { call_id, .. }) if call_id == "delegate-2/c1"
+        ));
     }
 
     #[test]

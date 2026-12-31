@@ -177,6 +177,8 @@ pub(crate) fn resume_active_session(
     if !sessions.enabled() {
         return Ok(());
     }
+    // Following a turn this xshell just sent is not a reattachment.
+    let just_submitted = sessions.take_just_submitted();
     loop {
         // Showing past output is a convenience; never let it block following
         // the session's live turn.
@@ -187,7 +189,9 @@ pub(crate) fn resume_active_session(
             );
         }
         if let Some(turn_id) = sessions.active_turn_id().map(str::to_owned) {
-            println!("reattaching to active turn {turn_id}");
+            if !just_submitted {
+                println!("reattaching to active turn {turn_id}");
+            }
             match follow_daemon_turn(sessions, audit, render_options, escape_prefix)? {
                 DaemonTurnOutcome::Completed(snapshot) => {
                     apply_runtime_snapshot(
@@ -319,7 +323,7 @@ pub(crate) fn run_pty_focus_loop(
     escape_prefix: u8,
 ) -> Result<TerminalFocusOutcome> {
     loop {
-        let result = stream.relay(escape_prefix);
+        let result = stream.relay_inset(escape_prefix, crate::chat::inset());
         sessions.remember_pty_cursor(stream.cursor());
         let action = result?;
         if !matches!(action, xshell_pty::DuplexPtyOutcome::Exited(_)) {
@@ -543,6 +547,7 @@ mod tests {
             tools: Default::default(),
             shell: Default::default(),
             skills: Vec::new(),
+            recap: None,
         }
     }
 
