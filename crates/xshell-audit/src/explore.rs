@@ -79,7 +79,8 @@ pub struct RecordContext {
     /// names one: a standalone CLI, or a service probe.
     pub session: Option<SessionRef>,
     pub turn: Option<String>,
-    /// 1 inside a turn, plus 1 for each running subagent.
+    /// 1 inside a turn, plus 1 for each level of subagent the record is
+    /// about.
     pub depth: usize,
 }
 
@@ -92,7 +93,8 @@ pub struct RecordContext {
 pub struct ContextTracker {
     session: Option<SessionRef>,
     turn: Option<String>,
-    agents: usize,
+    /// The subagents running, by scope, in the order they started.
+    agents: Vec<String>,
 }
 
 impl ContextTracker {
@@ -108,43 +110,89 @@ impl ContextTracker {
                     id: session_id.clone(),
                     name: name.clone(),
                 });
-                self.context()
+                self.context(self.agents.len())
             }
             AuditEvent::TurnStarted { turn_id, .. } => {
                 self.turn = None;
-                self.agents = 0;
-                let mut context = self.context();
+                self.agents.clear();
+                let mut context = self.context(0);
                 context.turn = Some(turn_id.clone());
                 self.turn = Some(turn_id.clone());
                 context
             }
             AuditEvent::TurnFinished { turn_id, .. } => {
                 self.turn = None;
-                self.agents = 0;
-                let mut context = self.context();
+                self.agents.clear();
+                let mut context = self.context(0);
                 context.turn = Some(turn_id.clone());
                 context
             }
-            AuditEvent::SubagentStarted { .. } => {
-                let context = self.context();
-                self.agents += 1;
+            // A subagent's own brackets sit at its parent's depth.
+            AuditEvent::SubagentStarted { agent, .. } => {
+                let context = self.context(levels(agent) - 1);
+                self.agents.push(agent.clone());
                 context
             }
-            AuditEvent::SubagentFinished { .. } => {
-                self.agents = self.agents.saturating_sub(1);
-                self.context()
+            AuditEvent::SubagentFinished { agent, .. } => {
+                match self.agents.iter().rposition(|running| running == agent) {
+                    Some(at) => {
+                        self.agents.remove(at);
+                    }
+                    None => {
+                        self.agents.pop();
+                    }
+                }
+                self.context(levels(agent) - 1)
             }
-            _ => self.context(),
+            event => {
+                let levels = self.agent_of(event).map_or_else(
+                    // Before format 18 subagents ran one at a time and their
+                    // records did not name them: a record within a
+                    // subagent's brackets is its.
+                    || self.agents.len(),
+                    levels,
+                );
+                self.context(levels)
+            }
         }
     }
 
-    fn context(&self) -> RecordContext {
+    /// The subagent a record is about: the one its `agent` field names, or
+    /// the running one whose scope prefixes its call id.
+    fn agent_of<'e>(&'e self, event: &'e AuditEvent) -> Option<&'e str> {
+        if let Some(agent) = event.agent() {
+            return Some(agent);
+        }
+        let call_id = match event {
+            AuditEvent::ToolRequested { call_id, .. }
+            | AuditEvent::ToolDecision { call_id, .. }
+            | AuditEvent::ToolResult { call_id, .. } => call_id,
+            _ => return None,
+        };
+        self.agents
+            .iter()
+            .filter(|agent| {
+                call_id
+                    .strip_prefix(agent.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .max_by_key(|agent| agent.len())
+            .map(String::as_str)
+    }
+
+    fn context(&self, agent_levels: usize) -> RecordContext {
         RecordContext {
             session: self.session.clone(),
             turn: self.turn.clone(),
-            depth: usize::from(self.turn.is_some()) + self.agents,
+            depth: usize::from(self.turn.is_some()) + agent_levels,
         }
     }
+}
+
+/// How many levels of subagent a scope names: 1 for `delegate-1`, 2 for
+/// `delegate-1/delegate-2`.
+fn levels(agent: &str) -> usize {
+    agent.split('/').count()
 }
 
 /// A verified record and its place in the log.
@@ -1589,5 +1637,61 @@ mod tests {
         });
         assert_eq!((end.turn.as_deref(), end.depth), (Some("t2"), 0));
         assert_eq!(tracker.observe(&error), RecordContext::default());
+    }
+
+    #[test]
+    fn records_of_subagents_that_run_at_once_are_placed_by_the_agent_they_name() {
+        let mut tracker = ContextTracker::default();
+        tracker.observe(&AuditEvent::TurnStarted {
+            turn_id: "t".into(),
+            approval: "auto".into(),
+            requested_approval: None,
+            limits: Value::Null,
+            requested_limits: None,
+            base_policy: None,
+            overlay_policy: None,
+            provided_tools: None,
+            offered_tools: None,
+            skills: None,
+        });
+        let started = |agent: &str| AuditEvent::SubagentStarted {
+            agent: agent.into(),
+            task: "t".into(),
+            tools: Vec::new(),
+            model: None,
+        };
+        let finished = |agent: &str| AuditEvent::SubagentFinished {
+            agent: agent.into(),
+            outcome: "completed".into(),
+            message: None,
+        };
+        let response = |agent: Option<&str>| AuditEvent::AgentResponse {
+            content: "c".into(),
+            tool_call_count: 0,
+            partial: false,
+            reasoning: None,
+            finish_reason: None,
+            usage: None,
+            agent: agent.map(str::to_owned),
+        };
+        let result = |call_id: &str| AuditEvent::ToolResult {
+            call_id: call_id.into(),
+            name: "list_directory".into(),
+            result: "r".into(),
+            outcome: None,
+            images: Vec::new(),
+        };
+        assert_eq!(tracker.observe(&started("delegate-1")).depth, 1);
+        assert_eq!(tracker.observe(&started("delegate-2")).depth, 1);
+        assert_eq!(tracker.observe(&response(Some("delegate-1"))).depth, 2);
+        assert_eq!(tracker.observe(&result("delegate-2/c1")).depth, 2);
+        // The first to start finishes first; the other is still placed.
+        assert_eq!(tracker.observe(&finished("delegate-1")).depth, 1);
+        assert_eq!(tracker.observe(&result("delegate-2/c2")).depth, 2);
+        assert_eq!(tracker.observe(&response(Some("delegate-2"))).depth, 2);
+        assert_eq!(tracker.observe(&finished("delegate-2")).depth, 1);
+        // The parent's results follow, at the turn's depth.
+        assert_eq!(tracker.observe(&result("d1")).depth, 1);
+        assert_eq!(tracker.observe(&response(None)).depth, 1);
     }
 }

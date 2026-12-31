@@ -72,7 +72,11 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 // (docs/steering.md). The minimum stays: a client does not send the request
 // to an older daemon, and queues the message for the next turn instead; an
 // older client is not sent the event.
-pub const SESSION_PROTOCOL_VERSION: u32 = 46;
+//
+// Version 47 adds `max_parallel_subagents` on `TurnLimits`. The minimum
+// stays: an older daemon ignores the limit and runs a response's subagents
+// one after another, which no limit forbids.
+pub const SESSION_PROTOCOL_VERSION: u32 = 47;
 /// The protocol that added steering a running turn.
 pub const STEER_PROTOCOL_VERSION: u32 = 46;
 /// The protocol that added renaming a session.

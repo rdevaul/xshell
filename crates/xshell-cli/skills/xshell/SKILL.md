@@ -117,8 +117,12 @@ yourself.
   `read_file`, `list_directory` and `view_image`: right for research.
   `"inherit"` gives your tools, shell and writes included; every command it
   runs is approved as yours would be, so use it only when the task must act.
-- Subagents cannot start subagents, share your turn's budget, and run one
-  after another. Several tasks in one response all run.
+- Subagents cannot start subagents and share your turn's budget.
+- **Batch independent tasks into one response.** Several `delegate_task`
+  calls in one response run in parallel, up to the turn's limit (4 by
+  default), and their answers come back in the order you asked. Calls in
+  separate responses run one after another, so put tasks that do not depend
+  on each other's answers side by side in a single response.
 - The person sees each running subagent under the model on the bottom row,
   with its time and tokens; it disappears when its answer comes back.
 - Check what comes back before relying on it, as you would your own work.
