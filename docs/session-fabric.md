@@ -71,6 +71,10 @@ exactly.
 
 Changes by version, newest first:
 
+- v46 adds `max_parallel_subagents` on the turn limits (see
+  [Turn budget](#turn-budget)). The minimum stays at 40: an older daemon
+  ignores the field and runs a response's subagents one after another, which
+  is within any limit.
 - v41 adds `outcome` on the `tool_result` execution event: `ok`, `error`,
   `refused`, `cancelled`, `timed_out` or `unknown` (see
   [headless events](headless.md)). The minimum stays at 40: an older client
@@ -539,6 +543,7 @@ subagents it starts. The limits come from a named profile:
 | `run_shell` timeout | 60 seconds | 30 minutes |
 | Automatic continuations | 2 | 50 |
 | Tool output returned to the model | 8 MiB | 128 MiB |
+| Subagents running at once (`max_parallel_subagents`) | 4 | 4 |
 
 - **Choosing a profile:** `--limits NAME` (or `XSHELL_LIMITS`), `//limits
   NAME` during a session, `limits = "NAME"` on a model profile, or
@@ -593,6 +598,11 @@ A provider request that fails for a reason that may pass is sent again, up to
   are not run again.
 - **What ends it:** a cancellation, or the turn's wall time. Each retry is also
   a provider request.
+
+The `delegate_task` calls of one response that come one after another run at
+the same time, up to `max_parallel_subagents` at once (1 runs them one after
+another; see [subagents](subagents-design.md#parallel-subagents)). They all
+draw from the turn's one budget, so the limits above bound them together.
 
 ## Shell commands: lifetime and environment
 
@@ -981,6 +991,9 @@ reconnect backoff, and SSH connection multiplexing remain future work.
   takes the turn's approval key, which the `accepted` response to `submit`
   carried ([who may control the daemon](#who-may-control-the-daemon)).
 - `cancel`: cancel the active turn by stable turn ID.
+- `steer`: hand a message to the active turn, for the engine to add as a
+  user message before its next step (protocol 46; docs/steering.md). Takes
+  the turn's approval key, like approving.
 - `snapshot`: obtain completed model, cwd, and conversation state.
 - `locate_turn`: find a turn by ID: the session running it, and its durable
   record once it has finished. Local clients only; the SSH proxy refuses it.

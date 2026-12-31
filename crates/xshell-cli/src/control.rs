@@ -59,29 +59,36 @@ control commands:
   //history         list input entered in this xshell client
   //status          show local session state
   //connect DEST    connect to xshelld on an SSH host
-  //sessions        list named sessions on connected hosts
-  //resume          resume the current session's agent turn or interactive process
+  //sessions        choose a session to open, or pick up what runs in this one
+                    (also //session, //resume)
+  //resume NAME     switch to a session
   //stop            stop the current session's agent turn or interactive process
-  //new NAME        create and switch to a daemon-lifetime session
+  //new [NAME]      create and switch to a new session (asks for a name)
+  //name NAME       rename the current session
   //switch SESSION  switch locally or across connected hosts
   //detach          detach, preserving a persistent session, and exit
   //close           delete the current session and return to the previous one
-  //audit           show audit session state
-  //model           show the active model profile
-  //model list      list configured model profiles
+  //audit [SESSION] browse the audit trail (auditing must be on)
+  //audit status    show audit session state
+  //audit on        record signed, tamper-evident logs (turning off is a config change)
+  //model           choose the model, or add one (also //models)
   //model NAME      switch profiles and start a fresh conversation
+  //model add       add a model
+  //model show      show the active model's details
+  //think           choose how hard the model thinks (also //thinking)
+  //think LEVEL     off, low, medium, high or xhigh, from the next turn
   //limits          show the turn limits that apply and the known profiles
   //limits NAME     use the named limit profile for following turns
   //attach PATH     attach an image on the session host to your next message
                     (vision models); //attach --local PATH takes it from this machine
   //attach          list pending attachments; //attach --clear drops them
-  //agent            show active agent capabilities
-  //tools            show tools exposed to the active agent
+  //agent           show active agent capabilities
+  //tools           show tools exposed to the active agent
   //view [OPTIONS] PATH
-                     render a Markdown or reStructuredText file
-                     (--as VIEWER, --paginate, --no-paginate), or open
-                     an image in this machine's image viewer
-  //quit             detach from the current session and exit xshell"
+                    render a Markdown or reStructuredText file
+                    (--as VIEWER, --paginate, --no-paginate), or open
+                    an image in this machine's image viewer
+  //quit            detach from the current session and exit xshell"
         ),
         ControlCommand::History => {
             unreachable!("history is handled by the REPL")
@@ -107,6 +114,7 @@ control commands:
             eprintln!("xshell: unknown control command //{name}; try //help")
         }
         ControlCommand::Model(_) => unreachable!("model is handled by the REPL"),
+        ControlCommand::Think(_) => unreachable!("think is handled by the REPL"),
         ControlCommand::Limits(_) => unreachable!("limits is handled by the REPL"),
         ControlCommand::View(_) => unreachable!("view is handled by the REPL"),
         ControlCommand::Attach(_) => unreachable!("attach is handled by the REPL"),
@@ -115,6 +123,7 @@ control commands:
         | ControlCommand::Resume(_)
         | ControlCommand::Stop(_)
         | ControlCommand::New(_)
+        | ControlCommand::Name(_)
         | ControlCommand::Switch(_)
         | ControlCommand::Detach
         | ControlCommand::Close(_) => unreachable!("session command is handled by the REPL"),
@@ -183,7 +192,7 @@ pub(crate) fn run_shell(command: &str, cwd: &mut PathBuf) -> Result<String> {
 
     let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
     let status = if xshell_pty::controller_is_terminal() {
-        xshell_pty::run(command, cwd)?
+        xshell_pty::run_inset(command, cwd, crate::chat::inset())?
     } else {
         Command::new(&shell)
             .arg("-lc")

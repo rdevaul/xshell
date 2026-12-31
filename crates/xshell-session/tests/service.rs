@@ -52,6 +52,7 @@ fn model(name: &str) -> ModelBinding {
         max_images: None,
         anthropic: Default::default(),
         openai: Default::default(),
+        think: None,
         subagents: None,
     }
 }
@@ -1472,6 +1473,7 @@ fn f3_sigterm_cancels_agent_tool_process_group_before_exit() {
                 max_images: None,
                 anthropic: Default::default(),
                 openai: Default::default(),
+                think: None,
                 subagents: None,
             },
             cwd: temporary.path().into(),
@@ -1737,6 +1739,7 @@ fn attached_and_viewed_images_reach_the_model_re_encoded_and_bounded() {
         max_images: None,
         anthropic: Default::default(),
         openai: Default::default(),
+        think: None,
         subagents: None,
     };
     let creation = |name: &str, vision| SessionCreation {
@@ -1918,6 +1921,7 @@ fn a_vision_model_is_shown_the_sessions_stored_images() {
         max_images: None,
         anthropic: Default::default(),
         openai: Default::default(),
+        think: None,
         subagents: None,
     };
     let session = client
@@ -2245,6 +2249,7 @@ fn agent_turn_waits_for_remote_approval_then_continues() {
                 max_images: None,
                 anthropic: Default::default(),
                 openai: Default::default(),
+                think: None,
                 subagents: None,
             },
             cwd: temporary.path().into(),
@@ -2412,6 +2417,7 @@ fn f9_tool_call_from_an_unfinished_stream_never_runs() {
                 max_images: None,
                 anthropic: Default::default(),
                 openai: Default::default(),
+                think: None,
                 subagents: None,
             },
             cwd: temporary.path().into(),
@@ -2517,6 +2523,7 @@ fn a_dropped_response_is_retried_and_the_turn_completes() {
                 max_images: None,
                 anthropic: Default::default(),
                 openai: Default::default(),
+                think: None,
                 subagents: None,
             },
             cwd: temporary.path().into(),
@@ -2654,6 +2661,7 @@ fn subagent_approval_round_trips_through_the_daemon_under_its_scoped_id() {
                 max_images: None,
                 anthropic: Default::default(),
                 openai: Default::default(),
+                think: None,
                 subagents: None,
             },
             cwd: temporary.path().into(),
@@ -2757,6 +2765,204 @@ fn subagent_approval_round_trips_through_the_daemon_under_its_scoped_id() {
             .iter()
             .any(|message| message.content == "print a word")
     );
+    model_server.join().unwrap();
+}
+
+/// Serve `connections` requests, one per connection, each answered with what
+/// `answer` makes of its body, which may arrive in any order.
+fn serve_sse_by(
+    connections: usize,
+    answer: impl Fn(&str) -> String + Send + 'static,
+) -> (String, thread::JoinHandle<()>) {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        for _ in 0..connections {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            let header_end = loop {
+                let count = socket.read(&mut buffer).unwrap();
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(index) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    break index + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+            let content_length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while request.len() - header_end < content_length {
+                let count = socket.read(&mut buffer).unwrap();
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let body = answer(&String::from_utf8_lossy(&request[header_end..]));
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).unwrap();
+        }
+    });
+    (format!("http://{address}"), handle)
+}
+
+#[test]
+fn parallel_subagents_put_their_approvals_to_the_client_one_at_a_time() {
+    // The parent delegates two tasks in one response. Each subagent asks to
+    // run a command, then answers; the parent then finishes. The provider
+    // answers by what each request holds, since the subagents' requests
+    // arrive in either order.
+    let (base_url, model_server) = serve_sse_by(6, |body| {
+        let subagent = body.contains("You are a subagent");
+        let has_result = body.contains("\"role\":\"tool\"");
+        let word = ["alpha", "beta"]
+            .into_iter()
+            .find(|word| body.contains(&format!("say {word}")))
+            .unwrap_or("");
+        match (subagent, has_result) {
+            (false, false) => {
+                let call = |id: &str, word: &str| {
+                    serde_json::json!({
+                        "index": if id == "call_1" { 0 } else { 1 },
+                        "id": id,
+                        "function": {
+                            "name": "delegate_task",
+                            "arguments": serde_json::json!({
+                                "task": format!("say {word}"),
+                                "tools": "inherit",
+                            }).to_string(),
+                        },
+                    })
+                };
+                let chunk = serde_json::json!({"choices": [{"delta": {"tool_calls": [
+                    call("call_1", "alpha"),
+                    call("call_2", "beta"),
+                ]}}]});
+                format!("data: {chunk}\n\ndata: [DONE]\n\n")
+            }
+            (true, false) => sse_tool_call(
+                "call_1",
+                "run_shell",
+                serde_json::json!({"command": format!("printf {word}")}),
+            ),
+            (true, true) => sse_text(&format!("said {word}")),
+            (false, true) => sse_text("parent finished"),
+        }
+    });
+    let temporary = TempDir::new().unwrap();
+    let state = temporary.path().join("state");
+    let socket = state.join("xshelld.sock");
+    let child = Command::new(env!("CARGO_BIN_EXE_xshelld"))
+        .arg("--no-user-config")
+        .args(["--state-directory", state.to_str().unwrap()])
+        .args(["--socket", socket.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _daemon = Daemon(child);
+    let mut client = connect_when_ready(&socket);
+    let session = client
+        .create(SessionCreation {
+            name: "parallel".into(),
+            model: fake_binding("fake-model", &base_url),
+            cwd: temporary.path().into(),
+            persistence: PersistenceMode::Daemon,
+            visibility: Visibility::Fabric,
+            history: vec![ChatMessage::system("test")],
+            tools: Default::default(),
+            shell: Default::default(),
+            skills: Vec::new(),
+        })
+        .unwrap();
+    let turn_id = client
+        .submit(
+            session.descriptor.id.clone(),
+            TurnInput::Agent {
+                message: "delegate both".into(),
+                images: Vec::new(),
+            },
+            ApprovalPolicy::Ask,
+        )
+        .unwrap();
+
+    let mut after = 0;
+    let mut order = Vec::new();
+    let mut open: Option<String> = None;
+    let mut asked = Vec::new();
+    let mut parent_results = Vec::new();
+    let mut completed = false;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !completed && Instant::now() < deadline {
+        let batch = client
+            .events(session.descriptor.id.clone(), after, 200)
+            .unwrap();
+        for record in batch.events {
+            after = record.sequence;
+            match record.event {
+                SessionEventKind::Execution { event } => {
+                    match &event {
+                        ExecutionEvent::SubagentStarted { agent, .. } => {
+                            order.push(format!("start {agent}"));
+                        }
+                        ExecutionEvent::SubagentFinished { agent, outcome, .. } => {
+                            assert_eq!(outcome, "completed");
+                            order.push(format!("finish {agent}"));
+                        }
+                        ExecutionEvent::ToolResult { result, .. } => {
+                            parent_results.push(result.clone());
+                        }
+                        _ => {}
+                    }
+                    if let ExecutionEvent::ApprovalRequested { call, .. } = event.innermost() {
+                        assert!(open.is_none(), "a second prompt while {open:?} was open");
+                        asked.push(call.id.clone());
+                        open = Some(call.id.clone());
+                    }
+                }
+                SessionEventKind::TurnCompleted => completed = true,
+                SessionEventKind::TurnFailed { message, .. } => panic!("turn failed: {message}"),
+                _ => {}
+            }
+        }
+        // Answer the open prompt only after the events so far are read, so
+        // a second prompt would have shown up beside it.
+        if let Some(call_id) = open.take() {
+            thread::sleep(Duration::from_millis(100));
+            let batch = client
+                .events(session.descriptor.id.clone(), after, 0)
+                .unwrap();
+            assert!(
+                !batch.events.iter().any(|record| matches!(
+                    &record.event,
+                    SessionEventKind::Execution { event }
+                        if matches!(event.innermost(), ExecutionEvent::ApprovalRequested { .. })
+                )),
+                "a second prompt while {call_id} was open"
+            );
+            client
+                .approve(
+                    session.descriptor.id.clone(),
+                    turn_id.clone(),
+                    call_id,
+                    ApprovalDecision::Approve,
+                    interactive(),
+                )
+                .unwrap();
+        }
+    }
+    assert!(completed, "the turn did not complete");
+    asked.sort();
+    assert_eq!(asked, ["delegate-1/call_1", "delegate-2/call_1"]);
+    // Both ran at once: each started before either finished.
+    assert_eq!(&order[..2], ["start delegate-1", "start delegate-2"]);
+    assert_eq!(parent_results, ["said alpha", "said beta"]);
+    let history = client.snapshot(session.descriptor.id).unwrap().history;
+    assert_eq!(history.last().unwrap().content, "parent finished");
     model_server.join().unwrap();
 }
 
@@ -2994,6 +3200,7 @@ fn f1_failed_agent_effect_survives_durable_session_reload() {
                     max_images: None,
                     anthropic: Default::default(),
                     openai: Default::default(),
+                    think: None,
                     subagents: None,
                 },
                 cwd: temporary.path().into(),
@@ -3423,6 +3630,7 @@ fn daemon_clamps_client_approval_to_its_configured_ceiling() {
                 max_images: None,
                 anthropic: Default::default(),
                 openai: Default::default(),
+                think: None,
                 subagents: None,
             },
             cwd: temporary.path().into(),
@@ -3654,6 +3862,7 @@ fn h3_audit_records_turn_authority_and_what_decided_each_call() {
                 max_images: None,
                 anthropic: Default::default(),
                 openai: Default::default(),
+                think: None,
                 subagents: None,
             },
             cwd: temporary.path().into(),
@@ -4380,6 +4589,7 @@ fn daemon_clamps_requested_limits_to_its_ceiling_and_enforces_them() {
                 max_images: None,
                 anthropic: Default::default(),
                 openai: Default::default(),
+                think: None,
                 subagents: None,
             },
             cwd: temporary.path().into(),
@@ -4499,6 +4709,7 @@ fn f23_binding(base_url: &str, api_key_env: Option<&str>) -> ModelBinding {
         max_images: None,
         anthropic: Default::default(),
         openai: Default::default(),
+        think: None,
         subagents: None,
     }
 }
@@ -5256,5 +5467,108 @@ fn f27_a_client_without_the_key_can_deny_a_call() {
         .unwrap();
     let results = finish_turn(&mut other, &waiting.session_id, waiting.after);
     assert!(!results.iter().any(|result| result.contains("approved")));
+    waiting.model_server.join().unwrap();
+}
+
+#[test]
+fn a_running_turn_takes_a_steering_message_from_the_client_that_started_it() {
+    let mut waiting = turn_waiting_for_approval();
+    // The submitter steers while the call waits; the engine takes the
+    // message before its next request.
+    waiting
+        .client
+        .steer(
+            waiting.session_id.clone(),
+            waiting.turn_id.clone(),
+            "print it twice".into(),
+        )
+        .unwrap();
+    // An empty message, or one for a turn that is not running, is refused.
+    assert!(
+        waiting
+            .client
+            .steer(
+                waiting.session_id.clone(),
+                waiting.turn_id.clone(),
+                " ".into()
+            )
+            .is_err()
+    );
+    assert!(
+        waiting
+            .client
+            .steer(
+                waiting.session_id.clone(),
+                "no-such-turn".into(),
+                "x".into()
+            )
+            .is_err()
+    );
+    // Without the turn's key, no client can steer it.
+    let key = waiting
+        .client
+        .approval_key(&waiting.turn_id)
+        .unwrap()
+        .to_owned();
+    waiting
+        .client
+        .set_approval_key(waiting.turn_id.clone(), "0".repeat(key.len()));
+    let refused = waiting
+        .client
+        .steer(
+            waiting.session_id.clone(),
+            waiting.turn_id.clone(),
+            "something else".into(),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("only the client"),
+        "{refused:#}"
+    );
+    waiting
+        .client
+        .set_approval_key(waiting.turn_id.clone(), key);
+
+    waiting
+        .client
+        .approve(
+            waiting.session_id.clone(),
+            waiting.turn_id.clone(),
+            waiting.call_id.clone(),
+            ApprovalDecision::Approve,
+            interactive(),
+        )
+        .unwrap();
+    let mut after = waiting.after;
+    let mut steered = Vec::new();
+    'follow: for _ in 0..100 {
+        let batch = waiting
+            .client
+            .events(waiting.session_id.clone(), after, 500)
+            .unwrap();
+        for event in batch.events {
+            after = event.sequence;
+            match event.event {
+                SessionEventKind::Execution {
+                    event: ExecutionEvent::Steered { message },
+                } => steered.push(message),
+                SessionEventKind::TurnCompleted => break 'follow,
+                SessionEventKind::TurnFailed { message, .. } => panic!("turn failed: {message}"),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(steered, ["print it twice"]);
+    // The message is in the session's history, after the tool result.
+    let snapshot = waiting.client.snapshot(waiting.session_id.clone()).unwrap();
+    let position = snapshot
+        .history
+        .iter()
+        .position(|message| message.content == "print it twice")
+        .expect("the steering message is in the history");
+    assert_eq!(
+        snapshot.history[position - 1].role,
+        xshell_core::MessageRole::Tool
+    );
     waiting.model_server.join().unwrap();
 }

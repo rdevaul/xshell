@@ -2746,6 +2746,42 @@ mod tests {
     }
 
     #[test]
+    fn a_think_level_is_adaptive_thinking_at_that_effort() {
+        let body = |settings: &AnthropicSettings, think: Option<xshell_core::ThinkLevel>| {
+            let options = AnthropicOptions::from_settings(&settings.with_think(think)).unwrap();
+            AnthropicAdapter::new("https://api.anthropic.com", "m", None)
+                .with_options(options)
+                .body(&ChatRequest::new(vec![ChatMessage::user("hi")], Vec::new()))
+        };
+        let plain = AnthropicSettings::default();
+        let high = body(&plain, Some(xshell_core::ThinkLevel::High));
+        assert_eq!(
+            high["thinking"],
+            json!({"type": "adaptive", "display": "omitted"})
+        );
+        assert_eq!(high["output_config"], json!({"effort": "high"}));
+        let off = body(&plain, Some(xshell_core::ThinkLevel::Off));
+        assert!(off.get("thinking").is_none(), "{off}");
+        assert!(off.get("output_config").is_none(), "{off}");
+        let unset = body(&plain, None);
+        assert!(unset.get("thinking").is_none() && unset.get("output_config").is_none());
+        // A profile that thinks with a summarized display is turned off
+        // cleanly, keeping its effort.
+        let thinking = AnthropicSettings {
+            effort: Some("medium".into()),
+            thinking: Some("adaptive".into()),
+            thinking_display: Some("summarized".into()),
+            ..Default::default()
+        };
+        let off = body(&thinking, Some(xshell_core::ThinkLevel::Off));
+        assert!(off.get("thinking").is_none(), "{off}");
+        assert_eq!(off["output_config"], json!({"effort": "medium"}));
+        let xhigh = body(&thinking, Some(xshell_core::ThinkLevel::Xhigh));
+        assert_eq!(xhigh["thinking"]["display"], "summarized");
+        assert_eq!(xhigh["output_config"], json!({"effort": "medium"}));
+    }
+
+    #[test]
     fn replayed_thinking_is_dropped_rather_than_refused_when_the_conversation_changed() {
         let history = vec![
             ChatMessage::user("first"),

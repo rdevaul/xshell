@@ -32,7 +32,11 @@ use std::path::PathBuf;
 /// - 15: adds the `model` field on `AuditEvent::SubagentStarted`.
 /// - 16: adds the `skills` field on `AuditEvent::TurnStarted`.
 /// - 17: adds the `outcome` field on `AuditEvent::ToolResult`.
-pub const AUDIT_FORMAT_VERSION: u32 = 17;
+/// - 18: adds the `agent` field on `AuditEvent::AgentResponse`,
+///   `AutoContinued`, `HistoryCompacted` and `CredentialRefreshed`:
+///   subagents can run at the same time, so a record no longer belongs to
+///   a subagent because it falls between its start and finish.
+pub const AUDIT_FORMAT_VERSION: u32 = 18;
 pub const MIN_SUPPORTED_AUDIT_FORMAT_VERSION: u32 = 1;
 /// The first format whose hashes and signatures cover the stored body bytes.
 pub const STORED_BYTES_AUDIT_FORMAT_VERSION: u32 = 10;
@@ -61,11 +65,13 @@ pub const STORED_BYTES_AUDIT_FORMAT_VERSION: u32 = 10;
 /// - 16: adds `model` on `SubagentStarted` (format 15).
 /// - 17: adds `skills` on `TurnStarted` (format 16).
 /// - 18: adds `outcome` on `ToolResult` (format 17).
+/// - 19: adds `agent` on `AgentResponse`, `AutoContinued`,
+///   `HistoryCompacted` and `CredentialRefreshed` (format 18).
 ///
 /// Tagged enum variants are not forward-compatible in serde, so mixed-version
 /// peers must fail at handshake. New fields are not either: an older service
 /// would drop them and sign a record without them.
-pub const AUDIT_PROTOCOL_VERSION: u32 = 18;
+pub const AUDIT_PROTOCOL_VERSION: u32 = 19;
 
 /// Tokens a provider reported for one model response. `input` excludes
 /// input read from or written to a prompt cache.
@@ -312,6 +318,10 @@ pub enum AuditEvent {
         /// absent, so earlier records hash unchanged.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<AuditTokenUsage>,
+        /// The subagent the record is about, by its scope; absent for the
+        /// root agent, so earlier records hash unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
     },
     /// The model ended a response without a tool call while apparently
     /// mid-task, so xshell sent `prompt` as a user message and kept the turn
@@ -319,6 +329,10 @@ pub enum AuditEvent {
     AutoContinued {
         reason: String,
         prompt: String,
+        /// The subagent the record is about, by its scope; absent for the
+        /// root agent, so earlier records hash unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
     },
     AgentError {
         message: String,
@@ -472,6 +486,10 @@ pub enum AuditEvent {
         tokens_before: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tokens_after: Option<u64>,
+        /// The subagent the record is about, by its scope; absent for the
+        /// root agent, so earlier records hash unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
     },
     /// The session host ran a model profile's credential command
     /// (`api_key_command`) and got a new credential. `reason` is `initial`,
@@ -480,10 +498,17 @@ pub enum AuditEvent {
     CredentialRefreshed {
         profile: String,
         reason: String,
+        /// The subagent the record is about, by its scope; absent for the
+        /// root agent, so earlier records hash unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
     },
-    /// A `delegate_task` call started a subagent. Turns run sequentially, so
-    /// every record up to the matching `SubagentFinished` belongs to `agent`;
-    /// its tool-call ids are also prefixed with `agent/`.
+    /// A `delegate_task` call started a subagent. Subagents of one response
+    /// can run at the same time, so their records interleave: each names its
+    /// subagent, the tool records by their call ids, which are prefixed with
+    /// `agent/`, and the others by their `agent` field. In logs before format
+    /// 18 subagents ran one at a time, and every record up to the matching
+    /// `SubagentFinished` belongs to `agent`.
     SubagentStarted {
         agent: String,
         task: String,
@@ -507,6 +532,29 @@ pub enum AuditEvent {
 }
 
 impl AuditEvent {
+    /// The event with its `agent` field set to `agent`, where it has one.
+    pub fn with_agent(mut self, agent: Option<String>) -> Self {
+        match &mut self {
+            Self::AgentResponse { agent: field, .. }
+            | Self::AutoContinued { agent: field, .. }
+            | Self::HistoryCompacted { agent: field, .. }
+            | Self::CredentialRefreshed { agent: field, .. } => *field = agent,
+            _ => {}
+        }
+        self
+    }
+
+    /// The subagent the record names in its `agent` field.
+    pub fn agent(&self) -> Option<&str> {
+        match self {
+            Self::AgentResponse { agent, .. }
+            | Self::AutoContinued { agent, .. }
+            | Self::HistoryCompacted { agent, .. }
+            | Self::CredentialRefreshed { agent, .. } => agent.as_deref(),
+            _ => None,
+        }
+    }
+
     /// The event's `type` tag as the log stores it.
     pub fn kind(&self) -> &'static str {
         match self {

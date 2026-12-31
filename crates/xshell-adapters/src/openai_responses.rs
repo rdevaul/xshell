@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use xshell_core::{
     AdapterError, AgentDescriptor, AgentEvent, AssistantResponse, ChatMessage, ChatRequest,
-    MessageRole, ProviderBlocks, TokenUsage, ToolCall, ToolDefinition,
+    MessageRole, ProviderBlocks, ThinkLevel, TokenUsage, ToolCall, ToolDefinition,
 };
 
 /// The name stored items carry, so that only this adapter sends them back.
@@ -49,6 +49,9 @@ pub struct OpenAiResponsesAdapter {
     /// `reasoning.summary`: ask for a summary of the reasoning, which is
     /// what the user is shown of it.
     reasoning_summary: Option<String>,
+    /// How hard the model thinks: the `reasoning.effort` when
+    /// `reasoning_effort` is unset; off sends none.
+    think: Option<ThinkLevel>,
     /// What arrived of the last response, when it failed after it began.
     failed: Option<FailedResponse>,
 }
@@ -69,6 +72,7 @@ impl OpenAiResponsesAdapter {
             max_output_tokens: None,
             reasoning_effort: None,
             reasoning_summary: None,
+            think: None,
             failed: None,
         }
     }
@@ -111,6 +115,13 @@ impl OpenAiResponsesAdapter {
         self
     }
 
+    /// Ask the model to think this hard: the level is the reasoning effort,
+    /// unless [`Self::with_reasoning_effort`] set one, which wins.
+    pub fn with_think(mut self, think: Option<ThinkLevel>) -> Self {
+        self.think = think;
+        self
+    }
+
     fn endpoint(&self) -> String {
         let root = self.base_url.strip_suffix("/v1").unwrap_or(&self.base_url);
         format!("{root}/v1/responses")
@@ -145,7 +156,11 @@ impl OpenAiResponsesAdapter {
                 .collect();
         }
         let mut reasoning = serde_json::Map::new();
-        if let Some(effort) = &self.reasoning_effort {
+        let effort = self
+            .reasoning_effort
+            .as_deref()
+            .or_else(|| self.think.and_then(ThinkLevel::effort));
+        if let Some(effort) = effort {
             reasoning.insert("effort".into(), json!(effort));
         }
         if let Some(summary) = &self.reasoning_summary {
@@ -733,6 +748,26 @@ mod tests {
                 "https://api.openai.com/v1/responses"
             );
         }
+    }
+
+    #[test]
+    fn a_think_level_is_the_reasoning_effort() {
+        let reasoning = |effort: Option<&str>, think: Option<ThinkLevel>| {
+            let adapter = OpenAiResponsesAdapter::new("https://api.openai.com", "m", None)
+                .with_reasoning_effort(effort.map(str::to_owned))
+                .with_think(think);
+            adapter.body(&[], &[]).get("reasoning").cloned()
+        };
+        assert_eq!(
+            reasoning(None, Some(ThinkLevel::High)),
+            Some(json!({"effort": "high"}))
+        );
+        assert_eq!(reasoning(None, Some(ThinkLevel::Off)), None);
+        assert_eq!(reasoning(None, None), None);
+        assert_eq!(
+            reasoning(Some("low"), Some(ThinkLevel::Xhigh)),
+            Some(json!({"effort": "low"}))
+        );
     }
 
     #[tokio::test]
