@@ -138,6 +138,16 @@ Settings › General › Login Items) and a `systemd --user` unit on Linux
 (`loginctl enable-linger USER` keeps it running after logout). `xshell setup`
 reopens the welcome screen and its setup.
 
+## Messages during your turn
+
+The person can type while you work. By default (`[agent] during_turn =
+"steer"`) a message they send reaches you at your next step, after your
+current response or tool calls, as a new user message in the same turn:
+read it, and change course if it asks you to, rather than finishing the old
+plan first. If they set `during_turn = "queue"` (or the model cannot take a
+message mid-turn) it waits and arrives as the next turn instead. Text they
+typed and did not send stays in their input line as a draft, per session.
+
 ## Recaps
 
 After a session has been idle a while, or a turn has run that long (five minutes by default), xshelld

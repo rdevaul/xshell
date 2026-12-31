@@ -83,6 +83,11 @@ ack_timeout_ms = 5000
 # [agent]
 # limits = "default"
 #
+# A message typed while a turn runs: "steer" (the default) hands it to the
+# running turn at its next step when the model takes that, "queue" sends it
+# as the next turn (docs/steering.md).
+# during_turn = "steer"
+#
 # [agent.limit_profiles.relaxed]
 # wall_time = "12h"
 #

@@ -322,13 +322,11 @@ static LIVE: Mutex<Option<LiveView>> = Mutex::new(None);
 /// Rows the live input takes: the input line, and the waiting message
 /// above it.
 fn live_rows() -> usize {
-    LIVE.lock()
-        .ok()
-        .and_then(|live| {
-            live.as_ref()
-                .map(|view| 1 + usize::from(view.pending.is_some()))
-        })
-        .unwrap_or(0)
+    let Some(view) = LIVE.lock().ok().and_then(|live| live.clone()) else {
+        return 0;
+    };
+    let pinned = PINNED.lock().is_ok_and(|pinned| pinned.is_some());
+    1 + usize::from(view.pending.is_some()) + usize::from(pinned)
 }
 
 /// Show (or update) the input rows during a turn. Rows are added or taken
@@ -381,19 +379,28 @@ fn redraw_live() {
     ));
 }
 
-/// The input rows at their places above the blank row over the session
-/// row: the input line at `base - 4`, the waiting message above it.
+/// The input rows at their places, above the two blank rows over the
+/// session row: the input line on the row the prompt takes between turns
+/// (`base - 5`), a waiting message above it, and a pinned recap above that.
+/// The rows grow upward, so the input line holds still.
 fn live_body(view: &LiveView, columns: usize, base: usize) -> String {
+    let mut row = base - 5;
     let mut out = format!(
-        "\x1b[{};1H\x1b[2K{}",
-        base - 4,
+        "\x1b[{row};1H\x1b[2K{}",
         clip(&live_input_line(view, columns), columns)
     );
     if let Some((text, state)) = &view.pending {
+        row -= 1;
         out.push_str(&format!(
-            "\x1b[{};1H\x1b[2K{}",
-            base - 5,
+            "\x1b[{row};1H\x1b[2K{}",
             clip(&pending_line(text, state, view.more, columns), columns)
+        ));
+    }
+    if let Some((title, summary)) = PINNED.lock().ok().and_then(|pinned| pinned.clone()) {
+        row -= 1;
+        out.push_str(&format!(
+            "\x1b[{row};1H\x1b[2K{}",
+            clip(&recap_line(&title, &summary, columns), columns)
         ));
     }
     out
@@ -585,8 +592,14 @@ pub(crate) fn watch_recaps(target: Option<(std::path::PathBuf, String)>) {
 static PINNED: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 fn pin_recap(title: &str, summary: &str) {
+    let before = bar_rows();
     if let Ok(mut pinned) = PINNED.lock() {
         *pinned = Some((title.to_owned(), summary.to_owned()));
+    }
+    // Over the live input line it takes a row of its own.
+    if bar_rows() != before {
+        relayout(before);
+        return;
     }
     let (columns, rows) = size();
     if rows < 8 {
@@ -604,6 +617,7 @@ fn pin_recap(title: &str, summary: &str) {
 /// goes into the transcript, under the reply so far, and leaves the foot of
 /// the screen. A reply that stopped mid-line keeps its line.
 pub(crate) fn unpin_recap() {
+    let before = bar_rows();
     let Some((title, summary)) = PINNED.lock().ok().and_then(|mut pinned| pinned.take()) else {
         return;
     };
@@ -616,11 +630,23 @@ pub(crate) fn unpin_recap() {
     } else {
         "\n"
     };
+    {
+        let _drawing = DRAWING.lock();
+        write_now(&format!(
+            "{lead}{}\x1b[K\n",
+            recap_line(&title, &summary, columns)
+        ));
+    }
+    // Over the live input line it had a row of its own, which goes.
+    if bar_rows() != before {
+        relayout(before);
+        return;
+    }
     let _drawing = DRAWING.lock();
     write_now(&format!(
-        "{lead}{}\x1b[K\n{}",
-        recap_line(&title, &summary, columns),
-        bars_text(columns, rows)
+        "\x1b[?25l{}{}",
+        bars_text(columns, rows),
+        cursor_back()
     ));
 }
 
@@ -888,13 +914,17 @@ fn bars_body(columns: usize, rows: usize) -> String {
         .and_then(|pinned| pinned.clone())
         .map(|(title, summary)| recap_line(&title, &summary, columns))
         .unwrap_or_default();
-    // During a turn the input rows sit under the pinned recap, above the
-    // blank row over the session row.
+    // During a turn the pinned recap is drawn with the input rows, above
+    // the input line, and both blank rows stay blank.
     let live = LIVE.lock().ok().and_then(|live| live.clone());
-    let lift = live_rows();
+    let pinned = if live.is_some() {
+        String::new()
+    } else {
+        pinned
+    };
     let mut out = format!(
         "\x1b[{};1H\x1b[2K{pinned}\x1b[{};1H\x1b[2K\x1b[{};1H{}\x1b[K\x1b[{};1H\x1b[2K{}",
-        base - 4 - lift,
+        base - 4,
         base - 3,
         base - 2,
         header_line(columns),

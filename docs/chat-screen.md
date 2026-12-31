@@ -87,6 +87,10 @@ program that switches to the alternate screen (an editor, a pager, `top`)
 gets the whole terminal, at its full size, until it switches back. This is
 `xshell_pty::run_inset`; `run` is unchanged.
 
+**During a turn** the input line stays live: Enter steers the turn or queues
+the message, and text not sent is kept as the session's draft
+([steering](steering.md)).
+
 **Ctrl-D** leaves xshell, with or without text on the line (unless it is
 the PTY escape prefix). **Ctrl-C during a turn** cancels the turn (it stops at its next safe point)
 and the prompt comes back; it no longer ends xshell with the terminal still

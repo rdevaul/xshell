@@ -388,7 +388,14 @@ pub(crate) fn dispatch(
     if let Ok(mut sent) = SENT.lock() {
         sent.push(text.clone());
     }
-    match current_route() {
+    // A //command or a $ command is for xshell, not the model: it runs
+    // when the turn ends.
+    let route = if text.starts_with("//") || text.starts_with('$') {
+        Route::Queue
+    } else {
+        current_route()
+    };
+    match route {
         Route::Queue => turn.queue(text),
         Route::QueueUnsupported => {
             turn.warn_once(
@@ -710,6 +717,12 @@ mod tests {
         dispatch(&mut turn, "go right".into(), |_| anyhow::bail!("too old"));
         assert!(!turn.pending[1].steering);
         assert!(turn.warned);
+        // Commands wait for the turn to end.
+        dispatch(&mut turn, "//sessions".into(), |_| {
+            panic!("a command steered")
+        });
+        dispatch(&mut turn, "$ ls".into(), |_| panic!("a command steered"));
+        assert!(turn.pending[2..].iter().all(|pending| !pending.steering));
         let _ = take_sent();
     }
 }

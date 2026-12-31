@@ -501,6 +501,7 @@ async fn run() -> Result<()> {
         let draft_key = drafts_key(&sessions);
         let queued = live::take_next();
         let draft = drafts::get(&draft_key);
+        let sent_for_the_person = queued.is_some();
         let read = if let Some(queued) = queued {
             chat::show_input(&queued);
             Ok(queued)
@@ -513,10 +514,15 @@ async fn run() -> Result<()> {
         };
         let line = match read {
             Ok(line) => {
-                if draft.is_some() {
+                if !sent_for_the_person {
+                    chat::echo_input(&line, &prompt);
+                }
+                // A message sent takes the draft with it. A //command
+                // (switching sessions, say) leaves it for when the person
+                // comes back.
+                if draft.is_some() && !line.trim_start().starts_with("//") {
                     drafts::clear(&draft_key);
                 }
-                chat::echo_input(&line, &prompt);
                 line
             }
             Err(ReadlineError::Interrupted) if completion::take_quit() => break "eof",
