@@ -58,7 +58,7 @@ fn executor(service_uid: u32, max_commands: usize) -> (TempDir, PathBuf) {
 fn request(command: &str, cwd: &Path) -> Request {
     Request {
         version: PROTOCOL_VERSION,
-        shell: "/bin/sh".into(),
+        shell: Some("/bin/sh".into()),
         command: command.into(),
         cwd: cwd.into(),
         env: Vec::new(),
@@ -355,6 +355,42 @@ fn a_second_executor_does_not_take_over_a_served_socket() {
     assert!(
         format!("{error:#}").contains("already serving"),
         "{error:#}"
+    );
+}
+
+/// F18 holds through an executor: a token in the executor's environment is
+/// not handed to the commands it runs, and the person's own shell is used
+/// when the request names none.
+#[test]
+fn a_command_gets_the_agent_allowlist_from_the_executors_environment() {
+    if root() {
+        return;
+    }
+    let directory = TempDir::new().unwrap();
+    let socket = directory.path().join("executor.sock");
+    let mut executor = Command::new(env!("CARGO_BIN_EXE_xshell-executor"))
+        .args(["serve", "--socket"])
+        .arg(&socket)
+        .args(["--service-uid", &own_uid().to_string()])
+        .env("EXECUTOR_TEST_TOKEN", "secret")
+        .env("HOME", directory.path())
+        .env("SHELL", "/bin/sh")
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for("the executor's socket", || socket.exists());
+    let mut unnamed = request(
+        "echo \"${EXECUTOR_TEST_TOKEN:-absent}|$HOME|$0\"",
+        directory.path(),
+    );
+    unnamed.shell = None;
+    let ran = run(&socket, own_uid(), unnamed, "");
+    executor.kill().unwrap();
+    executor.wait().unwrap();
+    assert_eq!(ran.status, 0, "{}", ran.stderr);
+    assert_eq!(
+        ran.stdout.trim(),
+        format!("absent|{}|/bin/sh", directory.path().display())
     );
 }
 

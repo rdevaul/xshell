@@ -25,8 +25,11 @@ pub const MAX_VARIABLES: usize = 64;
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub version: u32,
-    /// The shell to run the command with, as `shell -c command`.
-    pub shell: PathBuf,
+    /// The shell to run the command with, as `shell -c command`. Without
+    /// one the executor uses its own `SHELL`, which is the person's, and
+    /// `/bin/sh` when that is unset.
+    #[serde(default)]
+    pub shell: Option<PathBuf>,
     pub command: String,
     /// The directory to run in. The executor enters it; the session host
     /// may not be able to.
@@ -62,8 +65,8 @@ impl ExitReport {
 }
 
 /// Whether a request may set the variable `name`. A command otherwise gets
-/// the executor's environment, which is the person's own; the session
-/// host's environment never reaches it.
+/// the agent allowlist drawn from the executor's environment, which is the
+/// person's own; the session host's environment never reaches it.
 pub fn permitted_variable(name: &str) -> bool {
     matches!(name, "TERM" | "LANG" | "COLUMNS" | "LINES" | "NO_COLOR")
         || name.starts_with("LC_")
@@ -184,7 +187,7 @@ mod tests {
     fn request() -> Request {
         Request {
             version: PROTOCOL_VERSION,
-            shell: "/bin/sh".into(),
+            shell: Some("/bin/sh".into()),
             command: "true".into(),
             cwd: "/".into(),
             env: vec![("TERM".into(), "dumb".into())],

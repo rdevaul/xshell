@@ -160,11 +160,25 @@ fn serve_connection(stream: UnixStream, config: &ServeConfig, active: &AtomicUsi
             "this executor is running as many commands as it may",
         );
     };
-    let mut command = Command::new(&request.shell);
+    let shell = request
+        .shell
+        .clone()
+        .or_else(|| std::env::var_os("SHELL").map(PathBuf::from))
+        .filter(|shell| shell.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("/bin/sh"));
+    let mut command = Command::new(&shell);
     command
         .arg("-c")
         .arg(&request.command)
         .current_dir(&request.cwd)
+        // As for a command the session host starts itself: only the agent
+        // allowlist, here drawn from the person's environment, so a token
+        // the executor was started with is not handed to every command.
+        .env_clear()
+        .envs(
+            std::env::vars_os()
+                .filter(|(name, _)| xshell_platform::environment::is_agent_variable(name)),
+        )
         .envs(request.env.iter().map(|(name, value)| (name, value)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -180,7 +194,7 @@ fn serve_connection(stream: UnixStream, config: &ServeConfig, active: &AtomicUsi
                 &stream,
                 &format!(
                     "cannot run {} in {}: {error}",
-                    request.shell.display(),
+                    shell.display(),
                     request.cwd.display()
                 ),
             );
@@ -203,7 +217,11 @@ fn check(request: &Request) -> Result<()> {
             request.version
         );
     }
-    if !request.shell.is_absolute() {
+    if request
+        .shell
+        .as_ref()
+        .is_some_and(|shell| !shell.is_absolute())
+    {
         bail!("the shell must be an absolute path");
     }
     if !request.cwd.is_absolute() {
@@ -394,7 +412,7 @@ mod tests {
     fn request() -> Request {
         Request {
             version: PROTOCOL_VERSION,
-            shell: "/bin/sh".into(),
+            shell: Some("/bin/sh".into()),
             command: "true".into(),
             cwd: "/".into(),
             env: Vec::new(),
@@ -409,7 +427,7 @@ mod tests {
         other_version.version = PROTOCOL_VERSION + 1;
         assert!(check(&other_version).is_err());
         let mut relative_shell = request();
-        relative_shell.shell = "sh".into();
+        relative_shell.shell = Some("sh".into());
         assert!(check(&relative_shell).is_err());
         let mut relative_cwd = request();
         relative_cwd.cwd = "work".into();

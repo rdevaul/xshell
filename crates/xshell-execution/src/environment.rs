@@ -21,43 +21,12 @@
 //! for it needs the confinement described in `docs/shell-sandbox.md`.
 
 use std::collections::BTreeSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use tokio::process::Command;
-pub use xshell_platform::environment::protect_credential_variable;
-use xshell_platform::environment::{credential_variables, withheld_from_user_commands};
-
-/// Variables passed through to model-authored shell commands. They locate
-/// tools and the user's files, and set the locale, terminal type, temporary
-/// directory, and time zone. None carries a credential.
-///
-/// This list is a constant; making it configurable in daemon configuration is
-/// a follow-up.
-pub const AGENT_ENVIRONMENT_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "SHELL",
-    "LANG",
-    "LANGUAGE",
-    "TERM",
-    "COLORTERM",
-    "TMPDIR",
-    "TZ",
-];
-
-/// Variable-name prefixes passed through as well (locale categories).
-const AGENT_ENVIRONMENT_PREFIXES: &[&str] = &["LC_"];
-
-fn is_allowlisted(name: &OsStr) -> bool {
-    let Some(name) = name.to_str() else {
-        return false;
-    };
-    AGENT_ENVIRONMENT_ALLOWLIST.contains(&name)
-        || AGENT_ENVIRONMENT_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-}
+pub use xshell_platform::environment::{AGENT_ENVIRONMENT_ALLOWLIST, protect_credential_variable};
+use xshell_platform::environment::{
+    credential_variables, is_agent_variable, withheld_from_user_commands,
+};
 
 /// The environment a model-authored command receives, drawn from `source`.
 fn agent_environment(
@@ -66,7 +35,7 @@ fn agent_environment(
 ) -> Vec<(OsString, OsString)> {
     source
         .into_iter()
-        .filter(|(name, _)| is_allowlisted(name))
+        .filter(|(name, _)| is_agent_variable(name))
         .filter(|(name, _)| name.to_str().is_none_or(|name| !credentials.contains(name)))
         .collect()
 }

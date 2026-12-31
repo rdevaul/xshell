@@ -42,9 +42,10 @@ enum Mode {
         /// The directory to run the command in.
         #[arg(long)]
         cwd: PathBuf,
-        /// The shell to run the command with.
-        #[arg(long, default_value = "/bin/sh")]
-        shell: PathBuf,
+        /// The shell to run the command with. Without it the executor
+        /// uses the person's own.
+        #[arg(long)]
+        shell: Option<PathBuf>,
         /// A variable to set for the command, as NAME=VALUE. Repeatable.
         #[arg(long = "env", value_name = "NAME=VALUE")]
         env: Vec<String>,

@@ -117,11 +117,17 @@ One connection carries one command. There is no multiplexing: closing the
 connection is how a command is abandoned, and it cannot be ambiguous which
 command that was.
 
-**Environment.** A command gets the executor's own environment, which is the
-user's, not the daemon's. The request may add or replace variables from a
-short fixed list (`TERM`, `LANG`, `LC_*`, `COLUMNS`, `LINES` and the
-`XSHELL_*` variables the tools set). The daemon's environment never reaches
-the command.
+**Environment.** A command gets the same allowlist a command gets today
+(`AGENT_ENVIRONMENT_ALLOWLIST`: `PATH`, `HOME`, the locale and a few more),
+drawn from the executor's environment, which is the person's, not the
+daemon's. A token the executor happened to be started with is therefore not
+handed to every command, as now (F18). The request may add or replace
+variables from a short fixed list (`TERM`, `LANG`, `LC_*`, `COLUMNS`,
+`LINES`, `NO_COLOR` and the `XSHELL_*` variables the tools set). The
+daemon's environment never reaches the command.
+
+**Shell.** Unless the request names one, the command runs with the
+executor's own `SHELL`: the person's, not the service account's.
 
 **Working directory.** The executor changes to the requested directory
 itself. The daemon may not be able to enter it at all, so the daemon never
