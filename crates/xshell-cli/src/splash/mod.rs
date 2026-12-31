@@ -410,6 +410,10 @@ fn show(
     // asks for the design's near-black.
     let own_background = crate::chat::design_background();
     let background = (own_background && depth != Depth::None).then_some(BACKGROUND);
+    // On the terminal's own background, the animations fade into it.
+    if !own_background && let Some(Rgb(r, g, b)) = report.background {
+        crate::chat::set_terminal_background([r, g, b]);
+    }
     let still = std::env::var_os("XSHELL_REDUCED_MOTION")
         .is_some_and(|value| !value.is_empty() && value != "0");
     let mut screen = Screen::new(depth);

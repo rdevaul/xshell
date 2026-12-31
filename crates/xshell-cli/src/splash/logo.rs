@@ -550,7 +550,8 @@ pub fn dither(px: &mut [Px], width: usize) {
 }
 
 pub fn rgb(p: [f32; 3]) -> Rgb {
-    Rgb::from_f32(p)
+    // Faded into the terminal's own background, when it is known.
+    Rgb::from_f32(crate::chat::over_background(p))
 }
 
 #[cfg(test)]

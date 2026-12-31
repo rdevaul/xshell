@@ -100,6 +100,10 @@ pub(crate) enum Key {
     Down,
     /// Ctrl-C.
     Interrupt,
+    /// Esc on its own.
+    Escape,
+    /// Shift+Enter (sent as Esc then Enter) or Alt+Enter: a new paragraph.
+    Newline,
     /// Ctrl-U.
     ClearLine,
     /// Ctrl-W.
@@ -114,6 +118,16 @@ pub(crate) struct Keys {
 }
 
 impl Keys {
+    /// Nothing more arrived: an escape held as the possible start of a
+    /// sequence was the Esc key on its own.
+    pub(crate) fn idle(&mut self) -> Vec<Key> {
+        if self.held == [0x1b] {
+            self.held.clear();
+            return vec![Key::Escape];
+        }
+        Vec::new()
+    }
+
     pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<Key> {
         let mut input = std::mem::take(&mut self.held);
         input.extend_from_slice(bytes);
@@ -136,6 +150,18 @@ impl Keys {
                             self.held = input[index..].to_vec();
                             return keys;
                         }
+                        // Esc then Enter: a new paragraph, not a send.
+                        Some(b'\r' | b'\n') => {
+                            keys.push(Key::Newline);
+                            index += 2;
+                            continue;
+                        }
+                        // Two escapes in one read: the first stands alone.
+                        Some(0x1b) => {
+                            keys.push(Key::Escape);
+                            index += 1;
+                            continue;
+                        }
                         Some(b'[' | b'O') => {
                             let Some(end) = rest[1..]
                                 .iter()
@@ -147,6 +173,8 @@ impl Keys {
                             match rest[1 + end] {
                                 b'A' => keys.push(Key::Up),
                                 b'B' => keys.push(Key::Down),
+                                // CSI 13;2u: Shift+Enter in the kitty encoding.
+                                b'u' if &rest[1..1 + end] == b"13;2" => keys.push(Key::Newline),
                                 _ => {}
                             }
                             index += 2 + end + 1;
@@ -197,9 +225,12 @@ pub(crate) struct Pending {
 pub(crate) enum Act {
     /// Enter, with this text.
     Send(String),
-    /// Ctrl-C: cancel the turn.
-    Interrupt,
+    /// Stop the turn and its subagents: Ctrl-C, Esc twice, or //stop.
+    Interrupt(&'static str),
 }
+
+/// How long the first Esc waits for the second before it lapses.
+pub(crate) const ESC_WINDOW: Duration = Duration::from_secs(5);
 
 /// The input line during one turn, and the messages sent from it.
 #[derive(Debug, Default)]
@@ -214,6 +245,9 @@ pub(crate) struct LiveTurn {
     stash: String,
     /// Whether the person has been told this turn cannot be steered.
     warned: bool,
+    /// When Esc was pressed once: a second within `ESC_WINDOW` stops the
+    /// turn.
+    esc_at: Option<std::time::Instant>,
 }
 
 impl LiveTurn {
@@ -231,9 +265,38 @@ impl LiveTurn {
     }
 
     pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<Act> {
+        let keys = self.keys.feed(bytes);
+        self.act(keys)
+    }
+
+    /// Nothing was typed for a moment: a lone Esc is known for what it is,
+    /// and a first Esc whose window has passed lapses.
+    pub(crate) fn idle(&mut self) -> Vec<Act> {
+        if self.esc_at.is_some_and(|at| at.elapsed() >= ESC_WINDOW) {
+            self.esc_at = None;
+        }
+        let keys = self.keys.idle();
+        self.act(keys)
+    }
+
+    /// Whether Esc has been pressed once and waits for the second.
+    pub(crate) fn esc_armed(&self) -> bool {
+        self.esc_at.is_some_and(|at| at.elapsed() < ESC_WINDOW)
+    }
+
+    fn act(&mut self, keys: Vec<Key>) -> Vec<Act> {
         let mut acts = Vec::new();
-        for key in self.keys.feed(bytes) {
+        for key in keys {
             match key {
+                // Once arms, twice within the window stops the turn.
+                Key::Escape => {
+                    if self.esc_armed() {
+                        self.esc_at = None;
+                        acts.push(Act::Interrupt("esc"));
+                    } else {
+                        self.esc_at = Some(std::time::Instant::now());
+                    }
+                }
                 Key::Char(ch) => {
                     self.browsing = None;
                     self.line.push(ch);
@@ -252,16 +315,23 @@ impl LiveTurn {
                     let start = self.line[..kept].rfind(' ').map_or(0, |space| space + 1);
                     self.line.truncate(start);
                 }
+                Key::Newline => {
+                    self.browsing = None;
+                    self.line.push('\n');
+                }
                 Key::Up => self.up(),
                 Key::Down => self.down(),
                 Key::Enter => {
                     self.browsing = None;
                     let text = std::mem::take(&mut self.line);
-                    if !text.trim().is_empty() {
+                    // //stop during a turn stops it now, not after it.
+                    if text.trim() == "//stop" {
+                        acts.push(Act::Interrupt("//stop"));
+                    } else if !text.trim().is_empty() {
                         acts.push(Act::Send(text));
                     }
                 }
-                Key::Interrupt => acts.push(Act::Interrupt),
+                Key::Interrupt => acts.push(Act::Interrupt("Ctrl-C")),
             }
         }
         acts
@@ -350,6 +420,7 @@ impl LiveTurn {
             }),
             more: self.pending.len().saturating_sub(1),
             steers: current_route() == Route::Steer,
+            esc_armed: self.esc_armed(),
         }
     }
 
@@ -588,10 +659,7 @@ fn read_terminal(
             return;
         };
         if action == Some(xshell_pty::ControllerAction::Terminate) {
-            cancel_local(cancellation);
-        }
-        if bytes.is_empty() {
-            continue;
+            cancel_local(cancellation, "Ctrl-]");
         }
         let Ok(mut turn) = shared.turn.lock() else {
             return;
@@ -599,9 +667,20 @@ fn read_terminal(
         let Some(turn) = turn.as_mut() else {
             return;
         };
-        for act in turn.feed(&bytes) {
+        let acts = if bytes.is_empty() {
+            let armed = turn.esc_armed();
+            let acts = turn.idle();
+            // Nothing typed: redraw only when the Esc hint came or went.
+            if acts.is_empty() && armed == turn.esc_armed() {
+                continue;
+            }
+            acts
+        } else {
+            turn.feed(&bytes)
+        };
+        for act in acts {
             match act {
-                Act::Interrupt => cancel_local(cancellation),
+                Act::Interrupt(how) => cancel_local(cancellation, how),
                 Act::Send(text) => dispatch(turn, text, |message| {
                     shared
                         .steering
@@ -617,9 +696,9 @@ fn read_terminal(
     shared.released.store(true, Ordering::Release);
 }
 
-fn cancel_local(cancellation: &xshell_execution::CancellationFlag) {
+fn cancel_local(cancellation: &xshell_execution::CancellationFlag, how: &str) {
     if !cancellation.is_cancelled() {
-        crate::chat::turn_notice("cancelling the turn (Ctrl-C)");
+        crate::chat::turn_notice(&format!("stopping the turn and its subagents ({how})"));
         cancellation.cancel();
     }
 }
@@ -627,6 +706,46 @@ fn cancel_local(cancellation: &xshell_execution::CancellationFlag) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn esc_twice_stops_the_turn_and_one_esc_lapses() {
+        let mut turn = LiveTurn::new(Vec::new(), String::new());
+        // A lone Esc is known once nothing follows it.
+        assert!(turn.feed(b"\x1b").is_empty());
+        assert!(turn.idle().is_empty());
+        assert!(turn.esc_armed() && turn.view().esc_armed);
+        // The second within the window stops the turn.
+        assert!(turn.feed(b"\x1b").is_empty());
+        assert_eq!(turn.idle(), [Act::Interrupt("esc")]);
+        assert!(!turn.esc_armed());
+        // Two arriving together count as two.
+        assert!(turn.feed(b"\x1b\x1b").is_empty());
+        assert_eq!(turn.idle(), [Act::Interrupt("esc")]);
+        // A first Esc lapses after the window.
+        turn.feed(b"\x1b");
+        turn.idle();
+        turn.esc_at = Some(std::time::Instant::now() - ESC_WINDOW);
+        assert!(turn.idle().is_empty());
+        assert!(!turn.esc_armed());
+        // An arrow is not an Esc.
+        assert!(turn.feed(b"\x1b[A").is_empty());
+        assert!(!turn.esc_armed());
+    }
+
+    #[test]
+    fn shift_enter_starts_a_paragraph_and_enter_sends() {
+        let mut turn = LiveTurn::new(Vec::new(), String::new());
+        assert!(turn.feed(b"first\x1b\rsecond").is_empty());
+        assert!(turn.feed(b"\x1b[13;2uthird").is_empty());
+        assert_eq!(turn.feed(b"\r"), [Act::Send("first\nsecond\nthird".into())]);
+    }
+
+    #[test]
+    fn stop_typed_during_a_turn_stops_it() {
+        let mut turn = LiveTurn::new(Vec::new(), String::new());
+        assert_eq!(turn.feed(b"//stop\r"), [Act::Interrupt("//stop")]);
+        assert_eq!(turn.feed(b"//sessions\r"), [Act::Send("//sessions".into())]);
+    }
 
     #[test]
     fn steering_is_the_default_and_falls_back_to_the_queue() {
@@ -658,7 +777,7 @@ mod tests {
         assert!(turn.feed(b"\r").is_empty());
         assert_eq!(turn.feed(b"use rg\r"), [Act::Send("use rg".into())]);
         assert_eq!(turn.line(), "");
-        assert_eq!(turn.feed(b"x\x03"), [Act::Interrupt]);
+        assert_eq!(turn.feed(b"x\x03"), [Act::Interrupt("Ctrl-C")]);
         assert_eq!(turn.feed(b"\x15one two\x17"), []);
         assert_eq!(turn.line(), "one ");
     }

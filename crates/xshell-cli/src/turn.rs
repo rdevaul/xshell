@@ -58,10 +58,21 @@ fn handle_live_input(
     bytes: &[u8],
     sessions: &mut SessionRuntime,
 ) {
-    for act in turn.feed(bytes) {
+    let acts = if bytes.is_empty() {
+        let armed = turn.esc_armed();
+        let acts = turn.idle();
+        // Nothing changed: no redraw.
+        if acts.is_empty() && armed == turn.esc_armed() {
+            return;
+        }
+        acts
+    } else {
+        turn.feed(bytes)
+    };
+    for act in acts {
         match act {
-            crate::live::Act::Interrupt => {
-                crate::chat::turn_notice("cancelling the turn (Ctrl-C)");
+            crate::live::Act::Interrupt(how) => {
+                crate::chat::turn_notice(&format!("stopping the turn and its subagents ({how})"));
                 if let Err(error) = sessions.stop_current_activity() {
                     crate::chat::turn_notice(&crate::util::shown(&error));
                 }
@@ -87,6 +98,13 @@ fn follow_daemon_turn_events(
     let mut controller = xshell_pty::ControllerInput::acquire(escape_prefix)?;
     loop {
         let (typed, action) = poll_controller(&mut controller)?;
+        // Nothing typed: the line still learns of a lone Esc, and of an
+        // Esc whose window has passed.
+        if typed.is_empty()
+            && let Some(turn) = live.as_mut()
+        {
+            handle_live_input(turn, &typed, sessions);
+        }
         if !typed.is_empty() {
             match live.as_mut() {
                 Some(turn) => handle_live_input(turn, &typed, sessions),

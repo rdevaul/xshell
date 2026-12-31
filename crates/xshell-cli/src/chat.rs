@@ -321,6 +321,8 @@ pub(crate) struct LiveView {
     /// Whether Enter steers the turn (or queues the message): the empty
     /// line's hint says which.
     pub(crate) steers: bool,
+    /// Esc was pressed once: the hint says a second stops the turn.
+    pub(crate) esc_armed: bool,
 }
 
 /// The input rows while a turn runs; `None` outside a turn.
@@ -396,6 +398,14 @@ fn live_body(view: &LiveView, columns: usize, base: usize) -> String {
         "\x1b[{row};1H\x1b[2K{}",
         clip(&live_input_line(view, columns), columns)
     );
+    // After one Esc, the row under the line says what a second does; the
+    // line and what is typed on it stay as they are.
+    let below = if view.esc_armed {
+        esc_hint()
+    } else {
+        String::new()
+    };
+    out.push_str(&format!("\x1b[{};1H\x1b[2K{below}", base - 4));
     if let Some((text, state)) = &view.pending {
         row -= 1;
         out.push_str(&format!(
@@ -413,6 +423,15 @@ fn live_body(view: &LiveView, columns: usize, base: usize) -> String {
     out
 }
 
+/// The row under the input line after one Esc during a turn.
+fn esc_hint() -> String {
+    if styled() {
+        format!("{MARGIN}{}esc again to stop the turn{RESET}", dim())
+    } else {
+        format!("{MARGIN}esc again to stop the turn")
+    }
+}
+
 /// The input line during a turn: the prompt as it stands between turns,
 /// the text typed (its end, when it is longer than the row), and a block
 /// where the next character goes. The terminal's own cursor stays with the
@@ -421,7 +440,13 @@ pub(crate) fn live_input_line(view: &LiveView, columns: usize) -> String {
     let room = columns
         .saturating_sub(PROMPT.chars().count() + RIGHT_PAD + 2)
         .max(4);
-    let chars: Vec<char> = view.line.chars().filter(|ch| !ch.is_control()).collect();
+    // A new paragraph shows as ↵ on the one row the line has.
+    let chars: Vec<char> = view
+        .line
+        .chars()
+        .map(|ch| if ch == '\n' { '↵' } else { ch })
+        .filter(|ch| !ch.is_control())
+        .collect();
     let shown: String = if chars.len() > room {
         std::iter::once('…')
             .chain(chars[chars.len() - (room - 1)..].iter().copied())
@@ -432,7 +457,7 @@ pub(crate) fn live_input_line(view: &LiveView, columns: usize) -> String {
     if !styled() {
         return format!("› {shown}_");
     }
-    let hint = if view.line.is_empty() {
+    let hint = if view.line.is_empty() && !view.esc_armed {
         let hint = if view.steers {
             "type to steer the agent"
         } else {
@@ -498,7 +523,7 @@ pub(crate) fn echo_steered(text: &str) {
     } else {
         "\n\n"
     };
-    let clean = xshell_view::sanitize_terminal_text(text).replace('\n', " ");
+    let clean = xshell_view::sanitize_terminal_text(text);
     write_now(&format!("\x1b[0m{lead}{}\n", input_lines(&clean, size().0)));
 }
 
@@ -511,7 +536,10 @@ pub(crate) fn turn_notice(text: &str) {
         } else {
             "\n"
         };
-        write_now(&format!("{lead}{TOOL_INDENT}{}{text}{RESET}\n", grey()));
+        write_now(&after_input(&format!(
+            "{lead}{TOOL_INDENT}{}{text}{RESET}\n",
+            grey()
+        )));
     } else {
         std::eprintln!("xshell: {text}");
     }
@@ -524,7 +552,7 @@ pub(crate) fn show_input(line: &str) {
         std::println!("› {line}");
         return;
     }
-    let clean = xshell_view::sanitize_terminal_text(line).replace('\n', " ");
+    let clean = xshell_view::sanitize_terminal_text(line);
     write_now(&format!("\x1b[0m{}\n", input_lines(&clean, size().0)));
     SPACED.store(false, Ordering::Relaxed);
 }
@@ -632,17 +660,20 @@ pub(crate) fn unpin_recap() {
     if rows < 8 {
         return;
     }
+    // On a line of its own with a blank row above it, wrapped like the
+    // rest of the thread.
     let lead = if AT_LINE_START.swap(true, Ordering::Relaxed) {
-        "\r\x1b[K"
+        "\r\x1b[K\n"
     } else {
-        "\n"
+        "\n\n"
     };
-    {
+    if recap_is_new(&title, &summary) {
         let _drawing = DRAWING.lock();
-        write_now(&format!(
-            "{lead}{}\x1b[K\n",
-            recap_line(&title, &summary, columns)
-        ));
+        let body: String = recap_lines(&title, &summary, columns)
+            .iter()
+            .map(|line| format!("{line}\x1b[K\n"))
+            .collect();
+        write_now(&format!("{lead}{body}"));
     }
     // Over the live input line it had a row of its own, which goes.
     if bar_rows() != before {
@@ -686,6 +717,72 @@ pub(crate) fn recap_line(title: &str, summary: &str, columns: usize) -> String {
     )
 }
 
+/// A recap as the transcript shows it: wrapped like the rest of the
+/// thread. A grey bar in the margin of every row, "Recap: " and the title
+/// in bold, then the sentence, all grey; rows break at spaces.
+pub(crate) fn recap_lines(title: &str, summary: &str, columns: usize) -> Vec<String> {
+    let room = columns.saturating_sub(MARGIN.len() + RIGHT_PAD).max(20);
+    let head = format!("Recap: {title}.");
+    let bold_words = head.split_whitespace().count();
+    let words: Vec<&str> = head
+        .split_whitespace()
+        .chain(summary.split_whitespace())
+        .collect();
+    let mut rows: Vec<Vec<(usize, &str)>> = vec![Vec::new()];
+    let mut width = 0;
+    for (index, word) in words.iter().enumerate() {
+        let length = word.chars().count();
+        if width > 0 && width + 1 + length > room {
+            rows.push(Vec::new());
+            width = 0;
+        }
+        width += if width > 0 { 1 } else { 0 } + length;
+        if let Some(row) = rows.last_mut() {
+            row.push((index, word));
+        }
+    }
+    let styled = styled();
+    rows.into_iter()
+        .map(|row| {
+            let mut line = if styled {
+                format!("{}▌{RESET} ", fg(110, 106, 101, 243))
+            } else {
+                MARGIN.to_owned()
+            };
+            for (position, (index, word)) in row.iter().enumerate() {
+                if position > 0 {
+                    line.push(' ');
+                }
+                if !styled {
+                    line.push_str(word);
+                } else if *index < bold_words {
+                    line.push_str(&format!("\x1b[1m{}{word}{RESET}", grey()));
+                } else {
+                    line.push_str(&format!("{}{word}{RESET}", grey()));
+                }
+            }
+            line
+        })
+        .collect()
+}
+
+/// The recap last put in the transcript, so the same one is not shown twice
+/// (a turn's pinned recap, then the idle one after it, can say the same).
+static LAST_RECAP: Mutex<String> = Mutex::new(String::new());
+
+/// Whether `title` and `summary` are new to the transcript; remembers them.
+fn recap_is_new(title: &str, summary: &str) -> bool {
+    let text = format!("{title}\n{summary}");
+    LAST_RECAP.lock().is_ok_and(|mut last| {
+        if *last == text {
+            false
+        } else {
+            *last = text;
+            true
+        }
+    })
+}
+
 /// Put the recap row above the line being typed, leaving that line and
 /// the cursor as they are. The scroll region moves up two rows (index at
 /// its foot, which every terminal does), the input line with it; then two
@@ -694,13 +791,24 @@ pub(crate) fn recap_line(title: &str, summary: &str, columns: usize) -> String {
 /// terminals restore a saved cursor only once.
 fn show_recap(title: &str, summary: &str) {
     let (columns, rows) = size();
-    if rows < 8 {
+    if rows < 8 || !recap_is_new(title, summary) {
         return;
     }
-    let line = recap_line(title, summary, columns);
+    let lines = recap_lines(title, summary, columns);
+    // A blank row above the recap, its rows, and a blank row under it.
+    let open = lines.len() + 2;
     let foot = rows - bar_rows();
+    if open + 1 >= foot {
+        return;
+    }
+    let body: String = lines
+        .iter()
+        .map(|line| format!("{line}\x1b[K"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
     write_now(&format!(
-        "\x1b[?25l\x1b7\x1b[{foot};1H\x1bD\x1bD\x1b8\x1b7\x1b[2A\r\x1b[2L{line}\x1b[K\x1b8{}",
+        "\x1b[?25l\x1b7\x1b[{foot};1H{}\x1b8\x1b7\x1b[{open}A\r\x1b[{open}L\x1b[1B{body}\x1b8{}",
+        "\x1bD".repeat(open),
         cursor_back()
     ));
 }
@@ -726,7 +834,7 @@ pub(crate) fn inset() -> xshell_pty::Inset {
 /// each line set in like the transcript; plain outside the chat screen.
 pub(crate) fn say(text: &str) {
     if active() {
-        write_now(&set_in(text));
+        emit(&set_in(text), false);
     } else {
         std::println!("{text}");
     }
@@ -735,12 +843,86 @@ pub(crate) fn say(text: &str) {
 /// As [`say`], for errors and warnings: standard error.
 pub(crate) fn say_err(text: &str) {
     if active() {
-        let mut err = std::io::stderr().lock();
-        let _ = err.write_all(set_in(text).as_bytes());
-        let _ = err.flush();
+        emit(&set_in(text), true);
     } else {
         std::eprintln!("{text}");
     }
+}
+
+/// Write `text` from xshell itself (every `print!`, `println!`, `eprint!`
+/// and `eprintln!` in this crate comes here) keeping the chat's left
+/// margin, whatever wrote it. The writer knows, across all its callers,
+/// whether the cursor is at the start of a line; there, the margin goes in
+/// before the first visible character, after any colour codes, unless the
+/// line is already set in by at least the margin or moves the cursor
+/// itself (a carriage return). Outside the chat screen, text goes as it is.
+pub(crate) fn emit(text: &str, to_err: bool) {
+    if !active() {
+        if to_err {
+            std::eprint!("{text}");
+        } else {
+            std::print!("{text}");
+            let _ = std::io::stdout().flush();
+        }
+        return;
+    }
+    let text = after_input(text);
+    let mut at_start = AT_LINE_START.load(Ordering::Relaxed);
+    let out = margined(&text, &mut at_start);
+    AT_LINE_START.store(at_start, Ordering::Relaxed);
+    if to_err {
+        let mut err = std::io::stderr().lock();
+        let _ = err.write_all(out.as_bytes());
+        let _ = err.flush();
+    } else {
+        write_now(&out);
+    }
+}
+
+/// `text` with the margin put in at each line start; `at_start` says
+/// whether the cursor starts at one, and is left saying whether it ends
+/// at one.
+fn margined(text: &str, at_start: &mut bool) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (line, newline) = match rest.find('\n') {
+            Some(at) => (&rest[..at], true),
+            None => (rest, false),
+        };
+        rest = if newline { &rest[line.len() + 1..] } else { "" };
+        if *at_start && !line.is_empty() && !line.starts_with('\r') {
+            // Past any colour codes to the first thing shown.
+            let mut lead = 0;
+            let bytes = line.as_bytes();
+            while bytes.get(lead) == Some(&0x1b) && bytes.get(lead + 1) == Some(&b'[') {
+                match bytes[lead + 2..]
+                    .iter()
+                    .position(|b| (0x40..=0x7e).contains(b))
+                {
+                    Some(end) => lead += 2 + end + 1,
+                    None => break,
+                }
+            }
+            let spaces = line[lead..].len() - line[lead..].trim_start_matches(' ').len();
+            let shows = !line[lead..].is_empty();
+            out.push_str(&line[..lead]);
+            if shows && spaces < MARGIN.len() {
+                out.push_str(&MARGIN[spaces..]);
+            }
+            out.push_str(&line[lead..]);
+        } else {
+            out.push_str(line);
+        }
+        let visible = line.chars().any(|ch| !ch.is_control() && ch != '\x1b');
+        if newline {
+            out.push('\n');
+            *at_start = true;
+        } else if visible {
+            *at_start = false;
+        }
+    }
+    out
 }
 
 /// `text` with each line moved in past the margin, and a line too long for
@@ -930,10 +1112,11 @@ fn bars_body(columns: usize, rows: usize) -> String {
     // During a turn the pinned recap is drawn with the input rows, above
     // the input line, and both blank rows stay blank.
     let live = LIVE.lock().ok().and_then(|live| live.clone());
-    let pinned = if live.is_some() {
-        String::new()
-    } else {
-        pinned
+    let pinned = match &live {
+        // After one Esc this row says what a second does.
+        Some(view) if view.esc_armed => esc_hint(),
+        Some(_) => String::new(),
+        None => pinned,
     };
     let mut out = format!(
         "\x1b[{};1H\x1b[2K{pinned}\x1b[{};1H\x1b[2K\x1b[{};1H{}\x1b[K\x1b[{};1H\x1b[2K{}",
@@ -985,18 +1168,48 @@ pub(crate) fn before_prompt(first: bool) {
 /// Show the input just entered as a white `›` line, as the design draws
 /// earlier inputs: the shell's `$` in gold.
 pub(crate) fn echo_input(line: &str, prompt: &str) {
-    if !active() || line.contains('\n') || line.is_empty() {
+    if !active() || line.is_empty() {
         return;
     }
     let (columns, _) = size();
-    let width = prompt.chars().count() + line.chars().count();
-    let rows = width.div_ceil(columns.max(1)).max(1);
+    // The rows the line editor used: the prompt and the first paragraph,
+    // then each further paragraph on rows of its own.
+    let rows: usize = line
+        .split('\n')
+        .enumerate()
+        .map(|(index, paragraph)| {
+            let width = paragraph.chars().count()
+                + if index == 0 {
+                    prompt.chars().count()
+                } else {
+                    0
+                };
+            width.div_ceil(columns.max(1)).max(1)
+        })
+        .sum();
     write_now(&format!(
         "\x1b[0m\x1b[{rows}F{}\n",
         input_lines(line, columns)
     ));
     // A blank line under the input, as above it.
     SPACED.store(false, Ordering::Relaxed);
+    AFTER_INPUT.store(true, Ordering::Relaxed);
+}
+
+/// An input was just echoed: whatever is printed next (a reply, a tool
+/// call, a subagent, a note) starts after exactly one blank line.
+static AFTER_INPUT: AtomicBool = AtomicBool::new(false);
+
+/// `text` as the first output after an input: exactly one blank line
+/// before it. Unchanged once something has been printed after the input.
+fn after_input(text: &str) -> std::borrow::Cow<'_, str> {
+    if !AFTER_INPUT.load(Ordering::Relaxed) || !text.chars().any(|ch| !ch.is_whitespace()) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    AFTER_INPUT.store(false, Ordering::Relaxed);
+    // The cursor is at the start of the row under the input.
+    let body = text.trim_start_matches(['\n', '\r']);
+    std::borrow::Cow::Owned(format!("\n{body}"))
 }
 
 /// An entered input as the transcript shows it: a white bar in the
@@ -1012,18 +1225,27 @@ fn input_lines(line: &str, columns: usize) -> String {
     let room = columns
         .saturating_sub(MARGIN.len() + marker_width + RIGHT_PAD)
         .max(10);
-    let chars: Vec<char> = text.chars().collect();
     let mut rows = Vec::new();
-    for (index, chunk) in chars.chunks(room).enumerate() {
-        let chunk: String = chunk.iter().collect();
-        let lead = if index == 0 {
-            marker.clone()
+    // Each paragraph (Shift+Enter) starts a row of its own; the bar runs
+    // down every row of the message.
+    for paragraph in text.split('\n') {
+        let chars: Vec<char> = paragraph.chars().collect();
+        let chunks: Vec<&[char]> = if chars.is_empty() {
+            vec![&[]]
         } else {
-            " ".repeat(marker_width)
+            chars.chunks(room).collect()
         };
-        // Not bold: many terminals draw bold in a brighter colour instead of
-        // the theme's own.
-        rows.push(format!("{bar}{lead}{chunk}{RESET}\x1b[K"));
+        for chunk in chunks {
+            let chunk: String = chunk.iter().collect();
+            let lead = if rows.is_empty() {
+                marker.clone()
+            } else {
+                " ".repeat(marker_width)
+            };
+            // Not bold: many terminals draw bold in a brighter colour
+            // instead of the theme's own.
+            rows.push(format!("{bar}{lead}{chunk}{RESET}\x1b[K"));
+        }
     }
     if rows.is_empty() {
         rows.push(format!("{bar}{marker}\x1b[K"));
@@ -1946,8 +2168,40 @@ fn blend_cells(seconds: f32, toward: f32) -> String {
 }
 
 fn to_rgb(colour: [f32; 3]) -> (u8, u8, u8) {
+    let colour = over_background(colour);
     let to = |channel: f32| channel.round().clamp(0.0, 255.0) as u8;
     (to(colour[0]), to(colour[1]), to(colour[2]))
+}
+
+/// The terminal's own background, when the welcome screen learnt it (OSC 11)
+/// and xshell is not painting its own.
+static TERMINAL_BACKGROUND: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+
+/// Remember the terminal's background, so the animations fade into it.
+pub(crate) fn set_terminal_background(colour: [u8; 3]) {
+    if let Ok(mut background) = TERMINAL_BACKGROUND.lock() {
+        *background = Some(colour.map(f32::from));
+    }
+}
+
+/// A pixel of the animations, made to look see-through over the terminal's
+/// own background. They are drawn as if on black, darker meaning fainter;
+/// here a pixel takes on the background as much as it is dark, so a faint
+/// one fades into a warm or light theme instead of showing as a dark
+/// square, and a bright one stays as it is. Unchanged when the background
+/// is not known.
+pub(crate) fn over_background(colour: [f32; 3]) -> [f32; 3] {
+    match TERMINAL_BACKGROUND.lock().ok().and_then(|bg| *bg) {
+        Some(background) => blend_over(colour, background),
+        None => colour,
+    }
+}
+
+/// `colour`, drawn as if on black, over `background`: as much of the
+/// background shows through as the colour is dark.
+fn blend_over(colour: [f32; 3], background: [f32; 3]) -> [f32; 3] {
+    let strength = (colour.iter().copied().fold(0.0, f32::max) / 255.0).clamp(0.0, 1.0);
+    [0, 1, 2].map(|at| (colour[at] + background[at] * (1.0 - strength)).min(255.0))
 }
 
 /// One cell of two half-block pixels, dimmed by `fade`.
@@ -2276,7 +2530,10 @@ fn visible_width(text: &str) -> usize {
 /// first, so a `^C` the terminal echoed there goes.
 pub(crate) fn notice(text: &str) {
     if active() {
-        write_now(&format!("\r\x1b[K{TOOL_INDENT}{}{text}{RESET}\n", grey()));
+        write_now(&after_input(&format!(
+            "\r\x1b[K{TOOL_INDENT}{}{text}{RESET}\n",
+            grey()
+        )));
     } else {
         std::eprintln!("\r\nxshell: {text}");
     }
@@ -2357,7 +2614,10 @@ pub(crate) fn ask(question: &str, hint: &str) -> Option<String> {
 /// A turn ended in an error (a cancelled turn included).
 pub(crate) fn agent_error(text: &str) {
     if active() {
-        write_now(&format!("{TOOL_INDENT}{}{text}{RESET}\n", grey()));
+        write_now(&after_input(&format!(
+            "{TOOL_INDENT}{}{text}{RESET}\n",
+            grey()
+        )));
     } else {
         std::eprintln!("xshell agent error: {text}");
     }
@@ -2422,7 +2682,10 @@ impl Write for Out {
             .lock()
             .map(|mut pending| std::mem::take(&mut *pending))
             .unwrap_or_default();
-        input.extend_from_slice(buffer);
+        match std::str::from_utf8(buffer) {
+            Ok(text) => input.extend_from_slice(after_input(text).as_bytes()),
+            Err(_) => input.extend_from_slice(buffer),
+        }
         let mut at_line_start = AT_LINE_START.load(Ordering::Relaxed);
         let (out, pending) = shape_reply(&input, &mut at_line_start);
         AT_LINE_START.store(at_line_start, Ordering::Relaxed);
@@ -2592,6 +2855,45 @@ mod tests {
             "{line}"
         );
         assert!(line.ends_with('…'), "{line}");
+    }
+
+    #[test]
+    fn faint_pixels_take_on_the_terminal_background() {
+        let warm = [58.0, 46.0, 38.0];
+        // Black is the background itself; a bright pixel stays bright.
+        assert_eq!(blend_over([0.0; 3], warm), warm);
+        assert_eq!(blend_over([255.0, 175.0, 0.0], warm), [255.0, 175.0, 0.0]);
+        // A faint one is lifted toward the background, not left dark.
+        let faint = blend_over([30.0, 10.0, 5.0], warm);
+        assert!(
+            faint.iter().zip(warm).all(|(f, w)| *f >= w * 0.8),
+            "{faint:?}"
+        );
+    }
+
+    #[test]
+    fn every_print_keeps_the_margin_across_calls() {
+        let mut at_start = true;
+        // A tag printed on its own, then the rest of its line.
+        let first = margined("[delegate-3]", &mut at_start);
+        let second = margined(" tool result:\n", &mut at_start);
+        assert_eq!(format!("{first}{second}"), "  [delegate-3] tool result:\n");
+        // Colour codes first: the margin goes before what is shown.
+        assert_eq!(
+            margined("\x1b[1mbold\x1b[0m\n", &mut at_start),
+            "\x1b[1m  bold\x1b[0m\n"
+        );
+        // Already set in, or moving the cursor itself: left alone.
+        assert_eq!(margined("   indented\n", &mut at_start), "   indented\n");
+        assert_eq!(
+            margined("\r\x1b[Kredraw\n", &mut at_start),
+            "\r\x1b[Kredraw\n"
+        );
+        // One space short of the margin gets the rest of it.
+        assert_eq!(margined(" x\n", &mut at_start), "  x\n");
+        // Mid-line text is not touched.
+        margined("abc", &mut at_start);
+        assert_eq!(margined("def\n", &mut at_start), "def\n");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 // xshell's own output keeps the chat screen's left margin: every
-// `println!` and `eprintln!` in this crate goes through `chat::say`, which
-// sets each line in while the chat screen is drawn and prints as usual
+// `print!`, `println!`, `eprint!` and `eprintln!` in this crate goes through
+// `chat::emit`, which knows whether the cursor is at a line start and puts
+// the margin in there while the chat screen is drawn, and prints as usual
 // otherwise. Defined before the modules so it covers all of them.
 macro_rules! println {
     () => {
@@ -8,6 +9,18 @@ macro_rules! println {
     };
     ($($arg:tt)*) => {
         $crate::chat::say(&format!($($arg)*))
+    };
+}
+
+macro_rules! print {
+    ($($arg:tt)*) => {
+        $crate::chat::emit(&format!($($arg)*), false)
+    };
+}
+
+macro_rules! eprint {
+    ($($arg:tt)*) => {
+        $crate::chat::emit(&format!($($arg)*), true)
     };
 }
 

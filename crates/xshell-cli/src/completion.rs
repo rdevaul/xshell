@@ -544,6 +544,19 @@ pub(crate) fn bind_quit_key(
         rustyline::KeyEvent::ctrl('D'),
         rustyline::EventHandler::Conditional(Box::new(QuitKey)),
     );
+    // A new paragraph in the message: Shift+Enter in a terminal that sends
+    // it as Esc then Enter (Ghostty: `keybind = shift+enter=text:\x1b\r`),
+    // or Alt/Option+Enter. Enter alone sends.
+    for key in [
+        rustyline::KeyEvent(rustyline::KeyCode::Enter, rustyline::Modifiers::ALT),
+        rustyline::KeyEvent::alt('\r'),
+        rustyline::KeyEvent::alt('\n'),
+    ] {
+        editor.bind_sequence(
+            key,
+            rustyline::EventHandler::Simple(rustyline::Cmd::Newline),
+        );
+    }
 }
 
 #[cfg(test)]
