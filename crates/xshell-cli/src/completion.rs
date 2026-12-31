@@ -150,7 +150,7 @@ impl Hinter for XshellHelper {
 }
 impl Highlighter for XshellHelper {
     fn highlight<'l>(&self, line: &'l str, pos: usize) -> std::borrow::Cow<'l, str> {
-        crate::chat::input_drawn(line, pos);
+        crate::resize::typed(line, pos);
         crate::chat::highlight_input(line)
             .map_or(std::borrow::Cow::Borrowed(line), std::borrow::Cow::Owned)
     }
@@ -168,8 +168,12 @@ impl Highlighter for XshellHelper {
         default: bool,
     ) -> std::borrow::Cow<'b, str> {
         let _ = default;
-        crate::chat::highlight_prompt(prompt)
-            .map_or(std::borrow::Cow::Borrowed(prompt), std::borrow::Cow::Owned)
+        let lead = crate::resize::prompted(prompt);
+        match crate::chat::highlight_prompt(prompt) {
+            Some(painted) => std::borrow::Cow::Owned(lead + &painted),
+            None if lead.is_empty() => std::borrow::Cow::Borrowed(prompt),
+            None => std::borrow::Cow::Owned(lead + prompt),
+        }
     }
 }
 impl Validator for XshellHelper {}

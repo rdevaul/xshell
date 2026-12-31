@@ -74,12 +74,24 @@ tool approvals, interactive processes and sessions are as before. The code is
 - `//status` reports everything the old start-up block printed (configuration,
   session service, approval mode, audit).
 
-When the window is resized, once the size settles the screen is pushed into
-the scrollback (nothing is lost) and the bar, scroll region and the line being
-typed are drawn again for the new size. The bar is also drawn again before
-every prompt, so a full-screen program run through the PTY (`vim`, `less`,
-`top`) that resets the scroll region leaves the frame whole by the next
-prompt.
+**When the window is resized** the terminal wraps what is on the screen anew,
+bars included, so no row is where it was. Nothing is drawn while the size
+keeps changing (a drag, or font zoom). Once it has held for 60 ms (280 ms
+under tmux and screen, which report a new size four times a second at most)
+the bottom rows, the scroll region and the line being typed or the open list
+are drawn again, once, for the new size. A reply that is streaming waits
+until then, five seconds at most. The transcript stays as the terminal
+wrapped it, and nothing in it is lost.
+
+The line editor (rustyline) would draw its line at once, counting rows for
+the old width, which leaves a copy of the line behind. So xshell takes the
+window signal from it and passes it on when the screen is ready
+(`resize.rs`). A window with too few rows for the bars (fewer than eight)
+gives the transcript the whole screen until it is taller.
+
+The bottom rows are also drawn again before every prompt, so a full-screen
+program run through the PTY (`vim`, `less`, `top`) that resets the scroll
+region leaves the frame whole by the next prompt.
 
 **Shell commands** (`$ls`) run with their output set in by the margins: the
 command is told the terminal is four columns narrower, each line and carriage

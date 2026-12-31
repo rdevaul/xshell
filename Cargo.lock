@@ -2127,6 +2127,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "unicode-width",
  "uuid",
  "xshell-adapters",
  "xshell-audit",

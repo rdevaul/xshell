@@ -142,7 +142,7 @@ static AWAIT_END: Mutex<Option<Instant>> = Mutex::new(None);
 /// What puts the cursor back after a redraw: shown where typing goes (the
 /// prompt, an approval, a question), left hidden through a turn or a
 /// picker.
-fn cursor_back() -> &'static str {
+pub(crate) fn cursor_back() -> &'static str {
     let typing = !CURSOR_HIDDEN.load(Ordering::Relaxed)
         && (!WORKING.load(Ordering::Relaxed)
             || AWAITING.load(Ordering::Relaxed)
@@ -255,63 +255,47 @@ pub(crate) fn enter(session: &str, cwd: &str, model: &str, window: Option<usize>
     out.push_str(STEADY_CURSOR);
     out.push_str(&frame_text());
     write_now(&out);
-    watch_size();
+    crate::resize::watch();
     crate::glow::start();
     FrameGuard
 }
 
-/// Redraw the frame when the window changes size. The terminal reflows
-/// what is on screen, bars included, so once the size has settled (font
-/// zoom sends several sizes in a row) the bars and scroll region are drawn
-/// again for the new size; the line editor redraws the line being typed on
-/// its own.
-fn watch_size() {
-    std::thread::spawn(|| {
-        let mut drawn = size();
-        while active() {
-            std::thread::sleep(Duration::from_millis(120));
-            let now = size();
-            if now == drawn {
-                continue;
-            }
-            // Wait for the drag to settle.
-            std::thread::sleep(Duration::from_millis(180));
-            if size() != now || !active() {
-                continue;
-            }
-            redraw_after_resize(now.0, now.1);
-            drawn = now;
-        }
-    });
+/// Whether another screen is up in the chat's place.
+pub(crate) fn away() -> bool {
+    AWAY.load(Ordering::Relaxed)
 }
 
-/// After a resize (a drag, or font zoom with cmd +/-) the terminal has
-/// reflowed the screen, and nobody can say where the old bars ended up:
-/// wrapped onto more rows, pushed up, or left behind. They are always below
-/// the cursor, though, since the transcript and the line being typed sit
-/// above them. So: make room for the bars under the cursor (index down five
-/// rows, which scrolls only when it must, then back up), clear everything
-/// below the cursor, and draw the scroll region and the bars for the new
-/// size. The transcript above stays where the terminal put it, and the
-/// cursor goes back where it was.
-fn redraw_after_resize(columns: usize, rows: usize) {
-    if rows < 8 {
-        return;
+/// Held while the bottom rows are drawn or moved.
+pub(crate) fn drawing() -> &'static Mutex<()> {
+    &DRAWING
+}
+
+/// Whether a window of `rows` rows has room for the bottom rows. In a lower
+/// one the transcript has the whole screen.
+pub(crate) fn has_room(rows: usize) -> bool {
+    rows >= 8.max(3 + bar_rows())
+}
+
+/// How many rows the transcript has.
+pub(crate) fn transcript_rows() -> usize {
+    let (_, rows) = size();
+    if active() && has_room(rows) {
+        rows - bar_rows()
+    } else {
+        rows
     }
+}
+
+/// The transcript has come down over the rows a list left blank.
+pub(crate) fn forget_blank_rows() {
     if let Ok(mut slack) = SLACK.lock() {
         slack.rows = 0;
     }
-    // The terminal has one saved-cursor slot: each save is restored before
-    // the next.
-    let mut out = String::from("\x1b[?25l\x1b[0m\x1b7\x1b[r\x1b8");
-    let bar_rows = bar_rows();
-    out.push_str(&"\x1bD".repeat(bar_rows));
-    out.push_str(&format!("\x1b[{bar_rows}A\x1b7\x1b[1E\x1b[J"));
-    out.push_str(&format!("\x1b[1;{}r", rows - bar_rows));
-    out.push_str(&bars_body(columns, rows));
-    out.push_str("\x1b8");
-    out.push_str(cursor_back());
-    write_now(&out);
+}
+
+/// The bottom rows were drawn from outside: the next model bar is sent
+/// whatever it says.
+pub(crate) fn forget_last_bar() {
     if let Ok(mut last) = LAST_BAR.lock() {
         last.clear();
     }
@@ -419,7 +403,7 @@ pub(crate) fn live_show(view: LiveView) {
     }
     let after = bar_rows();
     if after != before {
-        relayout(before);
+        relayout();
         // The rows given back are blank until the transcript reaches them.
         if let Ok(mut slack) = SLACK.lock()
             && after < before
@@ -433,15 +417,16 @@ pub(crate) fn live_show(view: LiveView) {
 
 /// The turn ended: the input rows go, and the transcript has its rows back.
 pub(crate) fn live_hide() {
-    let before = bar_rows();
     let rows = live_rows();
     if let Ok(mut live) = LIVE.lock()
         && live.take().is_some_and(|live| live.selector.is_some())
     {
         crate::glow::turn(crate::glow::Tone::Model);
     }
-    relayout(before);
-    close_gap(rows.saturating_sub(1));
+    // Drawn for a new size instead, the transcript is down already.
+    if relayout() {
+        close_gap(rows.saturating_sub(1));
+    }
 }
 
 /// Rows under the transcript known to be blank: a list was open there, and
@@ -501,7 +486,7 @@ impl Slack {
 /// Write to the transcript during a turn.
 fn write_transcript(text: &str) {
     // Held for both, so a list opening meanwhile sees the rows left.
-    let mut out = std::io::stdout().lock();
+    let mut out = crate::resize::transcript();
     if let Ok(mut slack) = SLACK.lock() {
         slack.spend(text, size().0);
     }
@@ -513,6 +498,7 @@ fn write_transcript(text: &str) {
 /// list left under it, and `more` it had until now, so the prompt comes
 /// right under the reply.
 pub(crate) fn close_gap(more: usize) {
+    crate::resize::refit();
     let _drawing = DRAWING.lock();
     let mut out = std::io::stdout().lock();
     let rows = SLACK
@@ -531,7 +517,7 @@ pub(crate) fn close_gap(more: usize) {
 fn live_mark() -> Option<(usize, usize)> {
     let view = LIVE.lock().ok().and_then(|live| live.clone())?;
     let (columns, rows) = size();
-    if rows < 8 {
+    if !has_room(rows) {
         return None;
     }
     let foot = rows - extra_rows() - 5;
@@ -548,6 +534,9 @@ static LIVE_GLOW: Mutex<String> = Mutex::new(String::new());
 /// Give the input rows' `›` the glow's colour now, while a turn runs.
 pub(crate) fn recolour_live() {
     let _drawing = DRAWING.lock();
+    if !crate::resize::fits() {
+        return;
+    }
     let Some((row, column)) = live_mark() else {
         return;
     };
@@ -565,17 +554,17 @@ pub(crate) fn recolour_live() {
 
 /// Draw the input rows in place.
 fn redraw_live() {
-    let (columns, rows) = size();
-    if rows < 8 {
-        return;
-    }
     let Some(view) = LIVE.lock().ok().and_then(|live| live.clone()) else {
         return;
     };
     let _drawing = DRAWING.lock();
+    let (columns, rows) = size();
+    if !has_room(rows) || !crate::resize::fits() {
+        return;
+    }
     let base = rows - extra_rows();
     write_now(&format!(
-        "\x1b[?25l\x1b7{}\x1b8{}",
+        "\x1b[?25l\x1b7{CUT_ROWS}{}{WRAP_ROWS}\x1b8{}",
         live_body(&view, columns, base),
         cursor_back()
     ));
@@ -758,6 +747,7 @@ pub(crate) fn show_input(line: &str) {
         return;
     }
     let clean = xshell_view::sanitize_terminal_text(line);
+    crate::resize::refit();
     write_now(&format!("\x1b[0m{}\n", input_lines(&clean, size().0)));
     SPACED.store(false, Ordering::Relaxed);
 }
@@ -838,14 +828,17 @@ fn pin_recap(title: &str, summary: &str) {
     }
     // Over the live input line it takes a row of its own.
     if bar_rows() != before {
-        relayout(before);
+        relayout();
         return;
     }
     let (columns, rows) = size();
-    if rows < 8 {
+    if !has_room(rows) {
         return;
     }
     let _drawing = DRAWING.lock();
+    if !crate::resize::fits() {
+        return;
+    }
     write_now(&format!(
         "\x1b[?25l{}{}",
         bars_text(columns, rows),
@@ -862,9 +855,6 @@ pub(crate) fn unpin_recap() {
         return;
     };
     let (columns, rows) = size();
-    if rows < 8 {
-        return;
-    }
     // On a line of its own with a blank row above it, wrapped like the
     // rest of the thread.
     let lead = if AT_LINE_START.swap(true, Ordering::Relaxed) {
@@ -873,7 +863,6 @@ pub(crate) fn unpin_recap() {
         "\n\n"
     };
     if recap_is_new(&title, &summary) {
-        let _drawing = DRAWING.lock();
         let body: String = recap_lines(&title, &summary, columns)
             .iter()
             .map(|line| format!("{line}\x1b[K\n"))
@@ -882,10 +871,13 @@ pub(crate) fn unpin_recap() {
     }
     // Over the live input line it had a row of its own, which goes.
     if bar_rows() != before {
-        relayout(before);
+        relayout();
         return;
     }
     let _drawing = DRAWING.lock();
+    if !has_room(rows) || !crate::resize::fits() {
+        return;
+    }
     write_now(&format!(
         "\x1b[?25l{}{}",
         bars_text(columns, rows),
@@ -995,15 +987,18 @@ fn recap_is_new(title: &str, summary: &str) -> bool {
 /// the first. The cursor is saved again before each restore, since some
 /// terminals restore a saved cursor only once.
 fn show_recap(title: &str, summary: &str) {
+    crate::resize::refit();
     let (columns, rows) = size();
-    if rows < 8 || !recap_is_new(title, summary) {
+    if !has_room(rows) || !recap_is_new(title, summary) {
         return;
     }
     let lines = recap_lines(title, summary, columns);
     // A blank row above the recap, its rows, and a blank row under it.
     let open = lines.len() + 2;
     let foot = rows - bar_rows();
-    if open + 1 >= foot {
+    // A line that takes several rows moves whole.
+    let up = open + crate::resize::typed_above();
+    if up + 1 >= foot {
         return;
     }
     let body: String = lines
@@ -1012,7 +1007,7 @@ fn show_recap(title: &str, summary: &str) {
         .collect::<Vec<_>>()
         .join("\r\n");
     write_now(&format!(
-        "\x1b[?25l\x1b7\x1b[{foot};1H{}\x1b8\x1b7\x1b[{open}A\r\x1b[{open}L\x1b[1B{body}\x1b8{}",
+        "\x1b[?25l\x1b7\x1b[{foot};1H{}\x1b8\x1b7\x1b[{up}A\r\x1b[{open}L\x1b[1B{body}\x1b8{}",
         "\x1bD".repeat(open),
         cursor_back()
     ));
@@ -1076,7 +1071,7 @@ pub(crate) fn emit(text: &str, to_err: bool) {
     let out = margined(&text, &mut at_start);
     AT_LINE_START.store(at_start, Ordering::Relaxed);
     if to_err {
-        let _transcript = std::io::stdout().lock();
+        let _transcript = crate::resize::transcript();
         if let Ok(mut slack) = SLACK.lock() {
             slack.spend(&out, size().0);
         }
@@ -1181,10 +1176,7 @@ fn set_in_width(text: &str, room: usize) -> String {
 
 /// Draw the bars again after a full-screen program has had the terminal.
 pub(crate) fn repaint() {
-    if active() {
-        let (columns, rows) = size();
-        redraw_after_resize(columns, rows);
-    }
+    crate::resize::repaint();
 }
 
 /// Put the terminal back now, before this process is replaced.
@@ -1222,8 +1214,9 @@ pub(crate) fn write_now(text: &str) {
 /// transcript.
 fn frame_text() -> String {
     let (columns, rows) = size();
-    if rows < 8 {
-        return String::new();
+    crate::resize::drawn(columns, rows);
+    if !has_room(rows) {
+        return format!("\x1b[r\x1b[{rows};1H");
     }
     // The transcript region starts at the top row: lines scrolled off a
     // region that starts lower are dropped, not kept in the scrollback.
@@ -1303,9 +1296,15 @@ fn bars_text(columns: usize, rows: usize) -> String {
     format!("\x1b7{}\x1b8", bars_body(columns, rows))
 }
 
+/// Around rows drawn at their places. A row on its way while the window
+/// gets narrower would wrap at the bottom and scroll the screen from under
+/// the saved cursor; so it is cut instead.
+const CUT_ROWS: &str = "\x1b[?7l";
+const WRAP_ROWS: &str = "\x1b[?7h";
+
 /// The bottom rows, drawn at their places; the cursor is left on the
 /// bottom row. `bars_text` saves and restores the cursor around it.
-fn bars_body(columns: usize, rows: usize) -> String {
+pub(crate) fn bars_body(columns: usize, rows: usize) -> String {
     let bars = BARS
         .lock()
         .ok()
@@ -1331,7 +1330,7 @@ fn bars_body(columns: usize, rows: usize) -> String {
         None => pinned,
     };
     let mut out = format!(
-        "\x1b[{};1H\x1b[2K{pinned}\x1b[{};1H\x1b[2K\x1b[{};1H{}\x1b[K\x1b[{};1H\x1b[2K{}",
+        "{CUT_ROWS}\x1b[{};1H\x1b[2K{pinned}\x1b[{};1H\x1b[2K\x1b[{};1H{}\x1b[K\x1b[{};1H\x1b[2K{}",
         base - 4,
         base - 3,
         base - 2,
@@ -1349,6 +1348,7 @@ fn bars_body(columns: usize, rows: usize) -> String {
             clip(line, columns)
         ));
     }
+    out.push_str(WRAP_ROWS);
     out
 }
 
@@ -1363,6 +1363,7 @@ pub(crate) fn before_prompt(first: bool) {
         return;
     }
     AT_LINE_START.store(true, Ordering::Relaxed);
+    crate::resize::refit();
     set_title();
     // The prompt is where typing goes: the cursor shows there.
     let mut out = String::from(RESET);
@@ -1386,6 +1387,7 @@ pub(crate) fn echo_input(line: &str, prompt: &str) {
     if !active() || line.is_empty() {
         return;
     }
+    crate::resize::refit();
     let (columns, _) = size();
     // The rows the line editor used: the prompt and the first paragraph,
     // then each further paragraph on rows of its own.
@@ -1567,16 +1569,18 @@ fn closing() -> bool {
 }
 
 fn redraw_model_bar() {
-    let (columns, rows) = size();
-    if rows < 8 {
-        return;
-    }
     let bars = BARS
         .lock()
         .ok()
         .and_then(|bars| bars.clone())
         .unwrap_or_default();
     let _drawing = DRAWING.lock();
+    let (columns, rows) = size();
+    // After a resize the rows are not where they were: it is all drawn again
+    // in a moment.
+    if !has_room(rows) || !crate::resize::fits() {
+        return;
+    }
     let base = rows - extra_rows();
     let lines = model_rows(&bars, columns);
     let mut line = String::new();
@@ -1602,7 +1606,7 @@ fn redraw_model_bar() {
         // Overwritten in place, then the rest of the row cleared: no flicker.
         // The cursor is hidden while it visits the bar, so a slow link
         // never shows it jumping.
-        "\x1b[?25l\x1b7{line}\x1b8{show}"
+        "\x1b[?25l\x1b7{CUT_ROWS}{line}{WRAP_ROWS}\x1b8{show}"
     ));
     set_title();
 }
@@ -1645,13 +1649,12 @@ pub(crate) fn turn_finished(failed: bool) {
     WORKING.store(false, Ordering::Relaxed);
     unpin_recap();
     // Subagents end with their turn.
-    let before = bar_rows();
     if let Ok(mut subs) = SUBS.lock() {
         let left: u64 = subs.iter().map(Sub::tokens).sum();
         SUB_DONE_TOKENS.fetch_add(left, Ordering::Relaxed);
         subs.clear();
     }
-    relayout(before);
+    relayout();
     // A reply ends with its own blank line.
     SPACED.store(true, Ordering::Relaxed);
     if let Ok(mut stats) = STATS.lock()
@@ -2051,7 +2054,6 @@ pub(crate) fn subagent_started(agent: &str, model: Option<&str>) {
         agent.len() as i32 * 131 + agent.bytes().map(i32::from).sum::<i32>(),
         nanos as i32,
     );
-    let before = bar_rows();
     if let Ok(mut subs) = SUBS.lock() {
         // Its start can be reported twice (the live turn and its backlog).
         if subs.iter().any(|sub| sub.agent == agent) {
@@ -2079,7 +2081,7 @@ pub(crate) fn subagent_started(agent: &str, model: Option<&str>) {
             shown_at,
         });
     }
-    relayout(before);
+    relayout();
 }
 
 /// Something a subagent did: its text and token reports count toward its
@@ -2108,7 +2110,6 @@ pub(crate) fn subagent_event(agent: &str, event: &xshell_execution::ExecutionEve
 
 /// A subagent came back: its row goes, its tokens stay in the session's.
 pub(crate) fn subagent_finished(agent: &str) {
-    let before = bar_rows();
     if let Ok(mut subs) = SUBS.lock() {
         let mut done = 0;
         subs.retain(|sub| {
@@ -2120,24 +2121,33 @@ pub(crate) fn subagent_finished(agent: &str) {
         });
         SUB_DONE_TOKENS.fetch_add(done, Ordering::Relaxed);
     }
-    relayout(before);
+    relayout();
 }
 
 /// The rows under the scroll region changed from `before` rows in all:
 /// move the scroll region's foot and draw the bottom rows again. More rows
 /// first scroll the transcript up out of their way (index at the region's
 /// foot), so nothing written is covered; fewer rows clear the ones that
-/// were bars. The cursor stays with the text it was on.
-fn relayout(before: usize) {
-    let after = bar_rows();
-    if after == before || !active() {
-        return;
+/// were bars. The cursor stays with the text it was on. Returns whether it
+/// did: a new window size has everything drawn again instead.
+fn relayout() -> bool {
+    if !active() {
+        return false;
     }
     let (columns, rows) = size();
-    if rows < 3 + after {
-        return;
+    let after = bar_rows();
+    let drawing = DRAWING.lock();
+    let fit = crate::resize::fit().filter(|fit| (fit.columns, fit.rows) == (columns, rows));
+    let before = fit.map_or(after, |fit| fit.bars);
+    if fit.is_some() && after == before {
+        return false;
     }
-    let _drawing = DRAWING.lock();
+    // One of the two does not fit in the window, or it has a new size.
+    if fit.is_none() || !has_room(rows) || rows < 8.max(3 + before) {
+        drop(drawing);
+        crate::resize::repaint();
+        return false;
+    }
     // Nothing is written to the transcript until this is.
     let _transcript = std::io::stdout().lock();
     let mut out = String::from("\x1b[?25l\x1b[0m");
@@ -2167,9 +2177,9 @@ fn relayout(before: usize) {
     out.push_str("\x1b8");
     out.push_str(cursor_back());
     write_now(&out);
-    if let Ok(mut last) = LAST_BAR.lock() {
-        last.clear();
-    }
+    crate::resize::drawn(columns, rows);
+    forget_last_bar();
+    true
 }
 
 /// A subagent's square: two cells of half blocks, four square pixels, each
@@ -2737,7 +2747,7 @@ fn clip(text: &str, columns: usize) -> String {
 }
 
 /// Columns `text` takes, escape sequences aside.
-fn visible_width(text: &str) -> usize {
+pub(crate) fn visible_width(text: &str) -> usize {
     let mut width = 0;
     let mut chars = text.chars();
     while let Some(ch) = chars.next() {
@@ -2923,11 +2933,12 @@ impl Write for Out {
         if let Ok(mut held) = PENDING.lock() {
             *held = pending;
         }
-        let mut inner = self.inner.lock();
+        let mut inner = crate::resize::transcript();
         if let Ok(mut slack) = SLACK.lock() {
             slack.spend(&String::from_utf8_lossy(&out), size().0);
         }
         inner.write_all(&out)?;
+        inner.flush()?;
         Ok(buffer.len())
     }
 
@@ -3043,14 +3054,17 @@ pub(crate) fn highlight_input(line: &str) -> Option<String> {
     Some(format!("\x1b[1m{}${RESET}{rest}", gold()))
 }
 
-/// Whether the prompt the editor drew last is the framed one, whose `›`
-/// glows (searching the history shows another).
-static FRAMED_PROMPT: AtomicBool = AtomicBool::new(false);
+/// The input line as the editor draws it: `prompt`, then `line`.
+pub(crate) fn painted_input(prompt: &str, line: &str) -> String {
+    let prompt = highlight_prompt(prompt).unwrap_or_else(|| prompt.to_owned());
+    prompt + &highlight_input(line).unwrap_or_else(|| line.to_owned())
+}
 
-/// The editor draws the line being typed, after its prompt: say where that
-/// leaves the `›`, so it can glow while the editor waits.
-pub(crate) fn input_drawn(line: &str, pos: usize) {
-    if active() && FRAMED_PROMPT.load(Ordering::Relaxed) {
+/// The line being typed is drawn after `prompt`: say where that leaves the
+/// `›`, so it can glow while the editor waits. Searching the history shows
+/// another prompt, without one.
+pub(crate) fn input_drawn(prompt: &str, line: &str, pos: usize) {
+    if active() && styled() && prompt.starts_with(PROMPT) {
         crate::glow::mark_line(PROMPT.chars().count(), MARGIN.len(), line, pos);
     } else {
         crate::glow::unmark();
@@ -3063,9 +3077,7 @@ pub(crate) fn highlight_prompt(prompt: &str) -> Option<String> {
     if !styled() {
         return None;
     }
-    let framed = prompt.strip_prefix(PROMPT);
-    FRAMED_PROMPT.store(framed.is_some(), Ordering::Relaxed);
-    let rest = framed?;
+    let rest = prompt.strip_prefix(PROMPT)?;
     // The white bar that marks inputs shows while typing too, so nothing
     // moves when the input is entered.
     Some(format!(

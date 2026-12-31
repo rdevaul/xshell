@@ -50,6 +50,7 @@ mod live;
 mod model;
 mod picker;
 mod pty_ui;
+mod resize;
 mod session;
 mod sessions_ui;
 mod skills;
@@ -530,6 +531,7 @@ async fn run() -> Result<()> {
             editor.readline(&prompt)
         };
         glow::unmark();
+        resize::entered();
         let line = match read {
             Ok(line) => {
                 if !sent_for_the_person {

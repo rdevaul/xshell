@@ -9,6 +9,7 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const RELAY_BUFFER_BYTES: usize = 16 * 1024;
@@ -760,6 +761,14 @@ impl Inset {
     }
 }
 
+static ALTERNATE: AtomicBool = AtomicBool::new(false);
+
+/// Whether a command run with its output set in has the alternate screen
+/// now: an editor, a pager.
+pub fn alternate_screen() -> bool {
+    ALTERNATE.load(Ordering::Relaxed)
+}
+
 /// Output set in by an [`Inset`] outside the alternate screen: the cursor
 /// moves `left` columns in at the start and after every carriage return,
 /// and escape sequences pass through whole. Tracks the alternate screen
@@ -871,7 +880,19 @@ impl<W: Write> InsetOutput<W> {
         }
         self.inner.write_all(&out)?;
         self.inner.flush()?;
+        if was != self.alternate {
+            ALTERNATE.store(self.alternate, Ordering::Relaxed);
+        }
         Ok(was != self.alternate)
+    }
+}
+
+impl<W: Write> Drop for InsetOutput<W> {
+    /// The command is gone, whether or not it gave the screen back.
+    fn drop(&mut self) {
+        if self.alternate {
+            ALTERNATE.store(false, Ordering::Relaxed);
+        }
     }
 }
 

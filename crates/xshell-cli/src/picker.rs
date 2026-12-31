@@ -5,6 +5,7 @@
 
 use std::io::{IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
+use std::sync::Mutex;
 
 /// One row: what it is, a short state, and a grey note after it whose
 /// first part (`bold`) stands out.
@@ -99,11 +100,6 @@ pub(crate) fn boxed(
     (lines, at)
 }
 
-/// The rows to draw for `items` with `chosen` picked.
-fn rows(title: &str, hint: &str, items: &[Item], chosen: usize) -> Vec<String> {
-    rows_in(title, hint, items, chosen, crate::chat::columns())
-}
-
 /// `text` in rows of at most `room` characters, broken at spaces (a word
 /// longer than a row is cut into pieces).
 fn wrap(text: &str, room: usize) -> Vec<String> {
@@ -144,6 +140,7 @@ fn cut(text: &str, room: usize) -> String {
     cut
 }
 
+/// The rows to draw for `items` with `chosen` picked.
 fn rows_in(title: &str, hint: &str, items: &[Item], chosen: usize, columns: usize) -> Vec<String> {
     lay_out(title, hint, items, chosen, columns, WINDOW, true)
 }
@@ -256,6 +253,75 @@ fn lay_out(
     out
 }
 
+/// The list on the screen, to draw it again when the window changes size.
+struct Open {
+    title: String,
+    hint: String,
+    items: Vec<Item>,
+    chosen: usize,
+    /// How wide each of its rows was drawn.
+    widths: Vec<usize>,
+}
+
+static OPEN: Mutex<Option<Open>> = Mutex::new(None);
+
+fn open() -> std::sync::MutexGuard<'static, Option<Open>> {
+    OPEN.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// How many rows lines of these widths take in a window `columns` wide.
+fn height(widths: &[usize], columns: usize) -> usize {
+    let columns = columns.max(1);
+    widths
+        .iter()
+        .map(|width| width.div_ceil(columns).max(1))
+        .sum()
+}
+
+impl Open {
+    /// The list for a window `columns` wide, in at most `room` rows, and
+    /// how many rows its end is under the row with the `›`.
+    fn laid_out(&mut self, columns: usize, room: usize) -> (Vec<String>, usize) {
+        let mut lines = rows_in(&self.title, &self.hint, &self.items, self.chosen, columns);
+        if lines.len() > room {
+            (lines, _) = boxed(
+                &self.title,
+                &self.hint,
+                &self.items,
+                self.chosen,
+                columns,
+                room,
+            );
+        }
+        self.widths = lines
+            .iter()
+            .map(|line| crate::chat::visible_width(line))
+            .collect();
+        let at = lines.iter().position(|line| is_chosen(line)).unwrap_or(0);
+        (lines, height(&self.widths[at..], columns) - 1)
+    }
+}
+
+/// The open list for a new window size, for resize.rs to put in its place.
+pub(crate) fn redrawn(columns: usize, room: usize) -> Option<crate::resize::Block> {
+    let mut open = open();
+    let open = open.as_mut()?;
+    // The cursor is at the end of its last row.
+    let up = height(&open.widths, columns) - 1;
+    let (lines, under) = open.laid_out(columns, room);
+    let rows = height(&open.widths, columns);
+    crate::glow::unmark();
+    crate::glow::mark(under, crate::chat::MARGIN.len());
+    let last = open.widths.last().copied().unwrap_or(0);
+    Some(crate::resize::Block {
+        up,
+        rows,
+        text: lines.join("\r\n"),
+        cursor: (rows - 1, last.min(columns - 1)),
+    })
+}
+
 /// Let the person choose one of `items`, starting on `start`. None when
 /// they close it, or when there is no terminal to ask on.
 pub(crate) fn pick(title: &str, hint: &str, items: &[Item], start: usize) -> Option<usize> {
@@ -293,32 +359,45 @@ fn pick_rows(title: &str, hint: &str, items: &[Item], start: usize) -> Option<us
     crate::chat::waiting(true);
     let mut out = std::io::stdout();
     let mut chosen = start.min(items.len() - 1);
-    let mut drawn = 0;
-    let draw = |out: &mut std::io::Stdout, chosen: usize, drawn: &mut usize| {
-        let lines = rows(title, hint, items, chosen);
+    let draw = |out: &mut std::io::Stdout, chosen: usize| {
+        crate::resize::refit();
+        let _drawing = crate::chat::drawing().lock();
+        let columns = crate::chat::columns();
+        let mut open = open();
+        let first = open.is_none();
+        let open = open.get_or_insert_with(|| Open {
+            title: title.to_owned(),
+            hint: hint.to_owned(),
+            items: items.to_vec(),
+            chosen,
+            widths: Vec::new(),
+        });
+        open.chosen = chosen;
+        let drawn = height(&open.widths, columns);
+        let (lines, under) = open.laid_out(columns, crate::chat::transcript_rows());
         let mut text = String::from("\x1b[?25l");
-        if *drawn > 0 {
-            text.push_str(&format!("\r\x1b[{}A", *drawn - 1));
+        if first {
+            text.push_str("\r\n");
+        } else if drawn > 1 {
+            text.push_str(&format!("\r\x1b[{}A", drawn - 1));
+        } else {
+            text.push('\r');
         }
         text.push_str(&lines.join("\x1b[K\r\n"));
         text.push_str("\x1b[K");
         // Rows a longer list had. The chat's own rows under it stay.
-        let left = drawn.saturating_sub(lines.len());
+        let left = drawn.saturating_sub(height(&open.widths, columns));
         if left > 0 {
             text.push_str(&"\r\n\x1b[K".repeat(left));
             text.push_str(&format!("\x1b[{left}A"));
         }
-        *drawn = lines.len();
         crate::glow::unmark();
         let _ = out.write_all(text.as_bytes());
         let _ = out.flush();
         // The `›` fades from the prompt's red to gold while the list waits.
-        if let Some(row) = lines.iter().position(|line| is_chosen(line)) {
-            crate::glow::mark(lines.len() - 1 - row, crate::chat::MARGIN.len());
-        }
+        crate::glow::mark(under, crate::chat::MARGIN.len());
     };
-    let _ = out.write_all(b"\r\n");
-    draw(&mut out, chosen, &mut drawn);
+    draw(&mut out, chosen);
     let mut buffer = [0u8; 64];
     let answer = loop {
         let Ok(count) = stdin.lock().read(&mut buffer) else {
@@ -343,13 +422,19 @@ fn pick_rows(title: &str, hint: &str, items: &[Item], start: usize) -> Option<us
         if let Some(answer) = done {
             break answer;
         }
-        draw(&mut out, chosen, &mut drawn);
+        draw(&mut out, chosen);
     };
     // Take the list away again, and the terminal back as it was. In the
     // chat the transcript comes down over the rows it had.
+    crate::resize::refit();
     crate::glow::unmark();
+    let drawing = crate::chat::drawing().lock();
+    let drawn = open()
+        .take()
+        .map_or(0, |open| height(&open.widths, crate::chat::columns()));
     let _ = out.write_all(format!("\r{}\x1b[?25h", "\x1b[2K\x1b[A".repeat(drawn)).as_bytes());
     let _ = out.flush();
+    drop(drawing);
     crate::chat::close_gap(drawn);
     crate::chat::waiting(false);
     crate::chat::hide_cursor(false);
@@ -388,6 +473,36 @@ mod tests {
         assert!(shown.contains("chat-15"), "{shown}");
         assert!(!shown.contains("chat-3 "), "{shown}");
         assert!(shown.contains("16 of 20"), "{shown}");
+    }
+
+    #[test]
+    fn rows_are_counted_as_the_terminal_wraps_them() {
+        assert_eq!(height(&[0, 40, 41, 100], 100), 4);
+        assert_eq!(height(&[0, 40, 41, 100], 40), 1 + 1 + 2 + 3);
+    }
+
+    #[test]
+    fn an_open_list_is_laid_out_for_the_window() {
+        let mut open = Open {
+            title: "models".into(),
+            hint: String::new(),
+            items: (0..12)
+                .map(|n| Item {
+                    label: format!("model-{n}"),
+                    ..Item::default()
+                })
+                .collect(),
+            chosen: 5,
+            widths: Vec::new(),
+        };
+        for (columns, room) in [(100, 40), (60, 12), (30, 6), (14, 4)] {
+            let (lines, under) = open.laid_out(columns, room);
+            assert!(lines.len() <= room, "{} of {room}", lines.len());
+            assert_eq!(open.widths.len(), lines.len());
+            let at = lines.iter().position(|line| is_chosen(line)).unwrap();
+            assert!(lines[at].contains("model-5"), "{}", lines[at]);
+            assert_eq!(under, height(&open.widths[at..], columns) - 1);
+        }
     }
 
     #[test]

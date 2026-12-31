@@ -231,15 +231,20 @@ pub(crate) fn start() {
 }
 
 fn recolour() {
-    // Held until the write is done, so `unmark` waits for it.
-    let Ok(mut mark) = MARK.lock() else {
+    // Not while the screen is being moved, by who may be about to `unmark`.
+    let Ok(drawing) = chat::drawing().try_lock() else {
         return;
     };
-    let Some(mark) = mark.as_mut() else {
+    // Held until the write is done, so `unmark` waits for it.
+    let Ok(mut held) = MARK.lock() else {
+        return;
+    };
+    let Some(mark) = held.as_mut() else {
+        drop((held, drawing));
         chat::recolour_live();
         return;
     };
-    if mark.placed.elapsed() < SETTLE || mark.size != chat::size() {
+    if mark.placed.elapsed() < SETTLE || mark.size != chat::size() || !crate::resize::fits() {
         return;
     }
     let colour = colour();
