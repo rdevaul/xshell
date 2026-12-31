@@ -113,6 +113,7 @@ pub(crate) fn confirm(typed: &str, suggested: &str) -> bool {
     }
     let mut out = std::io::stdout();
     let _ = write!(out, "{}", crate::chat::suggestion(typed, suggested));
+    crate::glow::turn(crate::glow::Tone::Person);
     let _ = out.flush();
     let mut byte = [0u8; 1];
     let yes = matches!(stdin.lock().read(&mut byte), Ok(1) if byte[0] == b'\r' || byte[0] == b'\n');

@@ -43,6 +43,7 @@ mod completion;
 mod config;
 mod control;
 mod drafts;
+mod glow;
 mod headless;
 mod live;
 mod model;
@@ -525,6 +526,7 @@ async fn run() -> Result<()> {
         } else {
             editor.readline(&prompt)
         };
+        glow::unmark();
         let line = match read {
             Ok(line) => {
                 if !sent_for_the_person {

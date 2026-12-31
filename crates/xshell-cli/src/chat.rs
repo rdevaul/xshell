@@ -86,11 +86,8 @@ fn gold() -> String {
 fn tool_gold() -> String {
     gold()
 }
-fn hot_red() -> String {
-    fg(236, 42, 30, 197)
-}
 
-fn size() -> (usize, usize) {
+pub(crate) fn size() -> (usize, usize) {
     // SAFETY: `winsize` is plain data.
     let mut size: libc::winsize = unsafe { std::mem::zeroed() };
     // SAFETY: TIOCGWINSZ fills `size` on a terminal descriptor.
@@ -152,6 +149,12 @@ fn cursor_back() -> &'static str {
             || ASKING.load(Ordering::Relaxed));
     if typing { "\x1b[?25h" } else { "" }
 }
+
+/// The cursor stops blinking (mode 12, reset) and keeps the shape the person
+/// gave it: what moves at the prompt is the `›`. Leaving the chat gives the
+/// terminal's own cursor back (DECSCUSR 0).
+const STEADY_CURSOR: &str = "\x1b[?12l";
+const OWN_CURSOR: &str = "\x1b[0 q";
 
 /// A picker is open: the cursor stays hidden until it closes.
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
@@ -236,10 +239,11 @@ pub(crate) fn enter(session: &str, cwd: &str, model: &str, window: Option<usize>
     out.push_str("\x1b[22;0t");
     out.push_str(&title_text());
     out.push_str("\x1b[0m\x1b[2J\x1b[H");
+    out.push_str(STEADY_CURSOR);
     out.push_str(&frame_text());
     write_now(&out);
     watch_size();
-    breathe_cursor();
+    crate::glow::start();
     FrameGuard
 }
 
@@ -303,7 +307,7 @@ const BAR_ROWS: usize = 5;
 
 /// All the rows under the scroll region: the live input's and the
 /// subagents' included.
-fn bar_rows() -> usize {
+pub(crate) fn bar_rows() -> usize {
     BAR_ROWS + live_rows() + extra_rows()
 }
 
@@ -469,9 +473,8 @@ pub(crate) fn live_input_line(view: &LiveView, columns: usize) -> String {
         String::new()
     };
     format!(
-        "\x1b[1m▌{RESET} \x1b[1m{}›{RESET} {shown}{}{hint}",
-        hot_red(),
-        cursor_block()
+        "\x1b[1m▌{RESET} \x1b[1m{}›{RESET} {shown}\x1b[7m \x1b[27m{hint}",
+        crate::glow::colour()
     )
 }
 
@@ -997,74 +1000,12 @@ fn leave() {
     } else {
         ""
     };
-    // The cursor as the terminal had it: its own colour and shape.
-    let cursor = if CURSOR_BREATHES.load(Ordering::Relaxed) {
-        "\x1b]112\x1b\\\x1b[0 q"
-    } else {
-        ""
-    };
     write_now(&format!(
-        "\x1b[r\x1b[{rows};1H\x1b[0m{background}{cursor}\x1b[23;0t\n"
+        "\x1b[r\x1b[{rows};1H\x1b[0m{background}{OWN_CURSOR}\x1b[23;0t\n"
     ));
 }
 
-/// The cursor is breathing: set to a steady block whose colour eases
-/// between white and a slightly dimmer white.
-static CURSOR_BREATHES: AtomicBool = AtomicBool::new(false);
-
-/// How white the cursor is now, 0–255: a slow, barely noticeable ease
-/// between 235 and 200, once every 2.4 seconds.
-fn cursor_level(seconds: f32) -> u8 {
-    let k = 0.5 + 0.5 * (seconds * std::f32::consts::TAU / 2.4).cos();
-    (200.0 + 35.0 * k).round() as u8
-}
-
-/// The drawn cursor on the live input line, in the same white as the
-/// terminal's.
-fn cursor_block() -> String {
-    let level = CURSOR_LEVEL.load(Ordering::Relaxed);
-    if !styled() || level == 0 {
-        return "\x1b[7m \x1b[27m".into();
-    }
-    format!("\x1b[48;2;{level};{level};{level}m \x1b[49m")
-}
-
-/// The cursor's level as last set.
-static CURSOR_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// A steady white block cursor that fades a little on and off, through the
-/// terminal's cursor colour (OSC 12): a terminal's own blink can only go
-/// on and off. Still with XSHELL_REDUCED_MOTION. The live input line's
-/// drawn block follows it.
-fn breathe_cursor() {
-    if !styled()
-        || std::env::var_os("XSHELL_REDUCED_MOTION")
-            .is_some_and(|value| !value.is_empty() && value != "0")
-    {
-        return;
-    }
-    CURSOR_BREATHES.store(true, Ordering::Relaxed);
-    write_now("\x1b[2 q");
-    let every = Duration::from_millis(crate::util::frame_ms(120, 240));
-    std::thread::spawn(move || {
-        let start = Instant::now();
-        while active() {
-            let level = cursor_level(start.elapsed().as_secs_f32());
-            // Sent only when it changes, in steps too small to see.
-            if CURSOR_LEVEL.swap(level, Ordering::Relaxed) != level {
-                write_now(&format!(
-                    "\x1b]12;rgb:{level:02x}/{level:02x}/{level:02x}\x1b\\"
-                ));
-                if LIVE.lock().is_ok_and(|live| live.is_some()) {
-                    redraw_live();
-                }
-            }
-            std::thread::sleep(every);
-        }
-    });
-}
-
-fn write_now(text: &str) {
+pub(crate) fn write_now(text: &str) {
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(text.as_bytes());
     let _ = out.flush();
@@ -1218,8 +1159,11 @@ pub(crate) fn before_prompt(first: bool) {
     set_title();
     // The prompt is where typing goes: the cursor shows there.
     let mut out = String::from(RESET);
+    // A program run through the PTY may have set it blinking.
     out.push_str("\x1b[?25h");
+    out.push_str(STEADY_CURSOR);
     out.push_str(&frame_text());
+    crate::glow::turn(crate::glow::Tone::Model);
     // One blank row before the next input; a reply already ends with one,
     // so it gets two.
     SPACED.store(false, Ordering::Relaxed);
@@ -2081,7 +2025,7 @@ enum Stage {
     Echo(f32),
 }
 
-fn ease(x: f32) -> f32 {
+pub(crate) fn ease(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
 }
@@ -2231,7 +2175,7 @@ fn blend_cells(seconds: f32, toward: f32) -> String {
         .collect()
 }
 
-fn to_rgb(colour: [f32; 3]) -> (u8, u8, u8) {
+pub(crate) fn to_rgb(colour: [f32; 3]) -> (u8, u8, u8) {
     let colour = over_background(colour);
     let to = |channel: f32| channel.round().clamp(0.0, 255.0) as u8;
     (to(colour[0]), to(colour[1]), to(colour[2]))
@@ -2466,7 +2410,7 @@ fn thinking_cells(seconds: f32) -> String {
 }
 
 /// Any colour as a foreground, 24-bit or the nearest 256-colour entry.
-fn rgb_fg((r, g, b): (u8, u8, u8)) -> String {
+pub(crate) fn rgb_fg((r, g, b): (u8, u8, u8)) -> String {
     fg(r, g, b, crate::splash::to_256(crate::splash::Rgb(r, g, b)))
 }
 
@@ -2482,7 +2426,7 @@ fn rgb_bg((r, g, b): (u8, u8, u8)) -> String {
     }
 }
 
-fn super_lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+pub(crate) fn super_lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [
         a[0] + (b[0] - a[0]) * t,
         a[1] + (b[1] - a[1]) * t,
@@ -2626,6 +2570,7 @@ pub(crate) fn waiting(on: bool) {
         return;
     }
     if on {
+        crate::glow::turn(crate::glow::Tone::Person);
         if let Ok(mut start) = AWAIT_START.lock() {
             *start = Some(Instant::now());
         }
@@ -2872,18 +2817,34 @@ pub(crate) fn highlight_input(line: &str) -> Option<String> {
     Some(format!("\x1b[1m{}${RESET}{rest}", gold()))
 }
 
-/// The prompt as the editor shows it: the current input's `›` in hot red
-/// (xterm 197).
+/// Whether the prompt the editor drew last is the framed one, whose `›`
+/// glows (searching the history shows another).
+static FRAMED_PROMPT: AtomicBool = AtomicBool::new(false);
+
+/// The editor draws the line being typed, after its prompt: say where that
+/// leaves the `›`, so it can glow while the editor waits.
+pub(crate) fn input_drawn(line: &str, pos: usize) {
+    if active() && FRAMED_PROMPT.load(Ordering::Relaxed) {
+        crate::glow::mark_line(PROMPT.chars().count(), MARGIN.len(), line, pos);
+    } else {
+        crate::glow::unmark();
+    }
+}
+
+/// The prompt as the editor shows it: the current input's `›` in the glow's
+/// colour now.
 pub(crate) fn highlight_prompt(prompt: &str) -> Option<String> {
     if !styled() {
         return None;
     }
-    let rest = prompt.strip_prefix(PROMPT)?;
+    let framed = prompt.strip_prefix(PROMPT);
+    FRAMED_PROMPT.store(framed.is_some(), Ordering::Relaxed);
+    let rest = framed?;
     // The white bar that marks inputs shows while typing too, so nothing
     // moves when the input is entered.
     Some(format!(
         "\x1b[1m▌{RESET} \x1b[1m{}›{RESET} {rest}",
-        hot_red()
+        crate::glow::colour()
     ))
 }
 
@@ -2919,17 +2880,6 @@ mod tests {
             "{line}"
         );
         assert!(line.ends_with('…'), "{line}");
-    }
-
-    #[test]
-    fn the_cursor_breathes_barely() {
-        let levels: Vec<u8> = (0..48)
-            .map(|step| cursor_level(step as f32 * 0.05))
-            .collect();
-        assert_eq!(*levels.iter().max().unwrap(), 235);
-        assert_eq!(*levels.iter().min().unwrap(), 200);
-        // Gentle: no step between frames is more than a few levels.
-        assert!(levels.windows(2).all(|pair| pair[0].abs_diff(pair[1]) <= 6));
     }
 
     #[test]

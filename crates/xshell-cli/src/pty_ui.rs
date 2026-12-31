@@ -456,6 +456,7 @@ pub(crate) fn choose_session_interactively(
     targets: &[xshell_session::SessionDescriptor],
     current: usize,
 ) -> Result<SessionTargetChoice> {
+    crate::glow::turn(crate::glow::Tone::Person);
     println!("\r\nxshell session targets:");
     for (index, session) in targets.iter().enumerate() {
         let marker = if index == current { '*' } else { ' ' };

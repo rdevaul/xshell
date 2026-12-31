@@ -65,6 +65,9 @@ fn keys(bytes: &[u8]) -> Vec<Key> {
     out
 }
 
+/// What the chosen row starts with, after the margin: the `›` is bold.
+const MARKER: &str = "\x1b[1m";
+
 /// The rows to draw for `items` with `chosen` picked.
 fn rows(title: &str, hint: &str, items: &[Item], chosen: usize) -> Vec<String> {
     rows_in(title, hint, items, chosen, crate::chat::columns())
@@ -133,7 +136,7 @@ fn rows_in(title: &str, hint: &str, items: &[Item], chosen: usize, columns: usiz
         let label: String = item.label.chars().take(28).collect();
         let pad = " ".repeat(width.saturating_sub(label.chars().count()));
         let marker = if index == chosen {
-            paint(&format!("\x1b[1m{GOLD}"), "›")
+            paint(&format!("{MARKER}{}", crate::glow::colour()), "›")
         } else {
             " ".into()
         };
@@ -239,8 +242,14 @@ fn pick_rows(title: &str, hint: &str, items: &[Item], start: usize) -> Option<us
         text.push_str(&lines.join("\x1b[K\r\n"));
         text.push_str("\x1b[K\x1b[J");
         *drawn = lines.len();
+        crate::glow::unmark();
         let _ = out.write_all(text.as_bytes());
         let _ = out.flush();
+        // The `›` fades from the prompt's red to gold while the list waits.
+        let marker = format!("{}{MARKER}", crate::chat::MARGIN);
+        if let Some(row) = lines.iter().position(|line| line.starts_with(&marker)) {
+            crate::glow::mark(lines.len() - 1 - row, crate::chat::MARGIN.len());
+        }
     };
     let _ = out.write_all(b"\r\n");
     draw(&mut out, chosen, &mut drawn);
@@ -271,6 +280,7 @@ fn pick_rows(title: &str, hint: &str, items: &[Item], start: usize) -> Option<us
         draw(&mut out, chosen, &mut drawn);
     };
     // Take the list away again, and the terminal back as it was.
+    crate::glow::unmark();
     let _ = out.write_all(format!("\r\x1b[{}A\x1b[J\x1b[?25h", drawn.max(1)).as_bytes());
     let _ = out.flush();
     crate::chat::waiting(false);
