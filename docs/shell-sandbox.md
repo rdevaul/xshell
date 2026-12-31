@@ -528,7 +528,9 @@ pub trait ShellRunner: Send + Sync {
 ```
 
 The ambient runner is today's code. The macOS runner wraps the same command
-in `sandbox-exec`. Everything after spawning is shared: the process group,
+in `sandbox-exec`. (Decided later, §9.8: that wrapping is done by the
+per-user executor, which the daemon reaches through an executor runner
+behind this trait.) Everything after spawning is shared: the process group,
 bounded output, the timeout, cancellation, the linger grace, the filtered
 environment and descriptor hygiene.
 
@@ -564,7 +566,8 @@ containment declaration per server.
 
 **Status of this section:** proposed on 31 December 2026. Nothing in it is
 built, and it has not had the review §3 to §8 had. It also records how this
-tier fits the proposed per-user executor design (§9.8).
+tier fits the proposed per-user executor design (§9.8), and one decision:
+containment is enforced in the executor.
 
 ### 9.1 What this tier adds
 
@@ -798,10 +801,14 @@ Points where the two designs must be reconciled:
    client (§4.3). This narrows the executor design's self-approval question
    for contained sessions, since the commands are no longer covered by the
    daemon's descendant check.
-7. **One code path.** If environments live in the executor, a same-account
-   home-lab host needs the executor for a contained session. That is an
-   argument for the executor design's "one code path" answer, and for
-   putting the C2 and C5 enforcement code in the executor from the start.
+7. **One code path.** Decided on 31 December 2026: containment is
+   enforced in the executor from the start, not in the daemon and moved
+   later. The C2 and C5 runners, the environment's lifetime and the overlay
+   operations are executor code. A same-account home-lab host therefore
+   runs the executor for any contained session; an ambient session may
+   still be spawned directly. On the daemon's side, `ShellRunner` stays as
+   it is: the executor runner returns the relay's command line, and the
+   session's containment travels in the request.
 
 ### 9.9 Candidates
 
@@ -828,7 +835,7 @@ Not yet estimated.
 | # | Stage | Depends on |
 |---|---|---|
 | X1 | Network as a set; `writes`; presets with `default_preset`; `//new --shell` and narrowing options | C4 |
-| X2 | Linux namespace runner with overlay and filtered network; environment lifetime; file tools through the environment | C5, and E4 if built in the executor |
+| X2 | Linux namespace runner in the executor, with overlay and filtered network; environment lifetime; file tools through the environment | C5, E2, E4 |
 | X3 | `//changes`, `//apply`, `//discard`, with audit | X2 |
 | X4 | Ephemeral subagents | X2 |
 | X5 | `external`: a Linux guest on macOS, images, the same tests | X2 |
@@ -846,8 +853,10 @@ Open:
    person's action only.
 4. **Images.** Who builds them, how they are pinned, and how a session's
    audit record names one.
-5. **Ordering against the executor work.** Building X2 in the daemon first
-   and moving it later means doing the lifetime and file-tool work twice.
+5. **What C2 and C3 wait for.** With enforcement in the executor (§9.8),
+   C2 and C5 need E1 and E2, and C3's file tools need E4. Whether the
+   macOS profile work (finding what real toolchains need) starts before
+   then, against a test harness, is a scheduling question.
 
 ## 10. Tasks and estimates
 
