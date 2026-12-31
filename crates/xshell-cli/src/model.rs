@@ -4,9 +4,10 @@ use crate::audit::AuditRuntime;
 use crate::config::{ActiveModel, Provider, XshellConfig};
 use anyhow::{Result, bail};
 use std::env;
+use std::path::Path;
 use xshell_adapters::AgentAdapter;
 use xshell_audit::AuditEvent;
-use xshell_core::{ChatMessage, ThinkLevel};
+use xshell_core::{ChatMessage, ControlCommand, InputRoute, ThinkLevel};
 use xshell_execution::{AdapterConfig, build_adapter as build_execution_adapter};
 
 pub(crate) fn build_adapter(
@@ -137,6 +138,39 @@ pub(crate) fn think_wire(active: &ActiveModel) -> String {
     }
 }
 
+/// `//model add`: the form that adds a profile to the configuration, and
+/// the command that switches to it. `None` when the person left the form,
+/// or when the running session host cannot use the new profile yet.
+pub(crate) fn add_model(
+    config_path: &Path,
+    config: &mut XshellConfig,
+    daemon_owned: bool,
+) -> Result<Option<InputRoute>> {
+    let Some(name) = crate::chat::step_aside(|| crate::splash::add_model(config_path))? else {
+        return Ok(None);
+    };
+    config.reload_models(config_path)?;
+    crate::choices::set_profiles(config);
+    // The session host takes the commands that give it keys from the
+    // configuration when it starts, and only then.
+    let has_key = config
+        .models
+        .get(&name)
+        .is_some_and(|profile| profile.api_key_command.is_some());
+    if daemon_owned && has_key {
+        println!("model profile {name:?} added");
+        println!(
+            "the session host reads its key when it starts: run `xshelld service restart` \
+(it ends turns under way), then //model {name}"
+        );
+        return Ok(None);
+    }
+    Ok(Some(InputRoute::Control(ControlCommand::Model(vec![
+        "use".into(),
+        name,
+    ]))))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_model_command(
     args: Vec<String>,
@@ -148,19 +182,23 @@ pub(crate) fn handle_model_command(
     audit: &mut AuditRuntime,
     daemon_owned: bool,
 ) -> Result<()> {
-    if args.is_empty() || args == ["show"] {
+    // The chat screen opens the list to choose from instead (choices.rs).
+    if args.is_empty() || args == ["list"] {
+        print_model_profiles(config, active);
+        return Ok(());
+    }
+    if args == ["show"] {
         print_model(active, daemon_owned);
         return Ok(());
     }
-    if args == ["list"] {
-        print_model_profiles(config, active);
-        return Ok(());
+    if args == ["add"] {
+        bail!("//model add needs the chat screen; xshell setup adds a model too");
     }
 
     let name = match args.as_slice() {
         [name] => name,
         [command, name] if command == "use" => name,
-        _ => bail!("usage: //model [show|list|PROFILE] or //model use PROFILE"),
+        _ => bail!("usage: //model [show|list|add|PROFILE] or //model use PROFILE"),
     };
     switch_model_profile(
         name,

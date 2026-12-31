@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 const COMMANDS: &[&str] = &[
     "agent", "attach", "audit", "close", "connect", "detach", "exit", "help", "history", "limits",
     "model", "models", "name", "new", "quit", "resume", "session", "sessions", "status", "stop",
-    "switch", "think", "tools", "view",
+    "switch", "think", "thinking", "tools", "view",
 ];
 
 /// Edits (insert, delete, replace, swap two neighbours) from `a` to `b`.
@@ -144,6 +144,7 @@ mod tests {
         assert_eq!(suggest("nwe"), Some("new"));
         assert_eq!(suggest("ses"), Some("session"));
         assert_eq!(suggest("nam"), Some("name"));
+        assert_eq!(suggest("thinkng"), Some("thinking"));
         assert_eq!(suggest("Help"), Some("help"));
     }
 

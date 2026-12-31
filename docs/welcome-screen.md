@@ -245,7 +245,17 @@ doing, its model and host, the current one marked *here*, and *+ new
 session* at the end. `↑` `↓` (or `k` `j`) choose, `⏎` opens (the current
 one picks up a turn or program left running in it), `esc` closes. It is in
 gold with the waiting scanner, like every question. `//resume NAME` switches
-straight to a session. `//models` is `//model list`.
+straight to a session.
+
+`//model` (also `//models` and `//model list`) opens the model picker the
+same way: the model in use first, marked *current*, the other profiles under
+it, and *+ add a model* one `↑` above it. That (or `//model add`) opens this
+screen's form alone: no setup questions follow, `esc` goes back to the chat,
+and the chat switches to the model it saves. The default model stays as it
+was. xshelld reads the commands that give it keys when it starts, so a model
+with an API key needs `xshelld service restart` before a session it hosts can
+switch to it; xshell says so. During a turn the pickers open above the bars
+([steering](steering.md#the-model-and-its-thinking)).
 
 Everything xshell prints itself, `//` commands included, keeps the chat's
 left margin: `println!` and `eprintln!` in `xshell-cli` go through

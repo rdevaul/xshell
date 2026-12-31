@@ -39,6 +39,7 @@ mod audit;
 mod audit_setup;
 mod backlog;
 mod chat;
+mod choices;
 mod completion;
 mod config;
 mod control;
@@ -417,6 +418,7 @@ async fn run() -> Result<()> {
     })?;
     audit_logical_session_attached(&mut audit, &sessions, "startup")?;
     let model_profiles: Vec<String> = model_config.models.keys().cloned().collect();
+    choices::set_profiles(&model_config);
     let mut editor = Editor::<XshellHelper, DefaultHistory>::new()
         .context("could not initialize terminal input")?;
     let controller_actions = bind_controller_keys(&mut editor, pty_escape);
@@ -508,12 +510,13 @@ async fn run() -> Result<()> {
         chat::set_place(&session_label(&sessions), &compact_path(&cwd));
         chat::watch_recaps(sessions.local_active());
         chat::set_model(&active_model.model, active_model.context_tokens);
+        choices::set_current(&active_model);
         chat::before_prompt(first_prompt);
         first_prompt = false;
-        // A draft left in this session's input line comes back; messages
-        // queued during the last turn go now, as the next turn.
+        // A draft left in this session's input line comes back; what was
+        // changed or queued during the last turn goes now.
         let draft_key = drafts_key(&sessions);
-        let queued = live::take_next();
+        let queued = live::take_next(&draft_key, activity.is_empty());
         let draft = drafts::get(&draft_key);
         let sent_for_the_person = queued.is_some();
         let read = if let Some(queued) = queued {
@@ -640,20 +643,41 @@ async fn run() -> Result<()> {
                     None => continue,
                 }
             }
-            // //models (and //model list) open the model picker.
-            InputRoute::Control(ControlCommand::Model(model_args))
-                if model_args == ["list"] && chat::active() =>
-            {
-                match sessions_ui::pick_model(&model_config, &active_model) {
-                    Some(route) => route,
-                    None => continue,
-                }
-            }
             InputRoute::Control(ControlCommand::Sessions | ControlCommand::Resume(_))
                 if sessions.enabled() && chat::active() =>
             {
                 match sessions_ui::pick_session(&mut sessions) {
                     Ok(Some(route)) => route,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        eprintln!("xshell: {}", crate::util::shown(&error));
+                        continue;
+                    }
+                }
+            }
+            route => route,
+        };
+        // //model and //think open the list to choose from; adding a model
+        // opens its form, and the chat goes on with what it saved.
+        let route = match choices::opened_by(&route) {
+            Some(kind) if chat::active() => match choices::pick(kind) {
+                Some(route) => route,
+                None => continue,
+            },
+            _ => route,
+        };
+        let route = match route {
+            InputRoute::Control(ControlCommand::Model(model_args))
+                if model_args == ["add"] && chat::active() =>
+            {
+                match model::add_model(&config_path, &mut model_config, sessions.enabled()) {
+                    Ok(Some(route)) => {
+                        if let Some(helper) = editor.helper_mut() {
+                            helper
+                                .set_model_profiles(model_config.models.keys().cloned().collect());
+                        }
+                        route
+                    }
                     Ok(None) => continue,
                     Err(error) => {
                         eprintln!("xshell: {}", crate::util::shown(&error));

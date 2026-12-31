@@ -387,14 +387,16 @@ fn ensure_directory(path: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
-/// Save `model` on `server` as the default profile in the file at
-/// `config_path`, with `key` in its own file.
+/// Save `model` on `server` as a profile in the file at `config_path`,
+/// with `key` in its own file: the default one when `default` says so or
+/// the file names no other.
 pub fn save(
     config_path: &Path,
     server: &Discovery,
     model: &str,
     key: Option<&str>,
     settings: &Settings,
+    default: bool,
 ) -> Result<Saved> {
     let source = if config_path.exists() {
         std::fs::read_to_string(config_path)
@@ -422,7 +424,7 @@ pub fn save(
             && profile.base_url.as_deref() == Some(server.base_url().as_str())
     });
     let (name, mut text) = match same {
-        // Already a profile: make it the default, and renew its key file.
+        // Already a profile: renew its key file.
         Some((name, profile)) if key.is_none() || profile.api_key_command.is_some() => {
             (name.clone(), source.clone())
         }
@@ -443,7 +445,9 @@ pub fn save(
             (name, text)
         }
     };
-    text = set_default(&text, &name);
+    if default || existing.default_model.is_none() {
+        text = set_default(&text, &name);
+    }
     if let Some(key) = key {
         let keys = directory.join("keys");
         ensure_directory(&keys, 0o700)?;
@@ -645,6 +649,7 @@ mod tests {
             "qwen3:8b",
             None,
             &settings(ServerKind::Ollama, &thinking(true)),
+            true,
         )
         .unwrap();
         let (config, _) = XshellConfig::load(Some(&path)).unwrap();
@@ -667,6 +672,7 @@ mod tests {
             "qwen3:8b",
             None,
             &settings(ServerKind::Ollama, &info()),
+            true,
         )
         .unwrap();
         assert_eq!(saved.name, "gpu-box");
@@ -677,17 +683,30 @@ mod tests {
         assert_eq!(profile.context_tokens, Some(32768));
         assert_eq!(profile.base_url.as_deref(), Some("http://gpu-box:11434"));
         // The same model again changes nothing but the default.
-        let again = save(&path, &ollama, "qwen3:8b", None, &Settings::default()).unwrap();
+        let again = save(&path, &ollama, "qwen3:8b", None, &Settings::default(), true).unwrap();
         assert_eq!(again.name, "gpu-box");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
 
         let router = server(ServerKind::OpenRouter, "https://openrouter.ai/api/v1");
+        save(
+            &path,
+            &router,
+            "x/y",
+            Some("sk-secret"),
+            &Settings::default(),
+            false,
+        )
+        .unwrap();
+        // Added next to a default one, which stays.
+        let (config, _) = XshellConfig::load(Some(&path)).unwrap();
+        assert_eq!(config.default_model.as_deref(), Some("gpu-box"));
         let saved = save(
             &path,
             &router,
             "x/y",
             Some("sk-secret"),
             &Settings::default(),
+            true,
         )
         .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();

@@ -32,12 +32,30 @@ the message at its own next step.
 
 A queued message shows above the input line as `queued`, and is sent as the
 next turn as soon as the running one completes. Several queued messages go
-together, one turn. A `//command` or a `$ command` typed during a turn is
-always queued: it is for xshell, not for the model.
+together, one turn. Any other `//command`, or a `$ command`, typed during a
+turn is always queued, and runs on its own when the turn ends: it is for
+xshell, not for the model.
 
 If the turn is cancelled or fails, nothing is sent on the person's behalf:
 queued messages, and any steering message the turn never took, come back in
 the input line as a draft.
+
+## The model and its thinking
+
+`//model` (or `//models`) and `//think` (or `//thinking`) work during a turn.
+Their list opens in the input line's place, under a rule like the one above
+the model bar, and the reply streams on above it: `↑` `↓` choose, `⏎`
+selects, `esc` closes the list without stopping the turn. The model at work
+is left alone. The choice shows above the input line as `next turn` and
+applies as soon as the turn ends, before any queued message; choosing again
+replaces it, and choosing the one in use takes it back. A model applies
+before its thinking level, since a profile brings its own level.
+`//model NAME` and `//think LEVEL` typed out do the same.
+
+Unlike a queued message, a change of model or thinking stands when the turn
+is cancelled or fails, and when the person leaves for another session: it
+applies the next time its own session is between turns. An approval closes an
+open list, and a list still open when the turn ends opens again at the prompt.
 
 ## When steering is not possible
 

@@ -44,7 +44,8 @@ tool approvals, interactive processes and sessions are as before. The code is
   long inputs) wraps back inside the margin. Each input is shown as a white bar,
   a space, then the `›` (or a shell command's gold `$`) and the input in bold,
   with a blank line above and below, so your messages can be found by looking
-  down the left edge. The input being typed has a hot-red `›`, and a leading
+  down the left edge. The input being typed has a `›` that glows through reds,
+  orange and a red pink ([motion](design-guidelines.md#motion)), and a leading
   `$` turns gold in its place as it is typed. Replies are plain text in the
   terminal's own colour, with the Markdown renderer's colours removed (bold
   and italic stay), wrapped inside the margin. Tool requests, approvals and results
@@ -88,8 +89,8 @@ gets the whole terminal, at its full size, until it switches back. This is
 `xshell_pty::run_inset`; `run` is unchanged.
 
 **During a turn** the input line stays live: Enter steers the turn or queues
-the message, and text not sent is kept as the session's draft
-([steering](steering.md)).
+the message, and text not sent is kept as the session's draft. `//model` and
+`//think` open their list there, for the next turn ([steering](steering.md)).
 
 **Ctrl-D** leaves xshell, with or without text on the line (unless it is
 the PTY escape prefix). **Ctrl-C during a turn** cancels the turn (it stops at its next safe point)

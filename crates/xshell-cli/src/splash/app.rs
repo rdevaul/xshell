@@ -311,7 +311,7 @@ pub enum Action {
     Resume(String),
     /// Make this saved profile the default and check it.
     UseProfile(Profile),
-    /// Leave xshell.
+    /// Leave xshell, or the form alone ([`App::adding`]).
     Quit,
     /// Check the profile's server.
     Check(Profile),
@@ -365,9 +365,26 @@ pub struct App {
     back_to: View,
     /// The setup, while it is to be shown or is under way.
     pub setup: Option<Setup>,
+    /// Only the form to add a model is shown (`//model add`): Esc leaves
+    /// it, and the setup never follows.
+    adding: bool,
+    /// The profile the form saved, when only `adding`.
+    pub added: Option<String>,
 }
 
 impl App {
+    /// The form to add a model, on its own.
+    pub fn add_model() -> (Self, Action) {
+        let (mut app, _) = Self::new(None, Vec::new());
+        app.adding = true;
+        let first = app.open_form();
+        (app, first)
+    }
+
+    pub fn adding(&self) -> bool {
+        self.adding
+    }
+
     pub fn new(profile: Option<Profile>, mut chats: Vec<Chat>) -> (Self, Action) {
         chats.sort_by_key(|chat| std::cmp::Reverse(chat.last_active_unix_ms));
         let view = if profile.is_some() {
@@ -390,6 +407,8 @@ impl App {
                 model_pick: 0,
                 back_to: view,
                 setup: None,
+                adding: false,
+                added: None,
             },
             action,
         )
@@ -595,6 +614,7 @@ impl App {
             };
         }
         match key {
+            Key::Esc if self.adding => Action::Quit,
             Key::Esc => {
                 self.view = self.back_to;
                 Action::None
@@ -795,6 +815,7 @@ impl App {
             return;
         }
         match result {
+            Ok((profile, ..)) if self.adding => self.added = Some(profile.name),
             Ok((profile, saved, status)) => {
                 self.profile = Some(profile);
                 self.status = status;
@@ -1012,6 +1033,21 @@ mod tests {
             app.setup.as_ref().map(|setup| &setup.step),
             Some(&Step::Security)
         );
+    }
+
+    #[test]
+    fn the_form_on_its_own_adds_a_model_and_no_setup_follows() {
+        let (mut app, first) = App::add_model();
+        assert_eq!((app.view, first), (View::AddModel, Action::Scan));
+        app.form.busy = Some("Testing".into());
+        app.finished(Ok((profile(), String::new(), Status::Checking)));
+        assert_eq!(app.added, Some(profile().name));
+        assert!(app.setup.is_none() && !app.online());
+        // Esc leaves it, once a check under way is dropped.
+        let (mut app, _) = App::add_model();
+        app.form.busy = Some("Testing".into());
+        assert_eq!(app.key(Key::Esc), Action::None);
+        assert_eq!(app.key(Key::Esc), Action::Quit);
     }
 
     #[test]

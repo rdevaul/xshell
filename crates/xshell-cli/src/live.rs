@@ -6,12 +6,18 @@
 //! shows above the input line with its state; up arrow takes a queued one
 //! back for editing, and up again walks the input history.
 //!
+//! `//model` and `//think` open their list in the input line's place, with
+//! the turn going on above it. What is chosen there, or typed out, waits
+//! as the command it stands for and applies to the next turn.
+//!
 //! The same [`LiveTurn`] serves both paths. A daemon turn feeds it from the
 //! controller input `follow_daemon_turn` already reads; a local turn reads
 //! the terminal on a thread of its own ([`LocalLive`]), which lets go of
 //! the terminal while an approval prompt reads a line.
 
+use crate::choices::{self, Choices, Kind};
 use crate::config::DuringTurn;
+use crate::picker::Tone;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,6 +28,9 @@ static STEER_MODE: AtomicBool = AtomicBool::new(true);
 static MODEL_STEERS: AtomicBool = AtomicBool::new(true);
 /// Messages left from the last turn to send as the next one.
 static NEXT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Model and thinking changes made during a turn, each with the draft key
+/// of its session: they wait until that session is between turns.
+static SETTINGS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 /// Lines sent during the last turn, for the input history.
 static SENT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The input history, oldest first, as the prompt's editor has it.
@@ -45,14 +54,28 @@ pub(crate) fn set_history(entries: Vec<String>) {
     }
 }
 
-/// The messages left waiting when the last turn ended, as one input for
-/// the next turn.
-pub(crate) fn take_next() -> Option<String> {
-    let messages = NEXT
-        .lock()
-        .map(|mut next| std::mem::take(&mut *next))
-        .ok()?;
-    (!messages.is_empty()).then(|| messages.join("\n\n"))
+/// The next thing left waiting when the last turn ended, for the session
+/// with `draft_key`: each change of a setting, once the session is `idle`,
+/// then each command, and messages that follow one another as one input.
+pub(crate) fn take_next(draft_key: &str, idle: bool) -> Option<String> {
+    if idle
+        && let Ok(mut settings) = SETTINGS.lock()
+        && let Some(index) = settings.iter().position(|(key, _)| key == draft_key)
+    {
+        return Some(settings.remove(index).1);
+    }
+    let mut next = NEXT.lock().ok()?;
+    let messages = next.iter().take_while(|text| !is_command(text)).count();
+    let taken: Vec<String> = match next.len() {
+        0 => return None,
+        _ => next.drain(..messages.max(1)).collect(),
+    };
+    Some(taken.join("\n\n"))
+}
+
+/// Whether `text` is for xshell or the shell, not the model.
+fn is_command(text: &str) -> bool {
+    text.starts_with("//") || text.starts_with('$')
 }
 
 /// Lines sent during the last turn, for the editor's history.
@@ -98,6 +121,7 @@ pub(crate) enum Key {
     Backspace,
     Up,
     Down,
+    Tab,
     /// Ctrl-C.
     Interrupt,
     /// Esc on its own.
@@ -138,6 +162,7 @@ impl Keys {
             match byte {
                 0x03 => keys.push(Key::Interrupt),
                 b'\r' | b'\n' => keys.push(Key::Enter),
+                b'\t' => keys.push(Key::Tab),
                 0x7f | 0x08 => keys.push(Key::Backspace),
                 0x15 => keys.push(Key::ClearLine),
                 0x17 => keys.push(Key::DeleteWord),
@@ -248,6 +273,8 @@ pub(crate) struct LiveTurn {
     /// When Esc was pressed once: a second within `ESC_WINDOW` stops the
     /// turn.
     esc_at: Option<std::time::Instant>,
+    /// The list open in the line's place, and the row chosen in it.
+    selector: Option<(Choices, usize)>,
 }
 
 impl LiveTurn {
@@ -284,9 +311,99 @@ impl LiveTurn {
         self.esc_at.is_some_and(|at| at.elapsed() < ESC_WINDOW)
     }
 
+    /// What can change with nothing typed: the Esc hint, and the list.
+    pub(crate) fn standing(&self) -> (bool, bool) {
+        (self.esc_armed(), self.selector.is_some())
+    }
+
+    /// Open `kind`'s list, with a change already waiting marked on it.
+    fn open(&mut self, kind: Kind) {
+        let mut choices = choices::list(kind);
+        let mut chosen = choices.start;
+        if let Some(waiting) = self.waiting(kind)
+            && let Some(index) = choices.sends.iter().position(|send| {
+                send.as_deref()
+                    .is_some_and(|send| choices::same(send, &self.pending[waiting].text))
+            })
+        {
+            let item = &mut choices.items[index];
+            item.state = waits_until(&self.pending[waiting].text).into();
+            item.tone = Tone::Gold;
+            chosen = index;
+        }
+        self.esc_at = None;
+        self.selector = Some((choices, chosen));
+    }
+
+    /// Close the list, choosing nothing.
+    pub(crate) fn close(&mut self) {
+        self.selector = None;
+    }
+
+    /// A key while the list is open.
+    fn choose(&mut self, key: &Key) {
+        let Some((choices, chosen)) = self.selector.as_mut() else {
+            return;
+        };
+        let count = choices.items.len();
+        match key {
+            Key::Up | Key::Char('k') => *chosen = (*chosen + count - 1) % count,
+            Key::Down | Key::Tab | Key::Char('j') => *chosen = (*chosen + 1) % count,
+            Key::Enter => {
+                let kind = choices.kind;
+                let send = choices.sends[*chosen].take();
+                self.selector = None;
+                match send {
+                    Some(send) => self.set(kind, send),
+                    // The one in use: whatever was to replace it is not.
+                    None => {
+                        if let Some(waiting) = self.waiting(kind) {
+                            self.pending.remove(waiting);
+                        }
+                    }
+                }
+            }
+            Key::Escape | Key::Interrupt | Key::Char('q') => self.selector = None,
+            _ => {}
+        }
+    }
+
+    /// Where the change of `kind` that waits is among the pending.
+    fn waiting(&self, kind: Kind) -> Option<usize> {
+        self.pending
+            .iter()
+            .position(|pending| !pending.steering && choices::setting(&pending.text) == Some(kind))
+    }
+
+    /// Have `text` change `kind` for the next turn, in place of a change
+    /// already waiting. Both apply before any message, so they are first,
+    /// the model ahead of its thinking: a profile brings its own level.
+    fn set(&mut self, kind: Kind, text: String) {
+        if let Some(waiting) = self.waiting(kind) {
+            self.pending.remove(waiting);
+        }
+        let after = match kind {
+            Kind::Model => None,
+            Kind::Think => self.waiting(Kind::Model),
+        };
+        self.pending.insert(
+            after.map_or(0, |model| model + 1),
+            Pending {
+                text,
+                steering: false,
+            },
+        );
+    }
+
     fn act(&mut self, keys: Vec<Key>) -> Vec<Act> {
         let mut acts = Vec::new();
         for key in keys {
+            if self.selector.is_some() {
+                self.choose(&key);
+                if key != Key::Interrupt {
+                    continue;
+                }
+            }
             match key {
                 // Once arms, twice within the window stops the turn.
                 Key::Escape => {
@@ -327,10 +444,14 @@ impl LiveTurn {
                     // //stop during a turn stops it now, not after it.
                     if text.trim() == "//stop" {
                         acts.push(Act::Interrupt("//stop"));
+                    } else if let Some(kind) = choices::opens(&text) {
+                        remember(&text);
+                        self.open(kind);
                     } else if !text.trim().is_empty() {
                         acts.push(Act::Send(text));
                     }
                 }
+                Key::Tab => {}
                 Key::Interrupt => acts.push(Act::Interrupt("Ctrl-C")),
             }
         }
@@ -406,45 +527,95 @@ impl LiveTurn {
     }
 
     pub(crate) fn view(&self) -> crate::chat::LiveView {
+        // Changes of a setting are first, and share a row.
+        let settings: Vec<&str> = self
+            .pending
+            .iter()
+            .map(|pending| &*pending.text)
+            .take_while(|text| choices::setting(text).is_some())
+            .collect();
         crate::chat::LiveView {
             line: self.line.clone(),
             pending: self.pending.first().map(|pending| {
                 (
-                    pending.text.clone(),
+                    if settings.is_empty() {
+                        pending.text.clone()
+                    } else {
+                        settings.join("  ")
+                    },
                     if pending.steering {
                         "steering…"
+                    } else if choices::setting(&pending.text).is_some() {
+                        waits_until(&pending.text)
                     } else {
                         "queued"
                     },
                 )
             }),
-            more: self.pending.len().saturating_sub(1),
+            more: self.pending.len().saturating_sub(settings.len().max(1)),
             steers: current_route() == Route::Steer,
             esc_armed: self.esc_armed(),
+            selector: self.selector.clone(),
         }
     }
 
     /// The turn ended. Messages that did not reach it are sent as the next
     /// turn when it `completed`, and otherwise kept with the line typed as
     /// the session's draft, so nothing typed is sent into a turn the
-    /// person did not see finish. Returns the draft.
-    pub(crate) fn finish(self, completed: bool) -> String {
-        let waiting: Vec<String> = self
+    /// person did not see finish. Changes of a setting are kept for the
+    /// session either way; a list still open opens again at the prompt.
+    /// Returns the draft.
+    pub(crate) fn finish(self, completed: bool, draft_key: &str) -> String {
+        let (settings, waiting): (Vec<String>, Vec<String>) = self
             .pending
             .into_iter()
             .map(|pending| pending.text)
-            .collect();
+            .partition(|text| choices::setting(text).is_some());
+        let changed = !settings.is_empty();
+        if let Ok(mut held) = SETTINGS.lock() {
+            held.extend(
+                settings
+                    .into_iter()
+                    .map(|text| (draft_key.to_owned(), text)),
+            );
+        }
+        let mut next = NEXT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if completed {
-            if let Ok(mut next) = NEXT.lock() {
-                next.extend(waiting);
+            if let Some((choices, chosen)) = self.selector {
+                // With a change applied first, the rows may have moved.
+                if !changed {
+                    choices::open_at(chosen);
+                }
+                next.insert(0, choices::command(choices.kind).into());
             }
+            next.extend(waiting);
             return self.line;
         }
-        waiting
+        // What an earlier turn left had not been sent yet either.
+        std::mem::take(&mut *next)
             .into_iter()
+            .chain(waiting)
             .chain((!self.line.is_empty()).then_some(self.line))
             .collect::<Vec<_>>()
             .join(" ")
+    }
+}
+
+/// When a change of a setting that waits applies.
+fn waits_until(text: &str) -> &'static str {
+    if choices::same(text, choices::ADD_MODEL) {
+        "after this turn"
+    } else {
+        "next turn"
+    }
+}
+
+/// Keep `text` for the input history.
+fn remember(text: &str) {
+    if let Ok(mut sent) = SENT.lock() {
+        sent.push(text.to_owned());
     }
 }
 
@@ -456,12 +627,14 @@ pub(crate) fn dispatch(
     text: String,
     steer: impl FnOnce(&str) -> anyhow::Result<()>,
 ) {
-    if let Ok(mut sent) = SENT.lock() {
-        sent.push(text.clone());
+    remember(&text);
+    if let Some(kind) = choices::setting(&text) {
+        turn.set(kind, text);
+        return;
     }
     // A //command or a $ command is for xshell, not the model: it runs
     // when the turn ends.
-    let route = if text.starts_with("//") || text.starts_with('$') {
+    let route = if is_command(&text) {
         Route::Queue
     } else {
         current_route()
@@ -497,7 +670,17 @@ pub(crate) fn begin(draft_key: &str) -> LiveTurn {
         .map(|history| history.clone())
         .unwrap_or_default();
     let draft = crate::drafts::get(draft_key).unwrap_or_default();
-    let turn = LiveTurn::new(history, draft);
+    let mut turn = LiveTurn::new(history, draft);
+    // Changes made before leaving this turn, back with it.
+    if let Ok(mut settings) = SETTINGS.lock() {
+        let (here, elsewhere) = std::mem::take(&mut *settings)
+            .into_iter()
+            .partition::<Vec<_>, _>(|(key, _)| key == draft_key);
+        *settings = elsewhere;
+        for (_, text) in here {
+            turn.queue(text);
+        }
+    }
     crate::chat::live_show(turn.view());
     turn
 }
@@ -506,8 +689,16 @@ pub(crate) fn begin(draft_key: &str) -> LiveTurn {
 /// as the session's draft (see [`LiveTurn::finish`]).
 pub(crate) fn end(turn: LiveTurn, completed: bool, draft_key: &str) {
     crate::chat::live_hide();
-    let draft = turn.finish(completed);
+    let draft = turn.finish(completed, draft_key);
     crate::drafts::set(draft_key, &draft);
+}
+
+/// Something in the transcript is about to ask the person: close the list,
+/// and bring the transcript down to the input line.
+pub(crate) fn clear_the_way(turn: &mut LiveTurn) {
+    turn.close();
+    crate::chat::live_show(turn.view());
+    crate::chat::close_gap(0);
 }
 
 /// What a local turn and its input thread share.
@@ -542,13 +733,18 @@ impl LocalShared {
     }
 
     /// Let go of the terminal for a prompt that reads a line, and wait (a
-    /// moment at most) until the thread has.
+    /// moment at most) until the thread has. An open list closes.
     pub(crate) fn pause(&self) {
         self.released.store(false, Ordering::Release);
         self.paused.store(true, Ordering::Release);
         let until = std::time::Instant::now() + Duration::from_millis(500);
         while !self.released.load(Ordering::Acquire) && std::time::Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
+        }
+        if let Ok(mut turn) = self.turn.lock()
+            && let Some(turn) = turn.as_mut()
+        {
+            clear_the_way(turn);
         }
     }
 
@@ -668,10 +864,11 @@ fn read_terminal(
             return;
         };
         let acts = if bytes.is_empty() {
-            let armed = turn.esc_armed();
+            let standing = turn.standing();
             let acts = turn.idle();
-            // Nothing typed: redraw only when the Esc hint came or went.
-            if acts.is_empty() && armed == turn.esc_armed() {
+            // Nothing typed: redraw only when the Esc hint or the list
+            // came or went.
+            if acts.is_empty() && standing == turn.standing() {
                 continue;
             }
             acts
@@ -816,9 +1013,133 @@ mod tests {
         let mut turn = LiveTurn::new(Vec::new(), "typing".into());
         turn.steering("untaken".into());
         turn.queue("queued".into());
-        let draft = turn.finish(false);
+        let draft = turn.finish(false, "what-waits");
         assert_eq!(draft, "untaken queued typing");
-        assert_eq!(take_next(), None);
+        assert_eq!(take_next("what-waits", true), None);
+
+        // Messages go together; a command goes by itself, in its place. A
+        // changed setting goes before them all, and a list still open
+        // opens again.
+        let mut turn = LiveTurn::default();
+        for text in ["one", "two", "//sessions", "three"] {
+            turn.queue(text.into());
+        }
+        dispatch(&mut turn, "//think high".into(), |_| Ok(()));
+        turn.feed(b"//model\r");
+        assert_eq!(turn.finish(true, "what-waits"), "");
+        let mut taken = Vec::new();
+        while let Some(text) = take_next("what-waits", true) {
+            taken.push(text);
+        }
+        assert_eq!(
+            taken,
+            [
+                "//think high",
+                "//model",
+                "one\n\ntwo",
+                "//sessions",
+                "three"
+            ]
+        );
+
+        // A turn stopped before all of it was sent: back to the draft.
+        let mut turn = LiveTurn::default();
+        turn.queue("first".into());
+        turn.queue("//sessions".into());
+        turn.finish(true, "what-waits");
+        assert_eq!(take_next("what-waits", true).unwrap(), "first");
+        assert_eq!(
+            LiveTurn::default().finish(false, "what-waits"),
+            "//sessions"
+        );
+    }
+
+    #[test]
+    fn a_setting_waits_for_its_own_session_to_be_idle() {
+        let mut turn = LiveTurn::default();
+        dispatch(&mut turn, "//model beta".into(), |_| {
+            panic!("a setting steered")
+        });
+        assert_eq!(
+            turn.view().pending,
+            Some(("//model beta".into(), "next turn"))
+        );
+        // Left running, or stopped: the choice stands.
+        assert_eq!(turn.finish(false, "session-a"), "");
+        assert_eq!(take_next("session-b", true), None);
+        assert_eq!(take_next("session-a", false), None);
+        // Back in the session while its turn still runs: it shows again.
+        let turn = begin("session-a");
+        assert_eq!(turn.pending.len(), 1);
+        turn.finish(false, "session-a");
+        assert_eq!(
+            take_next("session-a", true).as_deref(),
+            Some("//model beta")
+        );
+        assert_eq!(take_next("session-a", true), None);
+    }
+
+    #[test]
+    fn the_list_opens_during_a_turn_and_the_choice_waits() {
+        let mut turn = LiveTurn::default();
+        turn.queue("later".into());
+        assert!(turn.feed(b"//thinking\r").is_empty());
+        let (choices, chosen) = turn.view().selector.unwrap();
+        assert_eq!((choices.kind, chosen), (Kind::Think, 0));
+        // Down two (default, off, low), and choose.
+        assert!(turn.feed(b"\x1b[Bj\r").is_empty());
+        assert!(turn.view().selector.is_none());
+        assert_eq!(
+            turn.view().pending,
+            Some(("//think low".into(), "next turn"))
+        );
+        // Opened again it is on that one, marked; another replaces it.
+        turn.feed(b"//think\r");
+        let (choices, chosen) = turn.view().selector.unwrap();
+        assert_eq!((chosen, choices.items[2].state.as_str()), (2, "next turn"));
+        turn.feed(b"\t\r");
+        assert_eq!(turn.pending.len(), 2);
+        assert_eq!(turn.pending[0].text, "//think medium");
+        // Choosing the one in use takes the change back.
+        turn.feed(b"//think\rkkk\r");
+        assert_eq!(turn.pending.len(), 1);
+        assert_eq!(turn.pending[0].text, "later");
+        let _ = take_sent();
+    }
+
+    #[test]
+    fn a_model_change_applies_before_a_change_of_its_thinking() {
+        let mut turn = LiveTurn::default();
+        turn.queue("later".into());
+        for text in ["//think low", "//model beta", "//think high"] {
+            dispatch(&mut turn, text.into(), |_| panic!("a setting steered"));
+        }
+        let view = turn.view();
+        assert_eq!(
+            view.pending,
+            Some(("//model beta  //think high".into(), "next turn"))
+        );
+        assert_eq!(view.more, 1);
+        turn.finish(false, "model-first");
+        assert_eq!(take_next("model-first", true).unwrap(), "//model beta");
+        assert_eq!(take_next("model-first", true).unwrap(), "//think high");
+        let _ = take_sent();
+    }
+
+    #[test]
+    fn esc_closes_the_list_and_not_the_turn() {
+        let mut turn = LiveTurn::new(Vec::new(), String::new());
+        turn.feed(b"//think\r");
+        turn.feed(b"\x1b");
+        assert!(turn.idle().is_empty());
+        assert_eq!(turn.standing(), (false, false));
+        // Typing does not reach the line under the list.
+        turn.feed(b"//think\rab");
+        assert!(turn.view().selector.is_some() && turn.line().is_empty());
+        // Ctrl-C still stops the turn.
+        assert_eq!(turn.feed(b"\x03"), [Act::Interrupt("Ctrl-C")]);
+        assert!(turn.view().selector.is_none());
+        let _ = take_sent();
     }
 
     #[test]

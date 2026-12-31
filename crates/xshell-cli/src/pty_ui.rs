@@ -209,7 +209,19 @@ pub(crate) fn resume_active_session(
             if !just_submitted {
                 println!("reattaching to active turn {turn_id}");
             }
-            match follow_daemon_turn(sessions, audit, render_options, escape_prefix)? {
+            crate::choices::set_current(active_model);
+            // Back in a running turn, the bars show it as they do one sent
+            // from here.
+            if !just_submitted {
+                crate::chat::set_place(&session_label(sessions), &crate::util::compact_path(cwd));
+                crate::chat::set_model(&active_model.model, active_model.context_tokens);
+                crate::chat::turn_started(0);
+            }
+            let outcome = follow_daemon_turn(sessions, audit, render_options, escape_prefix);
+            if !just_submitted {
+                crate::chat::turn_finished(outcome.is_err());
+            }
+            match outcome? {
                 DaemonTurnOutcome::Completed(snapshot) => {
                     apply_runtime_snapshot(
                         *snapshot,

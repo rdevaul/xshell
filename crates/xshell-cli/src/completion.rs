@@ -29,12 +29,13 @@ const CONTROL_COMMANDS: &[&str] = &[
     "//stop",
     "//switch",
     "//think",
+    "//thinking",
     "//tools",
     "//view",
 ];
 
 /// Sub-commands recognised after `//model`.
-const MODEL_SUBCOMMANDS: &[&str] = &["list", "show", "use"];
+const MODEL_SUBCOMMANDS: &[&str] = &["add", "list", "show", "use"];
 const VIEWERS: &[&str] = &["markdown", "rst"];
 const VIEW_OPTIONS: &[&str] = &["--paginate", "--no-paginate"];
 
@@ -77,7 +78,6 @@ impl XshellHelper {
         });
     }
 
-    #[allow(dead_code)]
     pub fn set_model_profiles(&mut self, profiles: Vec<String>) {
         self.model_profiles = profiles;
     }
@@ -201,8 +201,10 @@ impl Completer for XshellHelper {
             }
 
             let levels = xshell_core::ThinkLevel::ALL.map(|level| level.as_str().to_owned());
-            if let Some(result) = complete_single_argument(line, pos, "//think", &levels) {
-                return Ok(result);
+            for command in ["//think", "//thinking"] {
+                if let Some(result) = complete_single_argument(line, pos, command, &levels) {
+                    return Ok(result);
+                }
             }
 
             if let Some(result) =
@@ -422,19 +424,20 @@ fn value_candidates(prefix: &str, values: &[String], replacement_prefix: &str) -
         .collect()
 }
 
-/// Attempt model-profile completion for lines that begin with `//model`.
-/// Returns `Some((start, candidates))` when the line matches the pattern,
+/// Attempt model-profile completion for lines that begin with `//model`
+/// (or `//models`, the same command). Returns `Some((start, candidates))` when the line matches the pattern,
 /// otherwise `None` so the caller can fall through to generic control
 /// command completion.
 fn complete_model(line: &str, pos: usize, profiles: &[String]) -> Option<(usize, Vec<Pair>)> {
     let prefix = &line[..pos];
-    const COMMAND: &str = "//model";
-    let rest = prefix.strip_prefix(COMMAND)?;
+    let rest = prefix
+        .strip_prefix("//models")
+        .or_else(|| prefix.strip_prefix("//model"))?;
 
     // With no separator yet, preserve the command and insert one as part of
     // every replacement. This makes `//model<Tab>` produce a valid command.
     if rest.is_empty() {
-        return Some((COMMAND.len(), model_root_candidates("", profiles, " ")));
+        return Some((pos, model_root_candidates("", profiles, " ")));
     }
     if !rest.chars().next().is_some_and(char::is_whitespace) {
         return None;
@@ -449,7 +452,7 @@ fn complete_model(line: &str, pos: usize, profiles: &[String]) -> Option<(usize,
 
     let Some(first_separator) = arguments.find(char::is_whitespace) else {
         return match arguments {
-            "list" | "show" => Some((pos, Vec::new())),
+            "add" | "list" | "show" => Some((pos, Vec::new())),
             "use" => Some((pos, profile_candidates("", profiles, " "))),
             partial => Some((
                 arguments_start,
@@ -698,6 +701,9 @@ mod tests {
         assert!(displays.contains(&"local-qwen"));
         assert!(displays.contains(&"openrouter-free"));
         assert!(displays.contains(&"openai"));
+        // //models takes the same arguments.
+        let (start, matches) = helper.complete("//models lo", 11, &context).unwrap();
+        assert_eq!((start, matches[0].display.as_str()), (9, "local-qwen"));
     }
 
     #[test]
@@ -707,7 +713,10 @@ mod tests {
         let context = Context::new(&history);
         let (_, matches) = helper.complete("//thi", 5, &context).unwrap();
         let names: Vec<_> = matches.iter().map(|p| p.replacement.as_str()).collect();
-        assert_eq!(names, vec!["//think"]);
+        assert_eq!(names, vec!["//think", "//thinking"]);
+        let (_, matches) = helper.complete("//thinking h", 12, &context).unwrap();
+        let names: Vec<_> = matches.iter().map(|p| p.replacement.as_str()).collect();
+        assert_eq!(names, vec!["high"]);
         let (_, matches) = helper.complete("//think h", 9, &context).unwrap();
         let names: Vec<_> = matches.iter().map(|p| p.replacement.as_str()).collect();
         assert_eq!(names, vec!["high"]);

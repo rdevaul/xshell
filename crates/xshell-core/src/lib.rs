@@ -91,10 +91,8 @@ fn parse_control(input: &str) -> ControlCommand {
         "status" => ControlCommand::Status,
         "audit" => ControlCommand::Audit(args),
         "tools" => ControlCommand::Tools,
-        "model" => ControlCommand::Model(args),
-        // //models is //model list.
-        "models" if args.is_empty() => ControlCommand::Model(vec!["list".into()]),
-        "think" => ControlCommand::Think(args),
+        "model" | "models" => ControlCommand::Model(args),
+        "think" | "thinking" => ControlCommand::Think(args),
         "limits" => ControlCommand::Limits(args),
         "agent" => ControlCommand::Agent(args),
         "connect" => ControlCommand::Connect(args),
@@ -1213,6 +1211,13 @@ mod tests {
             classify_input("//model openrouter-free"),
             InputRoute::Control(ControlCommand::Model(vec!["openrouter-free".into()]))
         );
+        // //models is //model, whatever follows.
+        for rest in ["", " openrouter-free", " list", " use local"] {
+            assert_eq!(
+                classify_input(&format!("//models{rest}")),
+                classify_input(&format!("//model{rest}"))
+            );
+        }
     }
 
     #[test]
@@ -1225,6 +1230,12 @@ mod tests {
             classify_input("//think high"),
             InputRoute::Control(ControlCommand::Think(vec!["high".into()]))
         );
+        for rest in ["", " high"] {
+            assert_eq!(
+                classify_input(&format!("//thinking{rest}")),
+                classify_input(&format!("//think{rest}"))
+            );
+        }
         for level in ThinkLevel::ALL {
             assert_eq!(ThinkLevel::parse(level.as_str()), Ok(level));
             let toml = serde_json::to_string(&level).unwrap();
@@ -1301,7 +1312,7 @@ mod tests {
         );
         assert_eq!(
             classify_input("//models"),
-            InputRoute::Control(ControlCommand::Model(vec!["list".into()]))
+            InputRoute::Control(ControlCommand::Model(Vec::new()))
         );
         assert_eq!(
             classify_input("//name my-project"),

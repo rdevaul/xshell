@@ -75,9 +75,11 @@ Bold is for the chosen answer and for problems only. Italics are for asides
   and `$` commands run with the margin as an inset, locally and through
   xshelld. Tool output and notes indent three columns.
 - **Pickers** (sessions, models) open under the prompt: a gold title, rows
-  with the chosen one marked by a gold `›`, a state column (`current` in
+  with the chosen one marked by the `›`, now gold, a state column (`current` in
   red), grey details wrapped under their column, a *close* row, and the
   keys on the last row. They clear themselves once answered.
+  During a turn a picker takes the input line's place instead, under a rule,
+  while the transcript goes on above it.
 - **Subagent rows** sit under the model bar while subagents run: `↳` under
   the model's first letter, a 2×2 square of fire colours with its own
   random pattern, the subagent's model, its state, seconds and tokens in
@@ -108,6 +110,11 @@ Bold is for the chosen answer and for problems only. Italics are for asides
 - The cursor shows only where typing goes (the prompt, an approval, a
   question). Through a turn or while a picker is open it stays hidden, so
   redraws never flash it.
+- The `›` where the person types glows: red to orange to a red pink,
+  hurrying and dawdling, never the same way twice. It fades to gold while
+  xshell waits on the person (a picker, a question, an approval) and back to
+  red after, in 0.9 s. Red is the model's side; gold is xshell's own
+  questions and security. The cursor itself is steady.
 - Pixels fade between frames (eased) rather than switch.
 - In the chat, the `xshell` word glitches into a six-cell pixel galaxy while
   the model thinks, and a gold scanner runs on a grey bar while an approval

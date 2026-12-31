@@ -71,10 +71,11 @@ control commands:
   //audit [SESSION] browse the audit trail (auditing must be on)
   //audit status    show audit session state
   //audit on        record signed, tamper-evident logs (turning off is a config change)
-  //model           show the active model profile
-  //model list      list configured model profiles (also //models)
+  //model           choose the model, or add one (also //models)
   //model NAME      switch profiles and start a fresh conversation
-  //think           show how hard the model thinks and what that is sent as
+  //model add       add a model
+  //model show      show the active model's details
+  //think           choose how hard the model thinks (also //thinking)
   //think LEVEL     off, low, medium, high or xhigh, from the next turn
   //limits          show the turn limits that apply and the known profiles
   //limits NAME     use the named limit profile for following turns

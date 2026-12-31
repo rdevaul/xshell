@@ -341,6 +341,19 @@ pub struct XshellConfig {
     credential_commands: BTreeMap<String, Arc<CommandCredential>>,
 }
 
+impl XshellConfig {
+    /// Take the model profiles as the file at `path` has them now. The rest
+    /// of the configuration stays as this xshell started with it.
+    pub(crate) fn reload_models(&mut self, path: &Path) -> Result<()> {
+        let (fresh, _) = Self::load(Some(path))?;
+        self.models = fresh.models;
+        for (name, command) in fresh.credential_commands {
+            self.credential_commands.entry(name).or_insert(command);
+        }
+        Ok(())
+    }
+}
+
 impl ActiveModel {
     pub fn to_session_binding(&self) -> ModelBinding {
         ModelBinding {

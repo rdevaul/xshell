@@ -59,10 +59,10 @@ fn handle_live_input(
     sessions: &mut SessionRuntime,
 ) {
     let acts = if bytes.is_empty() {
-        let armed = turn.esc_armed();
+        let standing = turn.standing();
         let acts = turn.idle();
         // Nothing changed: no redraw.
-        if acts.is_empty() && armed == turn.esc_armed() {
+        if acts.is_empty() && standing == turn.standing() {
             return;
         }
         acts
@@ -238,6 +238,9 @@ requested \"{requested}\" was not applied"
                             reason,
                             target,
                         } => {
+                            if let Some(turn) = live.as_mut() {
+                                crate::live::clear_the_way(turn);
+                            }
                             print_approval_preview(&call, target.as_deref());
                             // Asked again if the daemon refuses the answer:
                             // a turn another client started can be denied or

@@ -6,7 +6,8 @@
 //!
 //! The line editor blocks while it waits for a key, so a thread recolours
 //! the one cell. It finds the `›` from the cursor, which is where the
-//! editor (or the picker) left it.
+//! editor (or the picker) left it. During a turn the input rows have
+//! places of their own, and chat.rs knows them.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -235,6 +236,7 @@ fn recolour() {
         return;
     };
     let Some(mark) = mark.as_mut() else {
+        chat::recolour_live();
         return;
     };
     if mark.placed.elapsed() < SETTLE || mark.size != chat::size() {

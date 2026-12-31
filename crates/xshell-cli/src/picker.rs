@@ -68,6 +68,37 @@ fn keys(bytes: &[u8]) -> Vec<Key> {
 /// What the chosen row starts with, after the margin: the `›` is bold.
 const MARKER: &str = "\x1b[1m";
 
+/// Whether `line` is the chosen row, with the `›`.
+fn is_chosen(line: &str) -> bool {
+    line.strip_prefix(crate::chat::MARGIN)
+        .is_some_and(|line| line.starts_with(MARKER) || line.starts_with('›'))
+}
+
+/// The list in at most `room` rows, a row to an item, for the box a turn
+/// shows it in (chat.rs), and which of them is the chosen one. With no
+/// room for more, the chosen one alone.
+pub(crate) fn boxed(
+    title: &str,
+    hint: &str,
+    items: &[Item],
+    chosen: usize,
+    columns: usize,
+    room: usize,
+) -> (Vec<String>, usize) {
+    // The title and the keys, and the count when some are out of view.
+    let window = if items.len().min(WINDOW) + 2 + usize::from(items.len() > WINDOW) <= room {
+        WINDOW
+    } else {
+        room.saturating_sub(3)
+    };
+    let mut lines = lay_out(title, hint, items, chosen, columns, window.max(1), false);
+    let at = lines.iter().position(|line| is_chosen(line)).unwrap_or(0);
+    if window == 0 {
+        return (vec![lines.swap_remove(at)], 0);
+    }
+    (lines, at)
+}
+
 /// The rows to draw for `items` with `chosen` picked.
 fn rows(title: &str, hint: &str, items: &[Item], chosen: usize) -> Vec<String> {
     rows_in(title, hint, items, chosen, crate::chat::columns())
@@ -102,7 +133,32 @@ fn wrap(text: &str, room: usize) -> Vec<String> {
     rows
 }
 
+/// `text` in one row of at most `room` characters.
+fn cut(text: &str, room: usize) -> String {
+    if text.chars().count() <= room {
+        return text.to_owned();
+    }
+    let mut cut: String = text.chars().take(room.saturating_sub(1)).collect();
+    cut.truncate(cut.trim_end().len());
+    cut.push('…');
+    cut
+}
+
 fn rows_in(title: &str, hint: &str, items: &[Item], chosen: usize, columns: usize) -> Vec<String> {
+    lay_out(title, hint, items, chosen, columns, WINDOW, true)
+}
+
+/// `window` items at once; a note longer than its row goes on under itself
+/// (`wrapped`) or is cut with `…`.
+fn lay_out(
+    title: &str,
+    hint: &str,
+    items: &[Item],
+    chosen: usize,
+    columns: usize,
+    window: usize,
+    wrapped: bool,
+) -> Vec<String> {
     let styled = crate::chat::styled();
     let paint = |code: &str, text: &str| {
         if styled {
@@ -131,8 +187,8 @@ fn rows_in(title: &str, hint: &str, items: &[Item], chosen: usize, columns: usiz
         paint(GOLD, title),
         paint(GREY, hint)
     )];
-    let first = chosen.saturating_sub(WINDOW - 1);
-    for (index, item) in items.iter().enumerate().skip(first).take(WINDOW) {
+    let first = chosen.saturating_sub(window - 1);
+    for (index, item) in items.iter().enumerate().skip(first).take(window) {
         let label: String = item.label.chars().take(28).collect();
         let pad = " ".repeat(width.saturating_sub(label.chars().count()));
         let marker = if index == chosen {
@@ -160,7 +216,12 @@ fn rows_in(title: &str, hint: &str, items: &[Item], chosen: usize, columns: usiz
         let bold_words = item.bold.split_whitespace().count();
         let text = format!("{}{}", item.bold, item.detail);
         let mut word_index = 0;
-        for (row_index, row) in wrap(&text, room).into_iter().enumerate() {
+        let rows = if wrapped {
+            wrap(&text, room)
+        } else {
+            vec![cut(&text, room)]
+        };
+        for (row_index, row) in rows.into_iter().enumerate() {
             if row_index > 0 {
                 out.push(line);
                 line = " ".repeat(used);
@@ -182,7 +243,7 @@ fn rows_in(title: &str, hint: &str, items: &[Item], chosen: usize, columns: usiz
         }
         out.push(line);
     }
-    if items.len() > WINDOW {
+    if items.len() > window {
         out.push(format!(
             "{margin}{}",
             paint(GREY, &format!("  {} of {}", chosen + 1, items.len()))
@@ -190,7 +251,7 @@ fn rows_in(title: &str, hint: &str, items: &[Item], chosen: usize, columns: usiz
     }
     out.push(format!(
         "{margin}{}",
-        paint(GREY, "↑↓ choose   ⏎ open   esc close")
+        paint(GREY, "↑↓ choose   ⏎ select   esc close")
     ));
     out
 }
@@ -240,14 +301,19 @@ fn pick_rows(title: &str, hint: &str, items: &[Item], start: usize) -> Option<us
             text.push_str(&format!("\r\x1b[{}A", *drawn - 1));
         }
         text.push_str(&lines.join("\x1b[K\r\n"));
-        text.push_str("\x1b[K\x1b[J");
+        text.push_str("\x1b[K");
+        // Rows a longer list had. The chat's own rows under it stay.
+        let left = drawn.saturating_sub(lines.len());
+        if left > 0 {
+            text.push_str(&"\r\n\x1b[K".repeat(left));
+            text.push_str(&format!("\x1b[{left}A"));
+        }
         *drawn = lines.len();
         crate::glow::unmark();
         let _ = out.write_all(text.as_bytes());
         let _ = out.flush();
         // The `›` fades from the prompt's red to gold while the list waits.
-        let marker = format!("{}{MARKER}", crate::chat::MARGIN);
-        if let Some(row) = lines.iter().position(|line| line.starts_with(&marker)) {
+        if let Some(row) = lines.iter().position(|line| is_chosen(line)) {
             crate::glow::mark(lines.len() - 1 - row, crate::chat::MARGIN.len());
         }
     };
@@ -279,10 +345,12 @@ fn pick_rows(title: &str, hint: &str, items: &[Item], start: usize) -> Option<us
         }
         draw(&mut out, chosen, &mut drawn);
     };
-    // Take the list away again, and the terminal back as it was.
+    // Take the list away again, and the terminal back as it was. In the
+    // chat the transcript comes down over the rows it had.
     crate::glow::unmark();
-    let _ = out.write_all(format!("\r\x1b[{}A\x1b[J\x1b[?25h", drawn.max(1)).as_bytes());
+    let _ = out.write_all(format!("\r{}\x1b[?25h", "\x1b[2K\x1b[A".repeat(drawn)).as_bytes());
     let _ = out.flush();
+    crate::chat::close_gap(drawn);
     crate::chat::waiting(false);
     crate::chat::hide_cursor(false);
     // SAFETY: `saved` is the termios tcgetattr filled above.
@@ -320,6 +388,34 @@ mod tests {
         assert!(shown.contains("chat-15"), "{shown}");
         assert!(!shown.contains("chat-3 "), "{shown}");
         assert!(shown.contains("16 of 20"), "{shown}");
+    }
+
+    #[test]
+    fn the_box_takes_the_rows_it_is_given() {
+        let items: Vec<Item> = (0..12)
+            .map(|n| Item {
+                label: format!("model-{n}"),
+                detail: "a long note about it ".repeat(9),
+                ..Item::default()
+            })
+            .collect();
+        for room in 4..20 {
+            for chosen in [0, 5, 11] {
+                let (lines, at) = boxed("models", "", &items, chosen, 60, room);
+                assert!(lines.len() <= room, "{} of {room}", lines.len());
+                assert!(lines[at].contains(&format!("model-{chosen} ")));
+                assert!(!lines.last().unwrap().contains("model-"));
+            }
+        }
+        // A short list shows whole when it just fits.
+        let (lines, _) = boxed("models", "", &items[..5], 0, 60, 7);
+        assert_eq!(lines.len(), 7);
+        // Hardly any room: the chosen one alone.
+        for room in 0..4 {
+            let (lines, at) = boxed("models", "", &items, 7, 60, room);
+            assert_eq!((lines.len(), at), (1, 0));
+            assert!(lines[0].contains("model-7"));
+        }
     }
 
     #[test]

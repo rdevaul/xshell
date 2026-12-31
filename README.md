@@ -293,8 +293,10 @@ api_key_ttl = "5m"                            # the default
   name the profile, and `xshelld` runs the command its own configuration gives
   that profile, for that profile's provider and `base_url` only.
 
-Within xshell, `//model list` shows configured profiles and `//model NAME`
-switches the active session to a fresh conversation. Clearing history on a
+Within xshell, `//model` (also `//models`) lists the configured profiles to
+choose from, with *+ add a model* above them, and `//model NAME` switches the
+active session to a fresh conversation. Both work while a turn runs, for the
+next one. Clearing history on a
 model switch prevents context supplied to one provider from silently crossing
 into another. In daemon-backed sessions, the credential variable is resolved
 in the `xshelld` environment on the machine doing the work, and that daemon

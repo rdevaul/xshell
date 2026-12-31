@@ -191,6 +191,19 @@ pub(crate) fn design_background() -> bool {
     std::env::var("XSHELL_WELCOME_BACKGROUND").is_ok_and(|value| value == "design")
 }
 
+/// Another screen is up (the form that adds a model): what the chat draws
+/// in the background stays off it.
+static AWAY: AtomicBool = AtomicBool::new(false);
+
+/// Show another screen in place of the chat, then the chat again.
+pub(crate) fn step_aside<T>(show: impl FnOnce() -> T) -> T {
+    AWAY.store(true, Ordering::Relaxed);
+    let shown = show();
+    AWAY.store(false, Ordering::Relaxed);
+    repaint();
+    shown
+}
+
 /// Whether the full-screen frame is drawn.
 pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
@@ -285,6 +298,9 @@ fn redraw_after_resize(columns: usize, rows: usize) {
     if rows < 8 {
         return;
     }
+    if let Ok(mut slack) = SLACK.lock() {
+        slack.rows = 0;
+    }
     // The terminal has one saved-cursor slot: each save is restored before
     // the next.
     let mut out = String::from("\x1b[?25l\x1b[0m\x1b7\x1b[r\x1b8");
@@ -328,17 +344,50 @@ pub(crate) struct LiveView {
     pub(crate) steers: bool,
     /// Esc was pressed once: the hint says a second stops the turn.
     pub(crate) esc_armed: bool,
+    /// The list open in the input line's place, and the row chosen in it.
+    pub(crate) selector: Option<(crate::choices::Choices, usize)>,
 }
 
 /// The input rows while a turn runs; `None` outside a turn.
 static LIVE: Mutex<Option<LiveView>> = Mutex::new(None);
 
+/// Rows of the transcript that stay in view above an open list.
+const ABOVE_SELECTOR: usize = 4;
+
+/// The open list as the input rows show it: a rule like the one over the
+/// model bar, so the transcript goes on above it, then the list. Also
+/// which row has the `›`.
+fn selector_rows(view: &LiveView, columns: usize, rows: usize) -> Option<(Vec<String>, usize)> {
+    let (choices, chosen) = view.selector.as_ref()?;
+    let room = rows.saturating_sub(BAR_ROWS + extra_rows() + ABOVE_SELECTOR + 1);
+    let (mut lines, at) = crate::picker::boxed(
+        choices.title,
+        &choices.hint,
+        &choices.items,
+        *chosen,
+        columns,
+        room,
+    );
+    if lines.len() == 1 {
+        return Some((lines, at));
+    }
+    lines.insert(
+        0,
+        format!("{}{}{RESET}", rule_colour(), "─".repeat(columns)),
+    );
+    Some((lines, at + 1))
+}
+
 /// Rows the live input takes: the input line, and the waiting message
-/// above it.
+/// above it; or the open list.
 fn live_rows() -> usize {
     let Some(view) = LIVE.lock().ok().and_then(|live| live.clone()) else {
         return 0;
     };
+    let (columns, rows) = size();
+    if let Some((lines, _)) = selector_rows(&view, columns, rows) {
+        return lines.len();
+    }
     let pinned = PINNED.lock().is_ok_and(|pinned| pinned.is_some());
     1 + usize::from(view.pending.is_some()) + usize::from(pinned)
 }
@@ -351,16 +400,32 @@ pub(crate) fn live_show(view: LiveView) {
         return;
     }
     let before = bar_rows();
-    let changed = LIVE
+    let choosing = view.selector.is_some();
+    let (changed, chose) = LIVE
         .lock()
         .map(|mut live| {
             let changed = live.as_ref() != Some(&view);
+            let chose = live.as_ref().is_some_and(|live| live.selector.is_some());
             *live = Some(view);
-            changed
+            (changed, chose)
         })
-        .unwrap_or(false);
-    if bar_rows() != before {
+        .unwrap_or((false, false));
+    if choosing != chose {
+        crate::glow::turn(if choosing {
+            crate::glow::Tone::Person
+        } else {
+            crate::glow::Tone::Model
+        });
+    }
+    let after = bar_rows();
+    if after != before {
         relayout(before);
+        // The rows given back are blank until the transcript reaches them.
+        if let Ok(mut slack) = SLACK.lock()
+            && after < before
+        {
+            slack.open(before - after);
+        }
     } else if changed {
         redraw_live();
     }
@@ -369,10 +434,133 @@ pub(crate) fn live_show(view: LiveView) {
 /// The turn ended: the input rows go, and the transcript has its rows back.
 pub(crate) fn live_hide() {
     let before = bar_rows();
-    if let Ok(mut live) = LIVE.lock() {
-        *live = None;
+    let rows = live_rows();
+    if let Ok(mut live) = LIVE.lock()
+        && live.take().is_some_and(|live| live.selector.is_some())
+    {
+        crate::glow::turn(crate::glow::Tone::Model);
     }
     relayout(before);
+    close_gap(rows.saturating_sub(1));
+}
+
+/// Rows under the transcript known to be blank: a list was open there, and
+/// closed. Opening one again takes these first, so doing it over and over
+/// does not push the transcript away; what is written uses them up.
+struct Slack {
+    rows: usize,
+    /// The furthest right the cursor can be.
+    column: usize,
+}
+
+static SLACK: Mutex<Slack> = Mutex::new(Slack { rows: 0, column: 0 });
+
+impl Slack {
+    fn open(&mut self, rows: usize) {
+        self.rows += rows;
+        // Where the text stopped is not known: at worst, a full row.
+        self.column = usize::MAX;
+    }
+
+    /// `text` is about to be written. Counts the most rows it can take:
+    /// one too few would let a list cover text.
+    fn spend(&mut self, text: &str, columns: usize) {
+        let mut chars = text.chars();
+        while let Some(ch) = chars.next() {
+            if self.rows == 0 {
+                return;
+            }
+            match ch {
+                '\x1b' => {
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) && next != '[' {
+                            break;
+                        }
+                    }
+                }
+                '\n' => {
+                    self.rows -= 1;
+                    self.column = 0;
+                }
+                '\r' => self.column = 0,
+                '\t' => self.column = self.column.saturating_add(8),
+                ch if ch.is_control() => {}
+                ch => {
+                    let width = if ch.is_ascii() { 1 } else { 2 };
+                    if self.column.saturating_add(width) > columns {
+                        self.rows -= 1;
+                        self.column = 0;
+                    }
+                    self.column += width;
+                }
+            }
+        }
+    }
+}
+
+/// Write to the transcript during a turn.
+fn write_transcript(text: &str) {
+    // Held for both, so a list opening meanwhile sees the rows left.
+    let mut out = std::io::stdout().lock();
+    if let Ok(mut slack) = SLACK.lock() {
+        slack.spend(text, size().0);
+    }
+    let _ = out.write_all(text.as_bytes());
+    let _ = out.flush();
+}
+
+/// The input rows are gone: bring the transcript down over the blank rows a
+/// list left under it, and `more` it had until now, so the prompt comes
+/// right under the reply.
+pub(crate) fn close_gap(more: usize) {
+    let _drawing = DRAWING.lock();
+    let mut out = std::io::stdout().lock();
+    let rows = SLACK
+        .lock()
+        .map_or(0, |mut slack| std::mem::take(&mut slack.rows))
+        + more;
+    if rows == 0 || !active() {
+        return;
+    }
+    let _ = out
+        .write_all(format!("\x1b7\x1b[1;1H{}\x1b8\x1b[{rows}B", "\x1bM".repeat(rows)).as_bytes());
+    let _ = out.flush();
+}
+
+/// Where the input rows' `›` is on the screen, from 1.
+fn live_mark() -> Option<(usize, usize)> {
+    let view = LIVE.lock().ok().and_then(|live| live.clone())?;
+    let (columns, rows) = size();
+    if rows < 8 {
+        return None;
+    }
+    let foot = rows - extra_rows() - 5;
+    let row = match selector_rows(&view, columns, rows) {
+        Some((lines, at)) => foot + 1 + at - lines.len(),
+        None => foot,
+    };
+    Some((row, MARGIN.len() + 1))
+}
+
+/// The colour the input rows' `›` was last given by the glow.
+static LIVE_GLOW: Mutex<String> = Mutex::new(String::new());
+
+/// Give the input rows' `›` the glow's colour now, while a turn runs.
+pub(crate) fn recolour_live() {
+    let _drawing = DRAWING.lock();
+    let Some((row, column)) = live_mark() else {
+        return;
+    };
+    let colour = crate::glow::colour();
+    if let Ok(mut last) = LIVE_GLOW.lock() {
+        if *last == colour {
+            return;
+        }
+        last.clone_from(&colour);
+    }
+    write_now(&format!(
+        "\x1b7\x1b[{row};{column}H\x1b[1m{colour}›\x1b[0m\x1b8"
+    ));
 }
 
 /// Draw the input rows in place.
@@ -399,6 +587,18 @@ fn redraw_live() {
 /// The rows grow upward, so the input line holds still.
 fn live_body(view: &LiveView, columns: usize, base: usize) -> String {
     let mut row = base - 5;
+    if let Some((lines, _)) = selector_rows(view, columns, size().1) {
+        let top = row + 1 - lines.len();
+        let mut out = format!("\x1b[{};1H\x1b[2K", base - 4);
+        for (offset, line) in lines.iter().enumerate() {
+            out.push_str(&format!(
+                "\x1b[{};1H\x1b[2K{}",
+                top + offset,
+                clip(line, columns)
+            ));
+        }
+        return out;
+    }
     let mut out = format!(
         "\x1b[{row};1H\x1b[2K{}",
         clip(&live_input_line(view, columns), columns)
@@ -529,7 +729,7 @@ pub(crate) fn echo_steered(text: &str) {
         "\n\n"
     };
     let clean = xshell_view::sanitize_terminal_text(text);
-    write_now(&format!("\x1b[0m{lead}{}\n", input_lines(&clean, size().0)));
+    write_transcript(&format!("\x1b[0m{lead}{}\n", input_lines(&clean, size().0)));
 }
 
 /// A note from xshell during a turn, in the margin, on a line of its own
@@ -541,7 +741,7 @@ pub(crate) fn turn_notice(text: &str) {
         } else {
             "\n"
         };
-        write_now(&after_input(&format!(
+        write_transcript(&after_input(&format!(
             "{lead}{TOOL_INDENT}{}{text}{RESET}\n",
             grey()
         )));
@@ -678,7 +878,7 @@ pub(crate) fn unpin_recap() {
             .iter()
             .map(|line| format!("{line}\x1b[K\n"))
             .collect();
-        write_now(&format!("{lead}{body}"));
+        write_transcript(&format!("{lead}{body}"));
     }
     // Over the live input line it had a row of its own, which goes.
     if bar_rows() != before {
@@ -876,11 +1076,15 @@ pub(crate) fn emit(text: &str, to_err: bool) {
     let out = margined(&text, &mut at_start);
     AT_LINE_START.store(at_start, Ordering::Relaxed);
     if to_err {
+        let _transcript = std::io::stdout().lock();
+        if let Ok(mut slack) = SLACK.lock() {
+            slack.spend(&out, size().0);
+        }
         let mut err = std::io::stderr().lock();
         let _ = err.write_all(out.as_bytes());
         let _ = err.flush();
     } else {
-        write_now(&out);
+        write_transcript(&out);
     }
 }
 
@@ -1006,6 +1210,9 @@ fn leave() {
 }
 
 pub(crate) fn write_now(text: &str) {
+    if AWAY.load(Ordering::Relaxed) {
+        return;
+    }
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(text.as_bytes());
     let _ = out.flush();
@@ -1931,14 +2138,24 @@ fn relayout(before: usize) {
         return;
     }
     let _drawing = DRAWING.lock();
+    // Nothing is written to the transcript until this is.
+    let _transcript = std::io::stdout().lock();
     let mut out = String::from("\x1b[?25l\x1b[0m");
     if after > before {
-        let grow = after - before;
+        let mut grow = after - before;
         let foot = rows - before;
-        out.push_str(&format!(
-            "\x1b7\x1b[{foot};1H{}\x1b8\x1b[{grow}A\x1b7",
-            "\x1bD".repeat(grow)
-        ));
+        if let Ok(mut slack) = SLACK.lock() {
+            let blank = grow.min(slack.rows);
+            slack.rows -= blank;
+            grow -= blank;
+        }
+        if grow > 0 {
+            out.push_str(&format!(
+                "\x1b7\x1b[{foot};1H{}\x1b8\x1b[{grow}A",
+                "\x1bD".repeat(grow)
+            ));
+        }
+        out.push_str("\x1b7");
     } else {
         out.push_str("\x1b7");
         for row in rows - before + 1..=rows {
@@ -2467,6 +2684,9 @@ pub(crate) fn approval_prompt(summary: &str, why: &str, answers: &str) -> String
     {
         *start = Some(Instant::now());
     }
+    // The input rows' `›` turns gold with it.
+    crate::glow::turn(crate::glow::Tone::Person);
+    recolour_live();
     // A blank row between the request and the question.
     let mut prompt = String::from("\n");
     prompt += &hang_at(
@@ -2538,7 +2758,7 @@ fn visible_width(text: &str) -> usize {
 /// first, so a `^C` the terminal echoed there goes.
 pub(crate) fn notice(text: &str) {
     if active() {
-        write_now(&after_input(&format!(
+        write_transcript(&after_input(&format!(
             "\r\x1b[K{TOOL_INDENT}{}{text}{RESET}\n",
             grey()
         )));
@@ -2623,7 +2843,7 @@ pub(crate) fn ask(question: &str, hint: &str) -> Option<String> {
 /// A turn ended in an error (a cancelled turn included).
 pub(crate) fn agent_error(text: &str) {
     if active() {
-        write_now(&after_input(&format!(
+        write_transcript(&after_input(&format!(
             "{TOOL_INDENT}{}{text}{RESET}\n",
             grey()
         )));
@@ -2640,7 +2860,9 @@ pub(crate) fn after_approval() {
         *end = Some(Instant::now());
     }
     if active() {
-        write_now("\n\n");
+        crate::glow::turn(crate::glow::Tone::Model);
+        recolour_live();
+        write_transcript("\n\n");
     }
 }
 
@@ -2701,7 +2923,11 @@ impl Write for Out {
         if let Ok(mut held) = PENDING.lock() {
             *held = pending;
         }
-        self.inner.write_all(&out)?;
+        let mut inner = self.inner.lock();
+        if let Ok(mut slack) = SLACK.lock() {
+            slack.spend(&String::from_utf8_lossy(&out), size().0);
+        }
+        inner.write_all(&out)?;
         Ok(buffer.len())
     }
 

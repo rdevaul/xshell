@@ -222,6 +222,7 @@ async fn check(profile: Profile) -> Status {
 
 async fn finish(
     config_path: std::path::PathBuf,
+    default: bool,
     found: probe::Discovery,
     model: String,
     key: Option<String>,
@@ -237,7 +238,14 @@ async fn finish(
         settings.context_tokens,
     )
     .await?;
-    let saved = save::save(&config_path, &found, &model, key.as_deref(), &settings)?;
+    let saved = save::save(
+        &config_path,
+        &found,
+        &model,
+        key.as_deref(),
+        &settings,
+        default,
+    )?;
     let shown = match std::env::var_os("HOME") {
         Some(home) => match saved.path.strip_prefix(&home) {
             Ok(rest) => format!("~/{}", rest.display()),
@@ -289,8 +297,23 @@ pub fn run(config: Option<&Path>, profile: Option<&str>, forced: bool) -> Result
     let profiles = all_profiles(&loaded);
     let chats = saved_chats(&loaded);
     let setup = forced || loaded.agent.approval.is_none();
+    let (mut app, first) = App::new(profile, chats);
+    app.profiles = profiles;
+    if setup {
+        app.setup = Some(Setup::default());
+    }
     let handle = tokio::runtime::Handle::current();
-    tokio::task::block_in_place(|| show(&handle, &config_path, profile, profiles, chats, setup))
+    tokio::task::block_in_place(|| show(&handle, &config_path, &mut app, first))
+}
+
+/// Show the form that adds a model, without the rest of the welcome screen
+/// or its setup, and return the name it was saved under. The default model
+/// stays as it is, unless there was none.
+pub fn add_model(config_path: &Path) -> Result<Option<String>> {
+    let (mut app, first) = App::add_model();
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::block_in_place(|| show(&handle, config_path, &mut app, first))?;
+    Ok(app.added)
 }
 
 /// Save the setup's answers, then with `sessions` install `xshelld` and
@@ -394,10 +417,8 @@ fn ago(unix_ms: u64) -> String {
 fn show(
     handle: &tokio::runtime::Handle,
     config_path: &Path,
-    profile: Option<Profile>,
-    profiles: Vec<Profile>,
-    chats: Vec<Chat>,
-    setup: bool,
+    app: &mut App,
+    first: Action,
 ) -> Result<Outcome> {
     let mut terminal = RawTerminal::enter()?;
     let report = terminal.query();
@@ -420,11 +441,6 @@ fn show(
     let mut mark = Mark::new(still);
     let mut galaxy = galaxy::Galaxy::new(still);
     let (events, inbox) = mpsc::channel::<Event>();
-    let (mut app, first) = App::new(profile, chats);
-    app.profiles = profiles;
-    if setup {
-        app.setup = Some(Setup::default());
-    }
     // Set to stop waiting for the daemon.
     let mut waiting: Option<std::sync::Arc<std::sync::atomic::AtomicBool>> = None;
     let mut pending = vec![first];
@@ -526,8 +542,9 @@ fn show(
                 Action::Finish { found, model, key } => {
                     let events = events.clone();
                     let path = config_path.to_owned();
+                    let default = !app.adding();
                     handle.spawn(async move {
-                        let result = finish(path, *found, model, key)
+                        let result = finish(path, default, *found, model, key)
                             .await
                             .map_err(|error| failure(&error));
                         let _ = events.send(Event::Finished(result));
@@ -558,6 +575,9 @@ fn show(
                 Event::Finished(result) => app.finished(result),
             }
         }
+        if app.added.is_some() {
+            return Ok(Outcome::Start(None));
+        }
         if app.online() {
             mark.set_colour(1.0);
             // The galaxy follows once the red wave has crossed the mark.
@@ -578,7 +598,7 @@ fn show(
             screen.invalidate();
         }
         let mut frame = Frame::new(size.0, size.1, background);
-        draw(&mut frame, &app, &mut mark, &galaxy, depth);
+        draw(&mut frame, app, &mut mark, &galaxy, depth);
         terminal.write(&screen.render(&frame));
         for key in terminal.keys(frame_every) {
             pending.push(app.key(key));
@@ -1027,7 +1047,14 @@ fn draw(frame: &mut Frame, app: &App, mark: &mut Mark, galaxy: &galaxy::Galaxy, 
         );
     }
     let online = app.online();
-    let mut title = vec![span("Welcome to ", Style::default())];
+    let mut title = vec![span(
+        if app.adding() {
+            "Add a model to "
+        } else {
+            "Welcome to "
+        },
+        Style::default(),
+    )];
     if online {
         title.extend(red_spans("xshell"));
     } else {

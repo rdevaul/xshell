@@ -12,8 +12,10 @@ think = "high"    # "off" | "low" | "medium" | "high" | "xhigh"
 Unset, nothing is sent for it and the model's default applies. Any other
 value is refused when the file is read.
 
-`//think` shows the level and what it is sent as for the active model;
-`//think LEVEL` changes it for this session from the next turn. It rebuilds
+`//think` (also `//thinking`) lists the levels to choose from, with the one
+in use marked, and `//think LEVEL` sets one; without the chat screen `//think`
+prints the level and what it is sent as. Either changes it for this session
+from the next turn, and both work while a turn runs. It rebuilds
 the adapter, as `//model` does, but keeps the conversation. In an xshelld
 session the session's model binding carries the level, so the daemon sends
 it too. Editing the profile changes it for good.
