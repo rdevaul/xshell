@@ -239,6 +239,7 @@ pub(crate) fn enter(session: &str, cwd: &str, model: &str, window: Option<usize>
     out.push_str(&frame_text());
     write_now(&out);
     watch_size();
+    breathe_cursor();
     FrameGuard
 }
 
@@ -468,8 +469,9 @@ pub(crate) fn live_input_line(view: &LiveView, columns: usize) -> String {
         String::new()
     };
     format!(
-        "\x1b[1m▌{RESET} \x1b[1m{}›{RESET} {shown}\x1b[7m \x1b[27m{hint}",
-        hot_red()
+        "\x1b[1m▌{RESET} \x1b[1m{}›{RESET} {shown}{}{hint}",
+        hot_red(),
+        cursor_block()
     )
 }
 
@@ -995,9 +997,71 @@ fn leave() {
     } else {
         ""
     };
+    // The cursor as the terminal had it: its own colour and shape.
+    let cursor = if CURSOR_BREATHES.load(Ordering::Relaxed) {
+        "\x1b]112\x1b\\\x1b[0 q"
+    } else {
+        ""
+    };
     write_now(&format!(
-        "\x1b[r\x1b[{rows};1H\x1b[0m{background}\x1b[23;0t\n"
+        "\x1b[r\x1b[{rows};1H\x1b[0m{background}{cursor}\x1b[23;0t\n"
     ));
+}
+
+/// The cursor is breathing: set to a steady block whose colour eases
+/// between white and a slightly dimmer white.
+static CURSOR_BREATHES: AtomicBool = AtomicBool::new(false);
+
+/// How white the cursor is now, 0–255: a slow, barely noticeable ease
+/// between 235 and 200, once every 2.4 seconds.
+fn cursor_level(seconds: f32) -> u8 {
+    let k = 0.5 + 0.5 * (seconds * std::f32::consts::TAU / 2.4).cos();
+    (200.0 + 35.0 * k).round() as u8
+}
+
+/// The drawn cursor on the live input line, in the same white as the
+/// terminal's.
+fn cursor_block() -> String {
+    let level = CURSOR_LEVEL.load(Ordering::Relaxed);
+    if !styled() || level == 0 {
+        return "\x1b[7m \x1b[27m".into();
+    }
+    format!("\x1b[48;2;{level};{level};{level}m \x1b[49m")
+}
+
+/// The cursor's level as last set.
+static CURSOR_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// A steady white block cursor that fades a little on and off, through the
+/// terminal's cursor colour (OSC 12): a terminal's own blink can only go
+/// on and off. Still with XSHELL_REDUCED_MOTION. The live input line's
+/// drawn block follows it.
+fn breathe_cursor() {
+    if !styled()
+        || std::env::var_os("XSHELL_REDUCED_MOTION")
+            .is_some_and(|value| !value.is_empty() && value != "0")
+    {
+        return;
+    }
+    CURSOR_BREATHES.store(true, Ordering::Relaxed);
+    write_now("\x1b[2 q");
+    let every = Duration::from_millis(crate::util::frame_ms(120, 240));
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        while active() {
+            let level = cursor_level(start.elapsed().as_secs_f32());
+            // Sent only when it changes, in steps too small to see.
+            if CURSOR_LEVEL.swap(level, Ordering::Relaxed) != level {
+                write_now(&format!(
+                    "\x1b]12;rgb:{level:02x}/{level:02x}/{level:02x}\x1b\\"
+                ));
+                if LIVE.lock().is_ok_and(|live| live.is_some()) {
+                    redraw_live();
+                }
+            }
+            std::thread::sleep(every);
+        }
+    });
 }
 
 fn write_now(text: &str) {
@@ -2855,6 +2919,17 @@ mod tests {
             "{line}"
         );
         assert!(line.ends_with('…'), "{line}");
+    }
+
+    #[test]
+    fn the_cursor_breathes_barely() {
+        let levels: Vec<u8> = (0..48)
+            .map(|step| cursor_level(step as f32 * 0.05))
+            .collect();
+        assert_eq!(*levels.iter().max().unwrap(), 235);
+        assert_eq!(*levels.iter().min().unwrap(), 200);
+        // Gentle: no step between frames is more than a few levels.
+        assert!(levels.windows(2).all(|pair| pair[0].abs_diff(pair[1]) <= 6));
     }
 
     #[test]
