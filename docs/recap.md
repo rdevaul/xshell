@@ -47,6 +47,11 @@ tail. Neither the question nor the answer goes into the session's history,
 so the session's own context window never sees them; only the short recap
 is kept, on the session's record.
 
+The request asks for no thinking (`think = "off"`, docs/thinking.md): a
+two-line answer needs no reasoning. That changes only the request's thinking
+switch, not the prefix. On Anthropic the session's thinking is kept, since
+changing it there would invalidate the cached messages.
+
 The answer is read as `TITLE:` (cut to five words) and `SUMMARY:`.
 Reasoning written into the answer is skipped and terminal controls are
 removed. If the model calls a tool instead of answering, it is asked once

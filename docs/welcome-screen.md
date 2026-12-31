@@ -112,7 +112,16 @@ context_tokens = 40960
 reserve_output_tokens = 5120
 # Images, from Ollama /api/show capabilities.
 vision = false
+# The model can think, from Ollama /api/show capabilities. //think changes it per session.
+think = "high"
 ```
+
+When the server reports that the model can think (Ollama's `thinking`
+capability, or OpenRouter's `reasoning` parameters), the profile gets
+`think = "high"`: most people run local models, which do better thinking
+hard. That level also sets the reasoning effort, so no `effort` is written
+beside it. `//think LEVEL` changes it for a session, and editing the line
+changes it for good (docs/thinking.md). Profiles saved before are left alone.
 
 The profile is named after the machine (`gpu-box`), or after the server when it
 runs on this machine (`ollama`, `lmstudio`) or is a known service

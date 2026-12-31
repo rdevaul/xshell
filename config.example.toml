@@ -135,6 +135,17 @@ max_history_bytes = 32768
 # misses the prompt cache from that point and can invalidate replayed thinking
 # (docs/anthropic-provider.md).
 # max_images = 4
+# How hard the model thinks: "off", "low", "medium", "high" or "xhigh".
+# Sent to Ollama as `think` (false for off, true otherwise); to another
+# OpenAI-compatible server (vLLM, SGLang, LM Studio) as
+# `chat_template_kwargs.enable_thinking` plus `reasoning_effort` = the level;
+# to api.openai.com as `reasoning_effort` (Responses: `reasoning.effort`);
+# and to Anthropic as adaptive thinking at `output_config.effort` = the
+# level. Off sends no effort. A profile's own `effort` wins over the level's
+# for the effort. `//think LEVEL` changes it for a session. Unset: nothing is
+# sent and the model's default applies. The welcome screen writes "high" for
+# a model the server says can think. See docs/thinking.md.
+# think = "high"
 
 [models.openrouter-free]
 provider = "openai"
@@ -159,6 +170,8 @@ api_key_env = "OPENAI_API_KEY"
 # How much a reasoning model reasons, sent as `reasoning_effort`. The values
 # a model takes are the endpoint's ("low", "medium", "high" and so on).
 # effort = "medium"
+# Or `think`, the same setting on every provider (see local-qwen above).
+# think = "medium"
 
 # An OpenAI reasoning model through the Responses API. Chat Completions (the
 # default, `api = "chat"`) does not return the model's reasoning, so every
