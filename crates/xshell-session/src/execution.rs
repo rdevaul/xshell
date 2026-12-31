@@ -144,6 +144,12 @@ struct ActiveTurn {
     /// itself went to the submitting client and is not kept.
     approval_key_hash: [u8; 32],
     cancellation: CancellationFlag,
+    /// Whether the turn's model takes messages mid-turn; set once its
+    /// adapter is built.
+    steerable: bool,
+    /// Messages the client sent to steer the turn, not yet taken by the
+    /// engine (docs/steering.md).
+    steering: Vec<String>,
     /// Held for as long as the turn is active: releasing the turn releases
     /// its place in the daemon-wide budget, on every path.
     _slot: TurnSlot,
@@ -332,6 +338,82 @@ create a session that asks for one"
         }
     }
 
+    /// The tool definitions a session's turns are offered, so a recap
+    /// request can match the prompt the server has cached.
+    pub(crate) fn session_tool_definitions(
+        &self,
+        descriptor: &crate::SessionDescriptor,
+    ) -> Vec<xshell_core::ToolDefinition> {
+        // As a turn offers them: no `view_image` for a model that does not
+        // take images, since such a turn has no image store.
+        let tools = self.session_toolset(descriptor);
+        let tools = if descriptor.model.vision {
+            tools
+        } else {
+            tools.without(xshell_execution::Tool::ViewImage)
+        };
+        tools.definitions()
+    }
+
+    /// What the running turn has done so far, as messages: the person's
+    /// message, then the agent's responses and the tools it called. None
+    /// when no turn is running.
+    pub(crate) fn turn_progress(&self, session_id: &str) -> Option<Vec<xshell_core::ChatMessage>> {
+        use xshell_core::ChatMessage;
+        let batch = self.events(session_id, 0, 0);
+        let turn = batch.active_turn_id?;
+        let mut messages = Vec::new();
+        let mut said = String::new();
+        // The response still streaming, until its whole text arrives.
+        let mut streaming = String::new();
+        for event in batch
+            .events
+            .into_iter()
+            .filter(|event| event.turn_id == turn)
+        {
+            match event.event {
+                crate::SessionEventKind::Execution {
+                    event: ExecutionEvent::TextDelta { text },
+                } => streaming.push_str(&text),
+                crate::SessionEventKind::TurnStarted {
+                    input: crate::TurnInput::Agent { message, .. },
+                    ..
+                } => messages.push(ChatMessage::user(message)),
+                crate::SessionEventKind::Execution {
+                    event: ExecutionEvent::AgentResponse { content, .. },
+                } => {
+                    streaming.clear();
+                    if !content.trim().is_empty() {
+                        said.push_str(content.trim());
+                        said.push_str("\n\n");
+                    }
+                }
+                crate::SessionEventKind::Execution {
+                    event: ExecutionEvent::ToolRequested { call },
+                } => {
+                    let arguments: String = call.arguments.to_string().chars().take(160).collect();
+                    said.push_str(&format!("[called {} {arguments}]\n", call.name));
+                }
+                _ => {}
+            }
+        }
+        said.push_str(streaming.trim());
+        if !said.trim().is_empty() {
+            let tail: String = said
+                .chars()
+                .rev()
+                .take(8_000)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            messages.push(ChatMessage::assistant(format!(
+                "(Work so far in the turn still running:)\n{tail}"
+            )));
+        }
+        Some(messages)
+    }
+
     /// Pin the skills a new session asks for (docs/signed-skills.md §6.1).
     /// `creation.tools` and `creation.shell` must already be checked.
     pub fn resolve_skills(
@@ -460,6 +542,8 @@ on its model profile to attach images"
                 id: turn_id.clone(),
                 approval_key_hash: approval_key_hash(&approval_key),
                 cancellation: cancellation.clone(),
+                steerable: false,
+                steering: Vec::new(),
                 _slot: slot,
             });
         }
@@ -697,6 +781,40 @@ with `cd`",
         Ok(())
     }
 
+    /// Hand `message` to the running turn `turn_id`, for the engine to add
+    /// before its next step. Takes the turn's approval key: only the client
+    /// that submitted the turn steers it. Refused when the turn is not
+    /// active, or its model does not take messages mid-turn.
+    pub fn steer(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        message: String,
+        approval_key: Option<&str>,
+    ) -> Result<()> {
+        if message.trim().is_empty() {
+            bail!("an empty message steers nothing");
+        }
+        let execution = self.session(session_id);
+        let mut state = execution.state.lock_recover();
+        let Some(active) = state.active.as_mut().filter(|turn| turn.id == turn_id) else {
+            bail!("turn is no longer active");
+        };
+        let authorized = approval_key
+            .is_some_and(|key| hashes_match(&approval_key_hash(key), &active.approval_key_hash));
+        if !authorized {
+            bail!("only the client that started this turn can steer it");
+        }
+        if !active.steerable {
+            bail!("this model does not take messages during a turn");
+        }
+        if active.cancellation.is_cancelled() {
+            bail!("the turn is being cancelled");
+        }
+        active.steering.push(message);
+        Ok(())
+    }
+
     pub fn cancel(&self, session_id: &str, turn_id: &str) -> Result<()> {
         let execution = self.session(session_id);
         let state = execution.state.lock_recover();
@@ -869,6 +987,15 @@ with `cd`",
                         model,
                         &self.inner.policy.credential_routes,
                     ))?;
+                    if let Some(active) = execution
+                        .state
+                        .lock_recover()
+                        .active
+                        .as_mut()
+                        .filter(|active| active.id == turn_id)
+                    {
+                        active.steerable = agent.supports_steering();
+                    }
                     // Built before anything else runs in the turn, and
                     // recorded before the model sees it. A provider that
                     // fails here fails the turn: an agent without its
@@ -1268,6 +1395,17 @@ impl TurnObserver for DaemonObserver {
         self.cancellation.clone()
     }
 
+    fn take_steering(&mut self) -> Vec<String> {
+        self.execution
+            .state
+            .lock_recover()
+            .active
+            .as_mut()
+            .filter(|active| active.id == self.turn_id)
+            .map(|active| std::mem::take(&mut active.steering))
+            .unwrap_or_default()
+    }
+
     async fn approve(&mut self, call: &ToolCall, _reason: GateReason) -> ApprovalAnswer {
         let key = (self.turn_id.clone(), call.id.clone());
         loop {
@@ -1381,6 +1519,12 @@ impl DaemonObserver {
                 model: model.clone(),
             }),
             ExecutionEvent::Subagent { event, .. } => self.audit_execution(event),
+            // Recorded as input, as the turn's own message was.
+            ExecutionEvent::Steered { message } => self.audit(AuditEvent::Input {
+                route: "steer".into(),
+                text: message.clone(),
+                images: Vec::new(),
+            }),
             ExecutionEvent::SubagentFinished {
                 agent,
                 outcome,
@@ -1439,7 +1583,7 @@ fn finish_locked(state: &mut ExecutionState, turn_id: &str) {
 
 /// The adapter settings for `model`, with this host's credential command
 /// for it when it asks for one.
-fn adapter_config(model: &ModelBinding, routes: &CredentialRoutes) -> AdapterConfig {
+pub(crate) fn adapter_config(model: &ModelBinding, routes: &CredentialRoutes) -> AdapterConfig {
     AdapterConfig {
         provider: model.provider.clone(),
         model: model.model.clone(),
@@ -1448,6 +1592,7 @@ fn adapter_config(model: &ModelBinding, routes: &CredentialRoutes) -> AdapterCon
         api_key_command: routes.command(model),
         vision: model.vision,
         max_images: model.max_images,
+        context_tokens: model.context_tokens,
         anthropic: model.anthropic.clone(),
         openai: model.openai.clone(),
     }

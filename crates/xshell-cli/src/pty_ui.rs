@@ -27,6 +27,8 @@ pub(crate) struct TerminalFocusOutcome {
 struct PromptControllerState {
     prefix_pending: bool,
     action: Option<xshell_pty::ControllerAction>,
+    /// The line being typed when the action left the prompt.
+    line: String,
 }
 
 #[derive(Clone, Default)]
@@ -39,6 +41,17 @@ impl ControllerActionMailbox {
             .unwrap_or_else(|error| error.into_inner())
             .action
             .take()
+    }
+
+    /// The line that was being typed when the last action left the prompt.
+    pub(crate) fn take_line(&self) -> String {
+        std::mem::take(
+            &mut self
+                .0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .line,
+        )
     }
 }
 
@@ -79,14 +92,18 @@ impl ConditionalEventHandler for PromptControllerBinding {
         _event: &Event,
         _repeat: RepeatCount,
         _positive: bool,
-        _context: &EventContext,
+        context: &EventContext,
     ) -> Option<Cmd> {
         let mut state = self
             .mailbox
             .0
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        route_prompt_binding(&mut state, self.kind)
+        let command = route_prompt_binding(&mut state, self.kind);
+        if command == Some(Cmd::Interrupt) {
+            context.line().clone_into(&mut state.line);
+        }
+        command
     }
 }
 
@@ -177,6 +194,8 @@ pub(crate) fn resume_active_session(
     if !sessions.enabled() {
         return Ok(());
     }
+    // Following a turn this xshell just sent is not a reattachment.
+    let just_submitted = sessions.take_just_submitted();
     loop {
         // Showing past output is a convenience; never let it block following
         // the session's live turn.
@@ -187,7 +206,9 @@ pub(crate) fn resume_active_session(
             );
         }
         if let Some(turn_id) = sessions.active_turn_id().map(str::to_owned) {
-            println!("reattaching to active turn {turn_id}");
+            if !just_submitted {
+                println!("reattaching to active turn {turn_id}");
+            }
             match follow_daemon_turn(sessions, audit, render_options, escape_prefix)? {
                 DaemonTurnOutcome::Completed(snapshot) => {
                     apply_runtime_snapshot(
@@ -319,7 +340,7 @@ pub(crate) fn run_pty_focus_loop(
     escape_prefix: u8,
 ) -> Result<TerminalFocusOutcome> {
     loop {
-        let result = stream.relay(escape_prefix);
+        let result = stream.relay_inset(escape_prefix, crate::chat::inset());
         sessions.remember_pty_cursor(stream.cursor());
         let action = result?;
         if !matches!(action, xshell_pty::DuplexPtyOutcome::Exited(_)) {
@@ -543,6 +564,7 @@ mod tests {
             tools: Default::default(),
             shell: Default::default(),
             skills: Vec::new(),
+            recap: None,
         }
     }
 

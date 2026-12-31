@@ -83,6 +83,11 @@ ack_timeout_ms = 5000
 # [agent]
 # limits = "default"
 #
+# A message typed while a turn runs: "steer" (the default) hands it to the
+# running turn at its next step when the model takes that, "queue" sends it
+# as the next turn (docs/steering.md).
+# during_turn = "steer"
+#
 # [agent.limit_profiles.relaxed]
 # wall_time = "12h"
 #
@@ -111,8 +116,9 @@ max_history_bytes = 32768
 # The model's context window in tokens. When set, the enforced budget is
 # additionally capped by what this window can actually hold, so a
 # max_history_bytes that is too large for the model cannot overflow it. Set
-# this to match the server (llama.cpp: -c / --ctx-size; vLLM: --max-model-len;
-# Ollama: num_ctx).
+# this to match the server (llama.cpp: -c / --ctx-size; vLLM: --max-model-len).
+# Ollama runs the model with it: xshell sends it as num_ctx, since Ollama's
+# own default (often 4K) cuts longer prompts without saying so.
 # context_tokens = 32768
 # Tokens held back for the model's own reply when context_tokens is set.
 # Default 1024.

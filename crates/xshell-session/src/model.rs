@@ -61,7 +61,22 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 // Version 43 adds `openai` on `ModelBinding`. The minimum stays: a client
 // does not send a binding with OpenAI settings to an older daemon, which
 // would speak Chat Completions without them.
-pub const SESSION_PROTOCOL_VERSION: u32 = 43;
+//
+// Version 44 adds `ClientRequest::Rename`. The minimum stays: a client does
+// not send it to an older daemon, which would not know it.
+//
+// Version 45 adds `recap` on `SessionDescriptor`. The minimum stays: an
+// older client ignores the field, and an older daemon sends none.
+//
+// Version 46 adds `ClientRequest::Steer` and `ExecutionEvent::Steered`
+// (docs/steering.md). The minimum stays: a client does not send the request
+// to an older daemon, and queues the message for the next turn instead; an
+// older client is not sent the event.
+pub const SESSION_PROTOCOL_VERSION: u32 = 46;
+/// The protocol that added steering a running turn.
+pub const STEER_PROTOCOL_VERSION: u32 = 46;
+/// The protocol that added renaming a session.
+pub const RENAME_PROTOCOL_VERSION: u32 = 44;
 
 /// The session protocol that added the skill requests.
 pub const SKILLS_PROTOCOL_VERSION: u32 = 41;
@@ -712,6 +727,24 @@ pub struct SessionDescriptor {
     /// session's life; none when omitted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<SessionSkill>,
+    /// What the session is about, written by the daemon once it has been
+    /// idle a while (docs/recap.md). None until the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recap: Option<SessionRecap>,
+}
+
+/// A session's recap: a few words, then a sentence.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionRecap {
+    /// Up to five words: what the session is doing.
+    pub title: String,
+    /// One sentence saying more.
+    pub summary: String,
+    pub made_at_unix_ms: u64,
+    /// How many messages the history held when it was made: a recap is
+    /// made again only once there are more.
+    #[serde(default)]
+    pub messages: usize,
 }
 
 /// A skill a session was given, pinned to one version
@@ -893,6 +926,9 @@ impl SessionEventKind {
                 // A client that never sees it sees a pause and then the
                 // response, as before retries existed.
                 ExecutionEvent::ProviderRetry { .. } => 38,
+                // Only a client that steers needs it; one that cannot never
+                // sends a message to steer with.
+                ExecutionEvent::Steered { .. } => STEER_PROTOCOL_VERSION,
             },
             Self::TurnStarted { .. }
             | Self::ShellOutput { .. }

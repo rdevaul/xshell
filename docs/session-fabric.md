@@ -981,6 +981,9 @@ reconnect backoff, and SSH connection multiplexing remain future work.
   takes the turn's approval key, which the `accepted` response to `submit`
   carried ([who may control the daemon](#who-may-control-the-daemon)).
 - `cancel`: cancel the active turn by stable turn ID.
+- `steer`: hand a message to the active turn, for the engine to add as a
+  user message before its next step (protocol 46; docs/steering.md). Takes
+  the turn's approval key, like approving.
 - `snapshot`: obtain completed model, cwd, and conversation state.
 - `locate_turn`: find a turn by ID: the session running it, and its durable
   record once it has finished. Local clients only; the SSH proxy refuses it.

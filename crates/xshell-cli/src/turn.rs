@@ -35,12 +35,69 @@ pub(crate) fn follow_daemon_turn(
     render_options: RenderOptions,
     escape_prefix: u8,
 ) -> Result<DaemonTurnOutcome> {
+    // The input line stays live through the turn (docs/steering.md); what is
+    // typed there is the session's draft.
+    let draft_key = crate::drafts_key(sessions);
+    let mut live = (crate::chat::active() && xshell_pty::controller_is_terminal())
+        .then(|| crate::live::begin(&draft_key));
+    let outcome =
+        follow_daemon_turn_events(sessions, audit, render_options, escape_prefix, &mut live);
+    if let Some(turn) = live {
+        let completed = matches!(outcome, Ok(DaemonTurnOutcome::Completed(_)));
+        crate::live::end(turn, completed, &draft_key);
+    }
+    outcome
+}
+
+/// What was typed on the input line during a daemon turn: Enter steers the
+/// turn or queues the message, Ctrl-C cancels the turn.
+fn handle_live_input(
+    turn: &mut crate::live::LiveTurn,
+    bytes: &[u8],
+    sessions: &mut SessionRuntime,
+) {
+    for act in turn.feed(bytes) {
+        match act {
+            crate::live::Act::Interrupt => {
+                crate::chat::turn_notice("cancelling the turn (Ctrl-C)");
+                if let Err(error) = sessions.stop_current_activity() {
+                    crate::chat::turn_notice(&crate::util::shown(&error));
+                }
+            }
+            crate::live::Act::Send(text) => {
+                crate::live::dispatch(turn, text, |message| sessions.steer(message.to_owned()));
+            }
+        }
+    }
+    crate::chat::live_show(turn.view());
+}
+
+fn follow_daemon_turn_events(
+    sessions: &mut SessionRuntime,
+    audit: &mut AuditRuntime,
+    render_options: RenderOptions,
+    escape_prefix: u8,
+    live: &mut Option<crate::live::LiveTurn>,
+) -> Result<DaemonTurnOutcome> {
     let mut renderer = AgentRenderer::new(render_options);
-    let mut stdout = io::stdout();
+    let mut stdout = crate::chat::Out::new();
     let mut shell_finished: Option<(String, String)> = None;
     let mut controller = xshell_pty::ControllerInput::acquire(escape_prefix)?;
     loop {
-        if let Some(action) = poll_controller_action(&mut controller)? {
+        let (typed, action) = poll_controller(&mut controller)?;
+        if !typed.is_empty() {
+            match live.as_mut() {
+                Some(turn) => handle_live_input(turn, &typed, sessions),
+                None => {
+                    // Structured agent output has no byte stream to receive
+                    // ordinary keystrokes. Ring the terminal bell instead of
+                    // silently treating them as agent or shell input.
+                    print!("\x07");
+                    io::stdout().flush()?;
+                }
+            }
+        }
+        if let Some(action) = action {
             match action {
                 xshell_pty::ControllerAction::Help => {
                     print_controller_help()?;
@@ -89,10 +146,14 @@ requested \"{requested}\" was not applied"
                     // text is not streamed: its final answer reaches the
                     // terminal as the delegate_task tool result.
                     let (agent, event) = event.into_innermost();
+                    if let Some(agent) = &agent {
+                        crate::chat::subagent_event(agent, &event);
+                    }
                     let tag = agent_tag(agent.as_deref());
                     match event {
                         ExecutionEvent::TextDelta { text } => {
                             if agent.is_none() {
+                                crate::chat::record_text(text.len());
                                 renderer.push(&text, &mut stdout)?;
                             }
                         }
@@ -104,6 +165,11 @@ requested \"{requested}\" was not applied"
                             finish_reason,
                             usage,
                         } => {
+                            if agent.is_none()
+                                && let Some(usage) = &usage
+                            {
+                                crate::chat::record_usage(usage);
+                            }
                             if agent.is_none() {
                                 if !renderer.received_delta() && !content.is_empty() {
                                     renderer.push(&content, &mut stdout)?;
@@ -130,8 +196,11 @@ requested \"{requested}\" was not applied"
                         }
                         ExecutionEvent::ToolRequested { call } => {
                             println!(
-                                "{tag}agent requests: {}",
-                                escape_for_prompt(&tool_summary(&call))
+                                "{}",
+                                crate::chat::tool_request(
+                                    &tag,
+                                    &escape_for_prompt(&tool_summary(&call))
+                                )
                             );
                             audit.append_execution(AuditEvent::ToolRequested {
                                 call_id: call.id,
@@ -251,6 +320,7 @@ client, so it cannot be approved from here. Answer n to deny the call or q to en
                             model,
                         } => {
                             print_subagent_started(&agent, &task, &tools, model.as_deref());
+                            crate::chat::subagent_started(&agent, model.as_deref());
                             audit.append_execution(AuditEvent::SubagentStarted {
                                 agent,
                                 task,
@@ -264,6 +334,7 @@ client, so it cannot be approved from here. Answer n to deny the call or q to en
                             message,
                         } => {
                             print_subagent_finished(&agent, &outcome, message.as_deref());
+                            crate::chat::subagent_finished(&agent);
                             audit.append_execution(AuditEvent::SubagentFinished {
                                 agent,
                                 outcome,
@@ -272,6 +343,21 @@ client, so it cannot be approved from here. Answer n to deny the call or q to en
                         }
                         // Removed by `into_innermost` above.
                         ExecutionEvent::Subagent { .. } => {}
+                        ExecutionEvent::Steered { message } => {
+                            renderer.finish(&mut stdout)?;
+                            renderer = AgentRenderer::new(render_options);
+                            crate::chat::echo_steered(&message);
+                            crate::chat::record_text(message.len());
+                            if let Some(turn) = live.as_mut() {
+                                turn.steered(&message);
+                                crate::chat::live_show(turn.view());
+                            }
+                            audit.append_execution(AuditEvent::Input {
+                                route: "steer".into(),
+                                text: message,
+                                images: Vec::new(),
+                            })?;
+                        }
                     }
                 }
                 SessionEventKind::ShellOutput { stream, text } => {
@@ -331,21 +417,14 @@ client, so it cannot be approved from here. Answer n to deny the call or q to en
     }
 }
 
-fn poll_controller_action(
+/// Keys typed since the last poll, and a controller action among them.
+fn poll_controller(
     controller: &mut Option<xshell_pty::ControllerInput>,
-) -> Result<Option<xshell_pty::ControllerAction>> {
+) -> Result<(Vec<u8>, Option<xshell_pty::ControllerAction>)> {
     let Some(controller) = controller else {
-        return Ok(None);
+        return Ok((Vec::new(), None));
     };
-    let (ignored, action) = controller.read(Duration::ZERO)?;
-    if !ignored.is_empty() {
-        // Structured agent output has no byte stream to receive ordinary
-        // keystrokes. Ring the terminal bell instead of silently treating
-        // them as agent or shell input.
-        print!("\x07");
-        io::stdout().flush()?;
-    }
-    Ok(action)
+    controller.read(Duration::ZERO)
 }
 
 pub(crate) fn print_controller_help() -> Result<()> {
@@ -375,9 +454,10 @@ fn confirm_daemon_tool(
         GateReason::Policy => " (the approval policy requires approval)".to_owned(),
         GateReason::ToolDeclared => " (the tool requires approval)".to_owned(),
     };
-    let prompt = format!(
-        "Approve `{}`{why}? [y+Enter/N/q] ",
-        escape_for_prompt(&tools::summary(call))
+    let prompt = crate::chat::approval_prompt(
+        &escape_for_prompt(&tools::summary(call)),
+        &why,
+        "[y+Enter/N/q]",
     );
     // F20: keys typed while the agent worked, or in flight when the prompt
     // appeared, must not answer it. See `approval_keys` for the rules.
@@ -442,6 +522,7 @@ fn confirm_daemon_tool(
                         ApprovalDecision::AbortTurn => "turn aborted",
                     }
                 );
+                crate::chat::after_approval();
                 return Ok(ApprovalPromptOutcome::Decision(decision));
             }
             KeyOutcome::Reprompt | KeyOutcome::Pending => {
@@ -496,6 +577,8 @@ pub(crate) struct LocalObserver<'a> {
     /// The subagent whose approval `approve` is about to ask for, so the
     /// prompt can name it.
     pub(crate) approval_agent: Option<String>,
+    /// The input line read while the turn runs (docs/steering.md).
+    pub(crate) live: Option<std::sync::Arc<crate::live::LocalShared>>,
 }
 
 impl<'a> LocalObserver<'a> {
@@ -510,6 +593,7 @@ impl<'a> LocalObserver<'a> {
             last_prompted: false,
             failure: None,
             approval_agent: None,
+            live: None,
         }
     }
 
@@ -539,17 +623,22 @@ impl<'a> LocalObserver<'a> {
 #[async_trait::async_trait]
 impl TurnObserver for LocalObserver<'_> {
     fn emit(&mut self, event: ExecutionEvent) {
-        let mut stdout = io::stdout();
+        let mut stdout = crate::chat::Out::new();
         // Shown as in `follow_daemon_turn`: tagged, with subagent text left
         // to arrive as the delegate_task tool result.
         let (agent, event) = event.into_innermost();
+        if let Some(agent) = &agent {
+            crate::chat::subagent_event(agent, &event);
+        }
         let tag = agent_tag(agent.as_deref());
         let result: Result<()> = match event {
             ExecutionEvent::TextDelta { .. } if agent.is_some() => Ok(()),
-            ExecutionEvent::TextDelta { text } => self
-                .renderer
-                .push(&text, &mut stdout)
-                .context("could not render agent response"),
+            ExecutionEvent::TextDelta { text } => {
+                crate::chat::record_text(text.len());
+                self.renderer
+                    .push(&text, &mut stdout)
+                    .context("could not render agent response")
+            }
             ExecutionEvent::AgentResponse {
                 content,
                 tool_call_count,
@@ -558,6 +647,11 @@ impl TurnObserver for LocalObserver<'_> {
                 finish_reason,
                 usage,
             } => {
+                if agent.is_none()
+                    && let Some(usage) = &usage
+                {
+                    crate::chat::record_usage(usage);
+                }
                 let mut result = Ok(());
                 if agent.is_none() {
                     if !self.renderer.received_delta() && !content.is_empty() {
@@ -598,8 +692,8 @@ impl TurnObserver for LocalObserver<'_> {
             ExecutionEvent::ToolRequested { call } => {
                 self.last_prompted = false;
                 println!(
-                    "\n{tag}agent requests: {}",
-                    escape_for_prompt(&tool_summary(&call))
+                    "\n{}",
+                    crate::chat::tool_request(&tag, &escape_for_prompt(&tool_summary(&call)))
                 );
                 self.audit.append(AuditEvent::ToolRequested {
                     call_id: call.id,
@@ -690,6 +784,7 @@ impl TurnObserver for LocalObserver<'_> {
                 model,
             } => {
                 print_subagent_started(&agent, &task, &tools, model.as_deref());
+                crate::chat::subagent_started(&agent, model.as_deref());
                 self.audit.append(AuditEvent::SubagentStarted {
                     agent,
                     task,
@@ -703,6 +798,7 @@ impl TurnObserver for LocalObserver<'_> {
                 message,
             } => {
                 print_subagent_finished(&agent, &outcome, message.as_deref());
+                crate::chat::subagent_finished(&agent);
                 self.audit.append(AuditEvent::SubagentFinished {
                     agent,
                     outcome,
@@ -711,6 +807,23 @@ impl TurnObserver for LocalObserver<'_> {
             }
             // Removed by `into_innermost` above.
             ExecutionEvent::Subagent { .. } => Ok(()),
+            ExecutionEvent::Steered { message } => {
+                let flush = self
+                    .renderer
+                    .finish(&mut stdout)
+                    .context("could not render agent response");
+                self.renderer = AgentRenderer::new(self.render_options);
+                crate::chat::echo_steered(&message);
+                crate::chat::record_text(message.len());
+                if let Some(live) = &self.live {
+                    live.steered(&message);
+                }
+                flush.and(self.audit.append(AuditEvent::Input {
+                    route: "steer".into(),
+                    text: message,
+                    images: Vec::new(),
+                }))
+            }
         };
         self.record(result);
     }
@@ -719,11 +832,26 @@ impl TurnObserver for LocalObserver<'_> {
         self.cancellation.clone()
     }
 
+    fn take_steering(&mut self) -> Vec<String> {
+        self.live
+            .as_ref()
+            .map(|live| live.take_steering())
+            .unwrap_or_default()
+    }
+
     async fn approve(&mut self, call: &ToolCall, reason: GateReason) -> ApprovalAnswer {
         if let Some(agent) = self.approval_agent.take() {
             print!("{}", agent_tag(Some(&agent)));
         }
-        let decision = match confirm_tool(call, reason) {
+        // The prompt reads a line: the input thread lets go of the terminal.
+        if let Some(live) = &self.live {
+            live.pause();
+        }
+        let answered = confirm_tool(call, reason);
+        if let Some(live) = &self.live {
+            live.resume();
+        }
+        let decision = match answered {
             Ok(decision) => decision,
             Err(error) => {
                 self.record(Err(error));
@@ -734,6 +862,7 @@ impl TurnObserver for LocalObserver<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_agent_turn(
     agent: &mut dyn AgentAdapter,
     history: &mut Vec<ChatMessage>,
@@ -742,6 +871,7 @@ pub(crate) async fn run_agent_turn(
     policy: &TurnPolicy,
     audit: &mut AuditRuntime,
     render_options: RenderOptions,
+    escape_prefix: u8,
 ) -> Result<()> {
     // This process executes, so it records the turn's authority before
     // anything runs under it, as the daemon does. The mode and limits are
@@ -757,9 +887,29 @@ pub(crate) async fn run_agent_turn(
         &[],
     ))?;
     let mut observer = LocalObserver::new(audit, render_options, cwd);
+    // What the person types while the turn runs steers it or waits for the
+    // next turn. In raw mode Ctrl-C arrives as a key, and the input thread
+    // cancels with it.
+    let live = crate::live::LocalLive::start(observer.cancellation.clone(), escape_prefix);
+    observer.live = live.as_ref().map(crate::live::LocalLive::shared);
+    // Ctrl-C cancels this turn rather than ending xshell: the turn stops at
+    // its next safe point and the prompt comes back.
+    let cancellation = observer.cancellation.clone();
+    let interrupt = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            crate::chat::notice("cancelling the turn (Ctrl-C)");
+            cancellation.cancel();
+        }
+    });
     let outcome =
         xshell_execution::run_agent_turn(agent, history, message, cwd, policy, &mut observer).await;
-    observer.finish(outcome)
+    interrupt.abort();
+    let cancelled = observer.cancellation.is_cancelled();
+    let result = observer.finish(outcome);
+    if let Some(live) = live {
+        live.finish(result.is_ok() && !cancelled);
+    }
+    result
 }
 
 /// The session-wide compaction default, overridden by the active model's own
@@ -955,9 +1105,13 @@ pub(crate) fn confirm_tool(call: &ToolCall, reason: GateReason) -> Result<Approv
         // is discarded rather than taken as the answer.
         crate::approval_keys::discard_line_typeahead()?;
         print!(
-            "{}Approve `{}`{why}? [y/N/q] ",
+            "{}{}",
             prompt_reset(),
-            escape_for_prompt(&tools::summary(call))
+            crate::chat::approval_prompt(
+                &escape_for_prompt(&tools::summary(call)),
+                &why,
+                "[y/N/q]"
+            )
         );
         io::stdout()
             .flush()
@@ -971,6 +1125,7 @@ pub(crate) fn confirm_tool(call: &ToolCall, reason: GateReason) -> Result<Approv
             return Ok(ApprovalDecision::AbortTurn);
         }
         if let Some(decision) = parse_approval_response(&answer) {
+            crate::chat::after_approval();
             return Ok(decision);
         }
         eprintln!("Please answer y (approve), n (deny), or q (abort turn).");
@@ -987,7 +1142,7 @@ pub(crate) fn parse_approval_response(answer: &str) -> Option<ApprovalDecision> 
 }
 
 pub(crate) fn print_tool_result(result: &str) {
-    print!("{}", format_tool_result(result));
+    print!("{}", crate::chat::tool_result(&format_tool_result(result)));
 }
 
 pub(crate) fn format_tool_result(result: &str) -> String {

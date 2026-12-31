@@ -48,6 +48,9 @@ pub struct SessionRuntime {
     /// Set when focus moves to another session, so the next resume redraws
     /// that session's recent output instead of leaving the previous one's.
     redraw_pending: bool,
+    /// A turn was just submitted from here: following it is not a
+    /// reattachment, so it is not announced as one.
+    just_submitted: bool,
 }
 
 impl SessionRuntime {
@@ -108,6 +111,7 @@ impl SessionRuntime {
             event_cursors,
             pty_cursors: HashMap::new(),
             redraw_pending: false,
+            just_submitted: false,
         };
         runtime.rebuild_display_host_aliases();
         Ok((runtime, Some(snapshot)))
@@ -123,6 +127,7 @@ impl SessionRuntime {
             event_cursors: HashMap::new(),
             pty_cursors: HashMap::new(),
             redraw_pending: false,
+            just_submitted: false,
         }
     }
 
@@ -154,6 +159,21 @@ impl SessionRuntime {
 
     pub fn enabled(&self) -> bool {
         self.connection.is_some()
+    }
+
+    /// Whether a turn was just submitted from here (and forget it).
+    pub fn take_just_submitted(&mut self) -> bool {
+        std::mem::take(&mut self.just_submitted)
+    }
+
+    /// The local daemon's socket and the active session there, when the
+    /// active session is on this machine.
+    pub fn local_active(&self) -> Option<(PathBuf, String)> {
+        let connection = self.connection.as_ref()?;
+        let ConnectionEndpoint::Local(socket) = &connection.endpoint else {
+            return None;
+        };
+        Some((socket.clone(), self.active.as_ref()?.id.clone()))
     }
 
     pub fn remote_completion_client(&self) -> Result<Option<(SessionClient, String)>> {
@@ -437,6 +457,26 @@ session's interactive process is running; stop it first"
     /// Create a fresh sibling of the active session on the same host. This is
     /// used by the raw-mode session picker, where the normal REPL arguments are
     /// deliberately unavailable.
+    /// Rename the active session.
+    pub fn rename(&mut self, name: String) -> Result<SessionDescriptor> {
+        let id = self
+            .active
+            .as_ref()
+            .map(|session| session.id.clone())
+            .context("there is no session to name")?;
+        let descriptor = self.client_mut()?.rename(id, name)?;
+        self.active = Some(descriptor.clone());
+        Ok(descriptor)
+    }
+
+    /// Names taken on the active host.
+    pub fn names(&mut self) -> Vec<String> {
+        self.client_mut()
+            .and_then(SessionClient::list)
+            .map(|sessions| sessions.into_iter().map(|session| session.name).collect())
+            .unwrap_or_default()
+    }
+
     pub fn create_sibling(&mut self, name: String) -> Result<SessionSnapshot> {
         let current = self
             .active
@@ -475,6 +515,7 @@ session's interactive process is running; stop it first"
         limits: xshell_execution::TurnLimits,
         policy: Option<xshell_execution::PolicyConfig>,
     ) -> Result<String> {
+        self.just_submitted = true;
         let session_id = self.active_session_id()?;
         let turn_id = self.client_mut()?.submit_with_limits(
             session_id.clone(),
@@ -662,6 +703,17 @@ session's interactive process is running; stop it first"
             decision,
             xshell_execution::ApprovalSource::new(xshell_execution::Approver::Interactive),
         )
+    }
+
+    /// Hand `message` to the active session's running turn
+    /// (docs/steering.md).
+    pub fn steer(&mut self, message: String) -> Result<()> {
+        let session_id = self.active_session_id()?;
+        let turn_id = self
+            .active_turn_id()
+            .map(str::to_owned)
+            .context("the session has no running turn")?;
+        self.client_mut()?.steer(session_id, turn_id, message)
     }
 
     pub fn refresh_snapshot(&mut self) -> Result<SessionSnapshot> {
@@ -1141,6 +1193,7 @@ mod tests {
                     tools: Default::default(),
                     shell: Default::default(),
                     skills: Vec::new(),
+                    recap: None,
                 },
                 history,
             }
@@ -1222,6 +1275,7 @@ mod tests {
                     event_cursors: HashMap::new(),
                     pty_cursors: HashMap::new(),
                     redraw_pending: false,
+                    just_submitted: false,
                 }
             }
         }

@@ -333,6 +333,12 @@ pub enum ExecutionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
     },
+    /// The person sent `message` while the turn ran, and the engine added it
+    /// to the history as a user message before its next provider request
+    /// (see [`TurnObserver::take_steering`]). Recorded like any input.
+    Steered {
+        message: String,
+    },
 }
 
 impl ExecutionEvent {
@@ -376,6 +382,9 @@ pub struct AdapterConfig {
     /// How many of the most recent images to send as images; earlier ones
     /// become placeholders. `None` sends them all.
     pub max_images: Option<usize>,
+    /// The model's context window in tokens. The Ollama provider runs the
+    /// model with it (`num_ctx`); the others leave it to the server.
+    pub context_tokens: Option<usize>,
     /// Settings for the Anthropic provider; ignored by the others, except
     /// `max_output_tokens`, which the OpenAI-compatible provider also sends.
     pub anthropic: xshell_core::AnthropicSettings,
@@ -432,6 +441,16 @@ pub trait TurnObserver: Send {
     fn emit(&mut self, event: ExecutionEvent);
     fn cancellation(&self) -> CancellationFlag;
     async fn approve(&mut self, call: &ToolCall, reason: GateReason) -> ApprovalAnswer;
+
+    /// Messages the person sent to steer the running turn since the last
+    /// call, oldest first. The engine asks before each of the root agent's
+    /// provider requests, and once more when the agent gives its answer, and
+    /// adds each to the history as a user message
+    /// ([`ExecutionEvent::Steered`]). Only when the model takes them
+    /// ([`AgentAdapter::supports_steering`]); a subagent is never steered.
+    fn take_steering(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 pub fn build_adapter(config: &AdapterConfig) -> Result<Box<dyn AgentAdapter>> {
@@ -458,7 +477,8 @@ pub fn build_adapter(config: &AdapterConfig) -> Result<Box<dyn AgentAdapter>> {
             Box::new(
                 OllamaAdapter::new(&config.base_url, &config.model)
                     .with_vision(config.vision)
-                    .with_max_images(config.max_images),
+                    .with_max_images(config.max_images)
+                    .with_context_tokens(config.context_tokens),
             )
         }
         "openai" => {
@@ -909,6 +929,7 @@ pub async fn run_agent_turn_with_budget(
     let mut cut_off_last = false;
 
     loop {
+        take_steering(agent, policy, history, observer);
         if let Err(exhausted) = budget.charge_provider_request() {
             preserve_or_rollback_failed_turn(
                 history,
@@ -1299,6 +1320,11 @@ Continue the task. If it is complete, say so."
                     history.push(ChatMessage::user(prompt));
                     continue;
                 }
+            }
+            // A message the person sent while the answer was written goes
+            // to the model now, rather than waiting for the next turn.
+            if take_steering(agent, policy, history, observer) {
+                continue;
             }
             if let Some((reason, prompt)) = continue_reason
                 && auto_continues < budget.limits().auto_continues
@@ -1903,6 +1929,29 @@ async fn run_delegation(
     }
 }
 
+/// Add the messages the person sent to steer this turn to the history, in
+/// order, and report each. Only the root agent is steered, and only on a
+/// model that takes it. Called where the history ends with a complete
+/// exchange: before a provider request, or after the agent's answer. Returns
+/// whether any message was taken.
+fn take_steering(
+    agent: &dyn AgentAdapter,
+    policy: &TurnPolicy,
+    history: &mut Vec<ChatMessage>,
+    observer: &mut dyn TurnObserver,
+) -> bool {
+    if policy.agent_scope.is_some() || !agent.supports_steering() {
+        return false;
+    }
+    let messages = observer.take_steering();
+    let taken = !messages.is_empty();
+    for message in messages {
+        history.push(ChatMessage::user(message.clone()));
+        observer.emit(ExecutionEvent::Steered { message });
+    }
+    taken
+}
+
 /// Wraps a subagent's events for its parent's observer and forwards its
 /// approvals there, so the human attached to the parent decides them.
 struct SubagentObserver<'a> {
@@ -2363,6 +2412,7 @@ mod tests {
             api_key_command: None,
             vision: false,
             max_images: None,
+            context_tokens: None,
             anthropic: Default::default(),
             openai: xshell_core::OpenAiSettings {
                 api: api.map(str::to_owned),
@@ -2575,6 +2625,7 @@ mod tests {
                 ExecutionEvent::SubagentStarted { .. } => "subagent_started",
                 ExecutionEvent::Subagent { .. } => "subagent",
                 ExecutionEvent::SubagentFinished { .. } => "subagent_finished",
+                ExecutionEvent::Steered { .. } => "steered",
             })
             .collect()
     }
@@ -2758,6 +2809,210 @@ mod tests {
         for bad in ["", "Closed", "closed\nforged record", &"x".repeat(65)] {
             assert_eq!(source(bad).detail, None, "{bad:?}");
         }
+    }
+
+    /// A recording observer that hands the engine, at each of its
+    /// `take_steering` calls, the next batch of messages from a script.
+    struct SteeringObserver {
+        inner: RecordingObserver,
+        script: VecDeque<Vec<String>>,
+        asked: usize,
+    }
+
+    #[async_trait]
+    impl TurnObserver for SteeringObserver {
+        fn emit(&mut self, event: ExecutionEvent) {
+            self.inner.emit(event);
+        }
+
+        fn cancellation(&self) -> CancellationFlag {
+            self.inner.cancellation()
+        }
+
+        async fn approve(&mut self, call: &ToolCall, reason: GateReason) -> ApprovalAnswer {
+            self.inner.approve(call, reason).await
+        }
+
+        fn take_steering(&mut self) -> Vec<String> {
+            self.asked += 1;
+            self.script.pop_front().unwrap_or_default()
+        }
+    }
+
+    fn steering_observer(script: impl IntoIterator<Item = Vec<String>>) -> SteeringObserver {
+        SteeringObserver {
+            inner: recording_observer([]),
+            script: script.into_iter().collect(),
+            asked: 0,
+        }
+    }
+
+    /// `A`, as a model that does not take messages mid-turn.
+    struct NoSteering<A>(A);
+
+    #[async_trait]
+    impl<A: AgentAdapter> AgentAdapter for NoSteering<A> {
+        fn descriptor(&self) -> AgentDescriptor {
+            self.0.descriptor()
+        }
+
+        fn supports_steering(&self) -> bool {
+            false
+        }
+
+        async fn chat_stream(
+            &mut self,
+            request: ChatRequest,
+            events: &mut (dyn FnMut(AgentEvent) + Send),
+        ) -> Result<AssistantResponse, AdapterError> {
+            self.0.chat_stream(request, events).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_steering_message_reaches_the_model_after_the_tool_results() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([
+                AssistantResponse {
+                    content: "looking".into(),
+                    tool_calls: vec![list_call("a")],
+                    ..Default::default()
+                },
+                AssistantResponse {
+                    content: "done".into(),
+                    ..Default::default()
+                },
+            ]),
+            requests: Vec::new(),
+        };
+        // Nothing before the first request; the message arrives while the
+        // tool runs, so it is taken before the second.
+        let mut observer = steering_observer([Vec::new(), vec!["use rg instead".to_owned()]]);
+        let mut history = Vec::new();
+        run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "find the config".into(),
+            temporary.path(),
+            &TurnPolicy::new(ApprovalPolicy::Auto).with_tools(ToolSet::read_only()),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+
+        let second = &adapter.requests[1].messages;
+        let last = second.last().unwrap();
+        assert_eq!(last.role, MessageRole::User);
+        assert_eq!(last.content, "use rg instead");
+        assert_eq!(second[second.len() - 2].role, MessageRole::Tool);
+        assert!(observer.inner.events.contains(&ExecutionEvent::Steered {
+            message: "use rg instead".into()
+        }));
+        let steered = kinds(&observer.inner.events)
+            .iter()
+            .position(|kind| *kind == "steered")
+            .unwrap();
+        let result = kinds(&observer.inner.events)
+            .iter()
+            .position(|kind| *kind == "result")
+            .unwrap();
+        assert!(result < steered, "steered before the tool result");
+        assert!(
+            history
+                .iter()
+                .any(|message| message.content == "use rg instead")
+        );
+        assert_eq!(history.last().unwrap().content, "done");
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_while_the_answer_is_written_continues_the_turn() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([
+                AssistantResponse {
+                    content: "first answer".into(),
+                    ..Default::default()
+                },
+                AssistantResponse {
+                    content: "second answer".into(),
+                    ..Default::default()
+                },
+            ]),
+            requests: Vec::new(),
+        };
+        let mut observer = steering_observer([Vec::new(), vec!["also check the tests".to_owned()]]);
+        let mut history = Vec::new();
+        run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "summarize".into(),
+            temporary.path(),
+            &TurnPolicy::new(ApprovalPolicy::Ask),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(adapter.requests.len(), 2);
+        let roles: Vec<_> = history.iter().map(|message| message.role.clone()).collect();
+        assert_eq!(
+            roles,
+            [
+                MessageRole::User,
+                MessageRole::Assistant,
+                MessageRole::User,
+                MessageRole::Assistant
+            ]
+        );
+        assert_eq!(history[2].content, "also check the tests");
+        assert_eq!(history[3].content, "second answer");
+    }
+
+    #[tokio::test]
+    async fn a_model_that_does_not_take_steering_is_never_asked_for_it() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut adapter = NoSteering(ScriptedAdapter {
+            responses: VecDeque::from([AssistantResponse {
+                content: "done".into(),
+                ..Default::default()
+            }]),
+            requests: Vec::new(),
+        });
+        let mut observer = steering_observer([vec!["ignored".to_owned()]]);
+        let mut history = Vec::new();
+        run_agent_turn(
+            &mut adapter,
+            &mut history,
+            "hello".into(),
+            temporary.path(),
+            &TurnPolicy::new(ApprovalPolicy::Ask),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(observer.asked, 0);
+        assert_eq!(history.len(), 2);
+        // A subagent is not steered either.
+        let mut adapter = ScriptedAdapter {
+            responses: VecDeque::from([AssistantResponse {
+                content: "done".into(),
+                ..Default::default()
+            }]),
+            requests: Vec::new(),
+        };
+        let mut observer = steering_observer([vec!["ignored".to_owned()]]);
+        run_agent_turn(
+            &mut adapter,
+            &mut Vec::new(),
+            "hello".into(),
+            temporary.path(),
+            &TurnPolicy::new(ApprovalPolicy::Ask).with_agent_scope("delegate-1"),
+            &mut observer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(observer.asked, 0);
     }
 
     fn recording_observer(

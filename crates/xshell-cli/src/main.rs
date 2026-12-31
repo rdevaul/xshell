@@ -1,18 +1,52 @@
+// xshell's own output keeps the chat screen's left margin: every
+// `println!` and `eprintln!` in this crate goes through `chat::say`, which
+// sets each line in while the chat screen is drawn and prints as usual
+// otherwise. Defined before the modules so it covers all of them.
+macro_rules! println {
+    () => {
+        $crate::chat::say("")
+    };
+    ($($arg:tt)*) => {
+        $crate::chat::say(&format!($($arg)*))
+    };
+}
+
+macro_rules! eprintln {
+    () => {
+        $crate::chat::say_err("")
+    };
+    ($($arg:tt)*) => {
+        $crate::chat::say_err(&format!($($arg)*))
+    };
+}
+
 mod approval_keys;
 mod attach;
 mod audit;
+mod audit_setup;
 mod backlog;
+mod chat;
 mod completion;
 mod config;
 mod control;
+mod drafts;
 mod headless;
+mod live;
 mod model;
+mod picker;
 mod pty_ui;
 mod session;
 mod sessions_ui;
 mod skills;
+mod splash;
+
+/// The welcome screen's hash, for the chat's thinking dot.
+pub(crate) fn splash_hash(a: i32, b: i32) -> u32 {
+    splash::hash(a, b, 0x51ed)
+}
 mod tools;
 mod turn;
+mod typo;
 mod util;
 mod view;
 
@@ -87,14 +121,18 @@ struct Args {
     approval_policy: Option<PathBuf>,
 
     #[arg(
-        long,
+        long = "approval",
         global = true,
         env = "XSHELL_APPROVAL",
         value_enum,
-        default_value = "ask",
         help = "Approval policy: ask (prompt, default), auto (run all but writes to sensitive \
-paths), auto-sensitive (run all), off (deny shell)"
+paths), auto-sensitive (run all), off (deny shell). Unset, [agent] approval in the \
+configuration chooses"
     )]
+    approval_choice: Option<ApprovalPolicy>,
+
+    /// The policy in force: `approval_choice`, else the configuration's.
+    #[arg(skip)]
     approval: ApprovalPolicy,
 
     #[arg(
@@ -143,6 +181,9 @@ enum Command {
     /// Install, list, check and remove the session host's signed skills
     /// (see docs/signed-skills.md).
     Skills(skills::SkillsArgs),
+    /// Open the welcome screen to check the model or add one, then start
+    /// the shell (see docs/welcome-screen.md).
+    Setup,
 }
 
 #[tokio::main]
@@ -164,6 +205,40 @@ async fn main() -> std::process::ExitCode {
 
 async fn run() -> Result<()> {
     let mut args = Args::parse();
+    if let Some(Command::Skills(skills)) = args
+        .command
+        .take_if(|command| matches!(command, Command::Skills(_)))
+    {
+        let config = args.config.clone();
+        let code =
+            tokio::task::spawn_blocking(move || skills::run(config.as_deref(), skills)).await??;
+        std::process::exit(code);
+    }
+    // The welcome screen, before anything else is set up. It is skipped
+    // when the command line already names the model to use.
+    let setup = matches!(args.command, Some(Command::Setup));
+    if setup {
+        args.command = None;
+    }
+    let chose_model = args.provider.is_some() || args.model.is_some() || args.base_url.is_some();
+    if args.command.is_none() && (setup || !chose_model) && splash::wanted(setup) {
+        match splash::run(args.config.as_deref(), args.profile.as_deref(), setup)? {
+            splash::Outcome::Quit => return Ok(()),
+            splash::Outcome::Start(Some(session)) => args.session = Some(session),
+            splash::Outcome::Start(None) => {}
+        }
+    }
+    // The approval policy: the command line's or XSHELL_APPROVAL, else the
+    // configuration's [agent] approval (the welcome screen's setup writes
+    // it), clamped by high security mode.
+    let configured = XshellConfig::load(args.config.as_deref())
+        .map(|(config, _)| config.agent)
+        .unwrap_or_default();
+    let (approval, note) = configured.approval(args.approval_choice);
+    if let Some(note) = note {
+        eprintln!("xshell: {note}");
+    }
+    args.approval = approval;
     if args.approve_sensitive_writes {
         match args.approval {
             ApprovalPolicy::Auto | ApprovalPolicy::AutoSensitive => {
@@ -178,15 +253,6 @@ async fn run() -> Result<()> {
                 std::process::exit(2);
             }
         }
-    }
-    if let Some(Command::Skills(skills)) = args
-        .command
-        .take_if(|command| matches!(command, Command::Skills(_)))
-    {
-        let config = args.config.clone();
-        let code =
-            tokio::task::spawn_blocking(move || skills::run(config.as_deref(), skills)).await??;
-        std::process::exit(code);
     }
     if let Some(command) = args.command.take() {
         let interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -222,14 +288,21 @@ async fn run() -> Result<()> {
                 headless::job(headless::JobCommand::Cancel, shared, job, interrupted)
             }
             Command::Skills(_) => unreachable!("skills commands are run above"),
+            Command::Setup => unreachable!("setup is run above"),
         })
         .await?;
         std::process::exit(code);
     }
-    let (model_config, config_path) = XshellConfig::load(args.config.as_deref())?;
+    let (mut model_config, config_path) = XshellConfig::load(args.config.as_deref())?;
+    // The built-in guide to xshell, after the system prompt, when the
+    // configuration asks for it.
+    if model_config.agent.guide {
+        args.system_prompt = config::with_guide(&args.system_prompt);
+    }
     let render_options =
         RenderOptions::resolve(&model_config.rendering, args.markdown, args.color)?;
     let pty_escape = xshell_pty::parse_escape_prefix(&model_config.session_fabric.pty_escape)?;
+    live::configure(model_config.agent.during_turn);
     if let Some(warning) = pty_escape_warning(&model_config.session_fabric.pty_escape, pty_escape) {
         eprintln!("{warning}");
     }
@@ -333,22 +406,37 @@ async fn run() -> Result<()> {
     let mut editor = Editor::<XshellHelper, DefaultHistory>::new()
         .context("could not initialize terminal input")?;
     let controller_actions = bind_controller_keys(&mut editor, pty_escape);
+    // Ctrl-D leaves xshell even with text on the line (unless it is the
+    // escape prefix).
+    if pty_escape != 0x04 {
+        completion::bind_quit_key(&mut editor);
+    }
     editor.set_helper(Some(XshellHelper::new(cwd.clone(), model_profiles)));
     refresh_session_completions(&mut sessions, &mut editor);
     refresh_shell_completions(&sessions, &mut editor);
 
-    println!("xshell local prototype — //help for commands; //quit or Ctrl-D to exit");
-    if config_path.exists() {
-        println!("config: {}", config_path.display());
-    }
-    print_status(
-        agent.as_ref(),
-        &active_model,
-        &audit,
-        &sessions,
-        &cwd,
-        args.approval,
+    // The chat screen: header bar, model bar, and the transcript between
+    // them, set in by a margin; //status reports what the old start-up
+    // block printed.
+    let _frame = chat::enter(
+        &session_label(&sessions),
+        &compact_path(&cwd),
+        &active_model.model,
+        active_model.context_tokens,
     );
+    let render_options = if chat::active() {
+        render_options.narrower(chat::MARGIN.len() + chat::RIGHT_PAD)
+    } else {
+        render_options
+    };
+    // The first few sessions say how to get help and how to leave.
+    if take_help_hint() {
+        println!(
+            "{}//help for commands; //quit or Ctrl-D to exit\n",
+            chat::MARGIN
+        );
+    }
+    let mut first_prompt = true;
 
     resume_active_session(
         &mut sessions,
@@ -395,22 +483,54 @@ async fn run() -> Result<()> {
                 xshell_session::SessionActivity::AgentTurn { .. } => " agent-active",
                 xshell_session::SessionActivity::InteractiveProcess { .. } => " interactive",
             });
-        let prompt = format!(
-            "[{}{} {} {}] › ",
-            session_label(&sessions),
-            activity,
-            active_model_label(&active_model),
-            compact_path(&cwd)
-        );
+        // The session, model and directory are in the header and model
+        // bar; the prompt names only a session that is busy.
+        let prompt = if activity.is_empty() {
+            chat::prompt().to_owned()
+        } else {
+            format!("[{}{activity}] › ", session_label(&sessions))
+        };
 
-        let line = match if sticky_shell {
+        chat::set_place(&session_label(&sessions), &compact_path(&cwd));
+        chat::watch_recaps(sessions.local_active());
+        chat::set_model(&active_model.model, active_model.context_tokens);
+        chat::before_prompt(first_prompt);
+        first_prompt = false;
+        // A draft left in this session's input line comes back; messages
+        // queued during the last turn go now, as the next turn.
+        let draft_key = drafts_key(&sessions);
+        let queued = live::take_next();
+        let draft = drafts::get(&draft_key);
+        let sent_for_the_person = queued.is_some();
+        let read = if let Some(queued) = queued {
+            chat::show_input(&queued);
+            Ok(queued)
+        } else if let Some(draft) = &draft {
+            editor.readline_with_initial(&prompt, (draft.as_str(), ""))
+        } else if sticky_shell {
             editor.readline_with_initial(&prompt, ("$", ""))
         } else {
             editor.readline(&prompt)
-        } {
-            Ok(line) => line,
+        };
+        let line = match read {
+            Ok(line) => {
+                if !sent_for_the_person {
+                    chat::echo_input(&line, &prompt);
+                }
+                // A message sent takes the draft with it. A //command
+                // (switching sessions, say) leaves it for when the person
+                // comes back.
+                if draft.is_some() && !line.trim_start().starts_with("//") {
+                    drafts::clear(&draft_key);
+                }
+                line
+            }
+            Err(ReadlineError::Interrupted) if completion::take_quit() => break "eof",
             Err(ReadlineError::Interrupted) => {
                 if let Some(action) = controller_actions.take() {
+                    // Leaving the prompt for another session keeps what
+                    // was typed as this session's draft.
+                    drafts::set(&draft_key, &controller_actions.take_line());
                     match action {
                         xshell_pty::ControllerAction::Help => {
                             print_controller_help()?;
@@ -463,6 +583,8 @@ async fn run() -> Result<()> {
                     continue;
                 }
                 println!("^C");
+                // Ctrl-C at the prompt drops the line, and its draft.
+                drafts::clear(&draft_key);
                 continue;
             }
             Err(ReadlineError::Eof) => break "eof",
@@ -473,7 +595,59 @@ async fn run() -> Result<()> {
             let _ = editor.add_history_entry(line.as_str());
         }
 
+        // A mistyped //command: offer the nearest one; ⏎ runs it instead.
+        let line = match classify_input(&line) {
+            InputRoute::Control(ControlCommand::Unknown { name, .. }) => {
+                match typo::suggest(&name) {
+                    Some(command)
+                        if typo::confirm(&format!("//{name}"), &format!("//{command}")) =>
+                    {
+                        typo::corrected(&line, &name, command)
+                    }
+                    Some(_) => continue,
+                    None => line,
+                }
+            }
+            _ => line,
+        };
         let route = apply_sticky_shell_mode(classify_input(&line), &mut sticky_shell);
+        // //sessions, //session and //resume open the session picker;
+        // //resume NAME switches straight to it.
+        let route = match route {
+            InputRoute::Control(ControlCommand::Resume(names)) if !names.is_empty() => {
+                InputRoute::Control(ControlCommand::Switch(names))
+            }
+            InputRoute::Control(ControlCommand::Sessions | ControlCommand::Resume(_))
+                if !sessions.enabled() && chat::active() =>
+            {
+                match sessions_ui::pick_local_session() {
+                    Some(route) => route,
+                    None => continue,
+                }
+            }
+            // //models (and //model list) open the model picker.
+            InputRoute::Control(ControlCommand::Model(model_args))
+                if model_args == ["list"] && chat::active() =>
+            {
+                match sessions_ui::pick_model(&model_config, &active_model) {
+                    Some(route) => route,
+                    None => continue,
+                }
+            }
+            InputRoute::Control(ControlCommand::Sessions | ControlCommand::Resume(_))
+                if sessions.enabled() && chat::active() =>
+            {
+                match sessions_ui::pick_session(&mut sessions) {
+                    Ok(Some(route)) => route,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        eprintln!("xshell: {}", crate::util::shown(&error));
+                        continue;
+                    }
+                }
+            }
+            route => route,
+        };
         if !matches!(route, InputRoute::Empty) {
             // Control commands never reach the daemon; always record them.
             // Agent and shell input is recorded by whichever process runs it.
@@ -616,6 +790,95 @@ async fn run() -> Result<()> {
                 }
                 break "quit";
             }
+            // //audit on sets auditing up. Turning it off is a change to the
+            // configuration only, so an agent typing //audit off cannot
+            // stop the record.
+            InputRoute::Control(ControlCommand::Audit(audit_args)) if audit_args == ["off"] => {
+                if model_config.audit.enabled {
+                    eprintln!(
+                        "xshell: auditing stays on until the configuration says otherwise: \
+                         [audit] enabled = false in {}, then start xshell again",
+                        crate::util::compact_path(&config_path)
+                    );
+                } else {
+                    println!("auditing is off");
+                }
+            }
+            InputRoute::Control(ControlCommand::Audit(audit_args)) if audit_args == ["on"] => {
+                if model_config.audit.enabled {
+                    println!("auditing is already on · //audit browses the trail");
+                    continue;
+                }
+                crate::chat::notice("starting the audit service…");
+                let paths = match audit_setup::turn_on(&config_path) {
+                    Ok(paths) => paths,
+                    Err(error) => {
+                        eprintln!("xshell: auditing is not on: {}", crate::util::shown(&error));
+                        continue;
+                    }
+                };
+                match XshellConfig::load(Some(&config_path)) {
+                    Ok((fresh, _)) => model_config.audit = fresh.audit,
+                    Err(error) => {
+                        eprintln!("xshell: {}", crate::util::shown(&error));
+                        continue;
+                    }
+                }
+                // This process records from now on.
+                match AuditRuntime::start(&model_config.audit) {
+                    Ok(started) => {
+                        audit = started;
+                        if sessions.enabled() {
+                            audit.delegate_execution_events();
+                        }
+                        audit.append(AuditEvent::SessionStarted {
+                            client_version: env!("CARGO_PKG_VERSION").into(),
+                            cwd: cwd.display().to_string(),
+                            model_profile: active_model_label(&active_model).into(),
+                            provider: format!("{:?}", active_model.provider),
+                            model: active_model.model.clone(),
+                            endpoint: active_model.base_url.clone(),
+                            system_prompt: args.system_prompt.clone(),
+                            approval: args.approval.to_string(),
+                        })?;
+                        audit_logical_session_attached(&mut audit, &sessions, "audit on")?;
+                    }
+                    Err(error) => {
+                        eprintln!("xshell: {}", crate::util::shown(&error));
+                        continue;
+                    }
+                }
+                println!(
+                    "auditing is on · signed logs in {} · //audit browses them",
+                    paths.directory.display()
+                );
+                println!(
+                    "the service runs as you: it shows accidents and changes from other \
+                     accounts, not ones made as you (docs/auditing.md has the protected setup)"
+                );
+                if sessions.enabled() {
+                    // xshelld reads the configuration when it starts.
+                    let restart = crate::chat::ask(
+                        "restart xshelld and xshell so sessions are recorded too?",
+                        "⏎ restart now (ends the chats it holds) · esc later",
+                    );
+                    if restart.is_some_and(|answer| answer.is_empty()) {
+                        restart_with_audit();
+                    } else {
+                        println!("xshelld records once it restarts: xshelld service restart");
+                    }
+                }
+            }
+            // //audit status reports; //audit [SESSION] opens the browser.
+            InputRoute::Control(ControlCommand::Audit(audit_args))
+                if audit_args.first().is_none_or(|first| first != "status") =>
+            {
+                if let Err(error) =
+                    audit::browse(&model_config.audit, audit_args.first().map(String::as_str))
+                {
+                    crate::chat::notice(&crate::util::shown(&error));
+                }
+            }
             InputRoute::Control(ControlCommand::History) => {
                 for (index, entry) in editor.history().iter().enumerate() {
                     println!("{:>5}  {entry}", index + 1);
@@ -751,6 +1014,12 @@ async fn run() -> Result<()> {
                     }
                     Err(error) => eprintln!("xshell: {}", crate::util::shown(&error)),
                 }
+            }
+            InputRoute::Control(ControlCommand::Name(name_args)) => {
+                if let Err(error) = sessions_ui::name_session(&mut sessions, &name_args) {
+                    crate::chat::notice(&crate::util::shown(&error));
+                }
+                refresh_session_completions(&mut sessions, &mut editor);
             }
             InputRoute::Control(ControlCommand::New(session_args)) => {
                 match create_session(
@@ -926,6 +1195,9 @@ async fn run() -> Result<()> {
                         continue;
                     }
                 };
+                chat::turn_started(message.len());
+                live::set_model_steers(agent.supports_steering());
+                live::set_history(editor.history().iter().cloned().collect());
                 if sessions.enabled() {
                     // Pending attachments go with this message, whether or
                     // not the session host accepts it.
@@ -955,7 +1227,10 @@ async fn run() -> Result<()> {
                         let _ = audit.append_execution(AuditEvent::AgentError {
                             message: format!("{error:#}"),
                         });
-                        eprintln!("xshell agent error: {}", crate::util::shown(&error));
+                        chat::agent_error(&crate::util::shown(&error));
+                        chat::turn_finished(true);
+                    } else {
+                        chat::turn_finished(false);
                     }
                     continue;
                 }
@@ -973,18 +1248,26 @@ async fn run() -> Result<()> {
                     &turn_policy,
                     &mut audit,
                     render_options,
+                    pty_escape,
                 )
                 .await
                 {
                     let _ = audit.append(AuditEvent::AgentError {
                         message: format!("{error:#}"),
                     });
-                    eprintln!("xshell agent error: {}", crate::util::shown(&error));
+                    chat::agent_error(&crate::util::shown(&error));
+                    chat::turn_finished(true);
+                } else {
+                    chat::turn_finished(false);
                 }
             }
             InputRoute::StickyShell(_) => {
                 unreachable!("sticky shell routes are normalized before dispatch")
             }
+        }
+        // What was sent during a turn joins the input history.
+        for sent in live::take_sent() {
+            let _ = editor.add_history_entry(sent.as_str());
         }
         if let Err(error) = sessions.sync(&active_model, &cwd, &history) {
             eprintln!("xshell: {}", crate::util::shown(&error));
@@ -993,6 +1276,14 @@ async fn run() -> Result<()> {
 
     sessions.sync(&active_model, &cwd, &history)?;
     audit.close(exit_reason)
+}
+
+/// Whose draft the input line holds: the active session's, or this
+/// process's own without a session host.
+pub(crate) fn drafts_key(sessions: &session::SessionRuntime) -> String {
+    sessions
+        .active()
+        .map_or_else(|| drafts::LOCAL.to_owned(), |session| session.id.clone())
 }
 
 /// The limit profile that applies to the next turn, and its limits.
@@ -1019,6 +1310,36 @@ fn pty_escape_warning(configured: &str, escape_prefix: u8) -> Option<String> {
          that key no longer reaches the prompt or an attached program. \
          Press it twice to send it literally, or choose another prefix."
     ))
+}
+
+/// Restart xshelld so it reads the configuration again, then start this
+/// xshell over in its place, with the same arguments.
+fn restart_with_audit() {
+    use std::os::unix::process::CommandExt;
+    let xshelld = splash::daemon::find();
+    let Some(xshelld) = xshelld else {
+        eprintln!("xshell: xshelld is not installed beside xshell; restart it by hand");
+        return;
+    };
+    let status = std::process::Command::new(&xshelld)
+        .args(["service", "restart"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !status.is_ok_and(|status| status.success()) {
+        eprintln!("xshell: xshelld did not restart: run xshelld service restart");
+        return;
+    }
+    chat::leave_now();
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let error = std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .exec();
+    std::eprintln!("xshell: could not start again: {error}; start xshell yourself");
+    std::process::exit(1);
 }
 
 #[cfg(test)]

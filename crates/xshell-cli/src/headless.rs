@@ -1141,6 +1141,9 @@ give its approval_key; denied",
                 "reason": reason,
             })));
         }
+        ExecutionEvent::Steered { message } => {
+            output.event(tagged(json!({"event": "steered", "message": message})));
+        }
         ExecutionEvent::CredentialRefreshed { profile, reason } => {
             output.event(tagged(json!({
                 "event": "credential_refreshed",

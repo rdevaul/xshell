@@ -771,6 +771,24 @@ impl SessionClient {
         }
     }
 
+    /// Hand `message` to the running turn `turn_id` (docs/steering.md). Sends
+    /// the turn's approval key, which only the client that submitted it
+    /// holds. Fails, and nothing reaches the turn, when the daemon is too
+    /// old, the turn has ended, or its model does not take messages mid-turn.
+    pub fn steer(&mut self, session_id: String, turn_id: String, message: String) -> Result<()> {
+        let approval_key = self.approval_key(&turn_id).map(str::to_owned);
+        self.send(&ClientRequest::Steer {
+            session_id,
+            turn_id,
+            message,
+            approval_key,
+        })?;
+        match self.receive()? {
+            ServerResponse::SteeringAccepted => Ok(()),
+            response => response_error("steering", response),
+        }
+    }
+
     pub fn cancel(&mut self, session_id: String, turn_id: String) -> Result<()> {
         self.send(&ClientRequest::Cancel {
             session_id,
@@ -854,6 +872,14 @@ impl SessionClient {
         match self.receive()? {
             ServerResponse::Detached { session_id } => Ok(session_id),
             response => response_error("detach", response),
+        }
+    }
+
+    pub fn rename(&mut self, session_id: String, name: String) -> Result<SessionDescriptor> {
+        self.send(&ClientRequest::Rename { session_id, name })?;
+        match self.receive()? {
+            ServerResponse::Updated { session } => Ok(session),
+            response => response_error("rename", response),
         }
     }
 
@@ -1405,6 +1431,28 @@ mod tests {
         );
         // Every request this build has is one its oldest peer serves.
         assert!(ClientRequest::List.since_protocol() <= crate::MIN_SESSION_PROTOCOL_VERSION);
+        // Renaming is sent only to a daemon that knows it.
+        let rename = ClientRequest::Rename {
+            session_id: "s".into(),
+            name: "n".into(),
+        };
+        assert_eq!(rename.since_protocol(), crate::RENAME_PROTOCOL_VERSION);
+        assert!(check_request_protocol(rename.since_protocol(), 43, "old-host").is_err());
+        assert!(check_request_protocol(rename.since_protocol(), 44, "new-host").is_ok());
+        // Steering too: an older daemon gets no such request, and the
+        // client queues the message instead.
+        let steer = ClientRequest::Steer {
+            session_id: "s".into(),
+            turn_id: "t".into(),
+            message: "m".into(),
+            approval_key: None,
+        };
+        assert_eq!(steer.since_protocol(), crate::STEER_PROTOCOL_VERSION);
+        assert!(check_request_protocol(steer.since_protocol(), 45, "old-host").is_err());
+        assert!(
+            check_request_protocol(steer.since_protocol(), crate::STEER_PROTOCOL_VERSION, "new")
+                .is_ok()
+        );
     }
 
     #[test]
