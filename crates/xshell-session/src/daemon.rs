@@ -1467,6 +1467,16 @@ fn process_request(
             execution.cancel(&session_id, &turn_id)?;
             Ok(ServerResponse::CancellationAccepted)
         }
+        ClientRequest::Steer {
+            session_id,
+            turn_id,
+            message,
+            approval_key,
+        } => {
+            require_current(attached_session, &session_id)?;
+            execution.steer(&session_id, &turn_id, message, approval_key.as_deref())?;
+            Ok(ServerResponse::SteeringAccepted)
+        }
         ClientRequest::LocateTurn { turn_id } => Ok(ServerResponse::TurnLocated {
             location: execution.locate_turn(&turn_id)?,
         }),

@@ -67,7 +67,14 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 //
 // Version 45 adds `recap` on `SessionDescriptor`. The minimum stays: an
 // older client ignores the field, and an older daemon sends none.
-pub const SESSION_PROTOCOL_VERSION: u32 = 45;
+//
+// Version 46 adds `ClientRequest::Steer` and `ExecutionEvent::Steered`
+// (docs/steering.md). The minimum stays: a client does not send the request
+// to an older daemon, and queues the message for the next turn instead; an
+// older client is not sent the event.
+pub const SESSION_PROTOCOL_VERSION: u32 = 46;
+/// The protocol that added steering a running turn.
+pub const STEER_PROTOCOL_VERSION: u32 = 46;
 /// The protocol that added renaming a session.
 pub const RENAME_PROTOCOL_VERSION: u32 = 44;
 
@@ -919,6 +926,9 @@ impl SessionEventKind {
                 // A client that never sees it sees a pause and then the
                 // response, as before retries existed.
                 ExecutionEvent::ProviderRetry { .. } => 38,
+                // Only a client that steers needs it; one that cannot never
+                // sends a message to steer with.
+                ExecutionEvent::Steered { .. } => STEER_PROTOCOL_VERSION,
             },
             Self::TurnStarted { .. }
             | Self::ShellOutput { .. }

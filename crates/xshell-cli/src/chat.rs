@@ -293,9 +293,226 @@ fn redraw_after_resize(columns: usize, rows: usize) {
 /// rule and the model bar; subagent rows go below these.
 const BAR_ROWS: usize = 5;
 
-/// All the rows under the scroll region, subagents' included.
+/// All the rows under the scroll region: the live input's and the
+/// subagents' included.
 fn bar_rows() -> usize {
-    BAR_ROWS + extra_rows()
+    BAR_ROWS + live_rows() + extra_rows()
+}
+
+/// What the input rows show while a turn runs (docs/steering.md): the line
+/// being typed, and a message sent during the turn that has not reached the
+/// model yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LiveView {
+    /// The line being typed.
+    pub(crate) line: String,
+    /// The oldest message still waiting, and its state ("queued",
+    /// "steering…").
+    pub(crate) pending: Option<(String, &'static str)>,
+    /// How many more wait behind it.
+    pub(crate) more: usize,
+    /// Whether Enter steers the turn (or queues the message): the empty
+    /// line's hint says which.
+    pub(crate) steers: bool,
+}
+
+/// The input rows while a turn runs; `None` outside a turn.
+static LIVE: Mutex<Option<LiveView>> = Mutex::new(None);
+
+/// Rows the live input takes: the input line, and the waiting message
+/// above it.
+fn live_rows() -> usize {
+    LIVE.lock()
+        .ok()
+        .and_then(|live| {
+            live.as_ref()
+                .map(|view| 1 + usize::from(view.pending.is_some()))
+        })
+        .unwrap_or(0)
+}
+
+/// Show (or update) the input rows during a turn. Rows are added or taken
+/// away as a waiting message comes and goes, the transcript moving up out
+/// of their way; otherwise only the input rows are drawn again.
+pub(crate) fn live_show(view: LiveView) {
+    if !active() {
+        return;
+    }
+    let before = bar_rows();
+    let changed = LIVE
+        .lock()
+        .map(|mut live| {
+            let changed = live.as_ref() != Some(&view);
+            *live = Some(view);
+            changed
+        })
+        .unwrap_or(false);
+    if bar_rows() != before {
+        relayout(before);
+    } else if changed {
+        redraw_live();
+    }
+}
+
+/// The turn ended: the input rows go, and the transcript has its rows back.
+pub(crate) fn live_hide() {
+    let before = bar_rows();
+    if let Ok(mut live) = LIVE.lock() {
+        *live = None;
+    }
+    relayout(before);
+}
+
+/// Draw the input rows in place.
+fn redraw_live() {
+    let (columns, rows) = size();
+    if rows < 8 {
+        return;
+    }
+    let Some(view) = LIVE.lock().ok().and_then(|live| live.clone()) else {
+        return;
+    };
+    let _drawing = DRAWING.lock();
+    let base = rows - extra_rows();
+    write_now(&format!(
+        "\x1b[?25l\x1b7{}\x1b8{}",
+        live_body(&view, columns, base),
+        cursor_back()
+    ));
+}
+
+/// The input rows at their places above the blank row over the session
+/// row: the input line at `base - 4`, the waiting message above it.
+fn live_body(view: &LiveView, columns: usize, base: usize) -> String {
+    let mut out = format!(
+        "\x1b[{};1H\x1b[2K{}",
+        base - 4,
+        clip(&live_input_line(view, columns), columns)
+    );
+    if let Some((text, state)) = &view.pending {
+        out.push_str(&format!(
+            "\x1b[{};1H\x1b[2K{}",
+            base - 5,
+            clip(&pending_line(text, state, view.more, columns), columns)
+        ));
+    }
+    out
+}
+
+/// The input line during a turn: the prompt as it stands between turns,
+/// the text typed (its end, when it is longer than the row), and a block
+/// where the next character goes. The terminal's own cursor stays with the
+/// transcript, which is still being written.
+pub(crate) fn live_input_line(view: &LiveView, columns: usize) -> String {
+    let room = columns
+        .saturating_sub(PROMPT.chars().count() + RIGHT_PAD + 2)
+        .max(4);
+    let chars: Vec<char> = view.line.chars().filter(|ch| !ch.is_control()).collect();
+    let shown: String = if chars.len() > room {
+        std::iter::once('…')
+            .chain(chars[chars.len() - (room - 1)..].iter().copied())
+            .collect()
+    } else {
+        chars.iter().collect()
+    };
+    if !styled() {
+        return format!("› {shown}_");
+    }
+    let hint = if view.line.is_empty() {
+        let hint = if view.steers {
+            "type to steer the agent"
+        } else {
+            "type a message for the next turn"
+        };
+        format!(" {}{hint}{RESET}", dim())
+    } else {
+        String::new()
+    };
+    format!(
+        "\x1b[1m▌{RESET} \x1b[1m{}›{RESET} {shown}\x1b[7m \x1b[27m{hint}",
+        hot_red()
+    )
+}
+
+/// A message waiting to reach the model: grey, in the margin, with its
+/// state at the right margin.
+pub(crate) fn pending_line(text: &str, state: &str, more: usize, columns: usize) -> String {
+    let state = if more > 0 {
+        format!("{state} +{more}")
+    } else {
+        state.to_owned()
+    };
+    let one_line: String = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let room = columns
+        .saturating_sub(MARGIN.len() + 2 + RIGHT_PAD + state.chars().count() + 3)
+        .max(4);
+    let shown: String = if one_line.chars().count() > room {
+        let mut cut: String = one_line.chars().take(room - 1).collect();
+        cut.push('…');
+        cut
+    } else {
+        one_line
+    };
+    let gap = columns
+        .saturating_sub(
+            MARGIN.len() + 2 + shown.chars().count() + state.chars().count() + RIGHT_PAD,
+        )
+        .max(1);
+    if !styled() {
+        return format!("{MARGIN}› {shown}{}{state}", " ".repeat(gap));
+    }
+    format!(
+        "{MARGIN}{}› {shown}{RESET}{}{}{state}{RESET}",
+        grey(),
+        " ".repeat(gap),
+        dim()
+    )
+}
+
+/// A message sent during the turn reached the model: it joins the
+/// transcript as an input, where the turn took it.
+pub(crate) fn echo_steered(text: &str) {
+    if !active() {
+        std::println!("› {}", xshell_view::sanitize_terminal_text(text));
+        return;
+    }
+    let lead = if AT_LINE_START.swap(true, Ordering::Relaxed) {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    let clean = xshell_view::sanitize_terminal_text(text).replace('\n', " ");
+    write_now(&format!("\x1b[0m{lead}{}\n", input_lines(&clean, size().0)));
+}
+
+/// A note from xshell during a turn, in the margin, on a line of its own
+/// even when the reply has stopped mid-line.
+pub(crate) fn turn_notice(text: &str) {
+    if active() {
+        let lead = if AT_LINE_START.swap(true, Ordering::Relaxed) {
+            ""
+        } else {
+            "\n"
+        };
+        write_now(&format!("{lead}{TOOL_INDENT}{}{text}{RESET}\n", grey()));
+    } else {
+        std::eprintln!("xshell: {text}");
+    }
+}
+
+/// An input xshell sends on the person's behalf (a message queued during the
+/// last turn): shown as if typed at the prompt.
+pub(crate) fn show_input(line: &str) {
+    if !active() {
+        std::println!("› {line}");
+        return;
+    }
+    let clean = xshell_view::sanitize_terminal_text(line).replace('\n', " ");
+    write_now(&format!("\x1b[0m{}\n", input_lines(&clean, size().0)));
+    SPACED.store(false, Ordering::Relaxed);
 }
 
 /// The session whose recap the chat shows: the local daemon's socket and
@@ -383,9 +600,10 @@ fn pin_recap(title: &str, summary: &str) {
     ));
 }
 
-/// The turn ended: a pinned recap goes into the transcript, under the
-/// reply, and leaves the foot of the screen.
-fn unpin_recap() {
+/// The turn ended, or the person sent a message during it: a pinned recap
+/// goes into the transcript, under the reply so far, and leaves the foot of
+/// the screen. A reply that stopped mid-line keeps its line.
+pub(crate) fn unpin_recap() {
     let Some((title, summary)) = PINNED.lock().ok().and_then(|mut pinned| pinned.take()) else {
         return;
     };
@@ -393,9 +611,14 @@ fn unpin_recap() {
     if rows < 8 {
         return;
     }
+    let lead = if AT_LINE_START.swap(true, Ordering::Relaxed) {
+        "\r\x1b[K"
+    } else {
+        "\n"
+    };
     let _drawing = DRAWING.lock();
     write_now(&format!(
-        "\r\x1b[K{}\x1b[K\n{}",
+        "{lead}{}\x1b[K\n{}",
         recap_line(&title, &summary, columns),
         bars_text(columns, rows)
     ));
@@ -665,15 +888,22 @@ fn bars_body(columns: usize, rows: usize) -> String {
         .and_then(|pinned| pinned.clone())
         .map(|(title, summary)| recap_line(&title, &summary, columns))
         .unwrap_or_default();
+    // During a turn the input rows sit under the pinned recap, above the
+    // blank row over the session row.
+    let live = LIVE.lock().ok().and_then(|live| live.clone());
+    let lift = live_rows();
     let mut out = format!(
         "\x1b[{};1H\x1b[2K{pinned}\x1b[{};1H\x1b[2K\x1b[{};1H{}\x1b[K\x1b[{};1H\x1b[2K{}",
-        base - 4,
+        base - 4 - lift,
         base - 3,
         base - 2,
         header_line(columns),
         base - 1,
         clip(&rule, columns),
     );
+    if let Some(view) = &live {
+        out.push_str(&live_body(view, columns, base));
+    }
     for (offset, line) in model_rows(&bars, columns).iter().enumerate() {
         out.push_str(&format!(
             "\x1b[{};1H{}\x1b[K",
@@ -935,7 +1165,7 @@ pub(crate) fn turn_finished(failed: bool) {
     WORKING.store(false, Ordering::Relaxed);
     unpin_recap();
     // Subagents end with their turn.
-    let before = extra_rows();
+    let before = bar_rows();
     if let Ok(mut subs) = SUBS.lock() {
         let left: u64 = subs.iter().map(Sub::tokens).sum();
         SUB_DONE_TOKENS.fetch_add(left, Ordering::Relaxed);
@@ -1312,7 +1542,7 @@ pub(crate) fn subagent_started(agent: &str, model: Option<&str>) {
         agent.len() as i32 * 131 + agent.bytes().map(i32::from).sum::<i32>(),
         nanos as i32,
     );
-    let before = extra_rows();
+    let before = bar_rows();
     if let Ok(mut subs) = SUBS.lock() {
         // Its start can be reported twice (the live turn and its backlog).
         if subs.iter().any(|sub| sub.agent == agent) {
@@ -1357,7 +1587,7 @@ pub(crate) fn subagent_event(agent: &str, event: &xshell_execution::ExecutionEve
 
 /// A subagent came back: its row goes, its tokens stay in the session's.
 pub(crate) fn subagent_finished(agent: &str) {
-    let before = extra_rows();
+    let before = bar_rows();
     if let Ok(mut subs) = SUBS.lock() {
         let mut done = 0;
         subs.retain(|sub| {
@@ -1372,36 +1602,36 @@ pub(crate) fn subagent_finished(agent: &str) {
     relayout(before);
 }
 
-/// The rows under the scroll region changed from `before` subagent rows:
+/// The rows under the scroll region changed from `before` rows in all:
 /// move the scroll region's foot and draw the bottom rows again. More rows
 /// first scroll the transcript up out of their way (index at the region's
 /// foot), so nothing written is covered; fewer rows clear the ones that
 /// were bars. The cursor stays with the text it was on.
 fn relayout(before: usize) {
-    let after = extra_rows();
+    let after = bar_rows();
     if after == before || !active() {
         return;
     }
     let (columns, rows) = size();
-    if rows < 8 + after {
+    if rows < 3 + after {
         return;
     }
     let _drawing = DRAWING.lock();
     let mut out = String::from("\x1b[?25l\x1b[0m");
     if after > before {
         let grow = after - before;
-        let foot = rows - BAR_ROWS - before;
+        let foot = rows - before;
         out.push_str(&format!(
             "\x1b7\x1b[{foot};1H{}\x1b8\x1b[{grow}A\x1b7",
             "\x1bD".repeat(grow)
         ));
     } else {
         out.push_str("\x1b7");
-        for row in rows - BAR_ROWS - before + 1..=rows {
+        for row in rows - before + 1..=rows {
             out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
         }
     }
-    out.push_str(&format!("\x1b[1;{}r", rows - BAR_ROWS - after));
+    out.push_str(&format!("\x1b[1;{}r", rows - after));
     out.push_str(&bars_body(columns, rows));
     out.push_str("\x1b8");
     out.push_str(cursor_back());

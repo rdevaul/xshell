@@ -29,7 +29,9 @@ mod chat;
 mod completion;
 mod config;
 mod control;
+mod drafts;
 mod headless;
+mod live;
 mod model;
 mod picker;
 mod pty_ui;
@@ -300,6 +302,7 @@ async fn run() -> Result<()> {
     let render_options =
         RenderOptions::resolve(&model_config.rendering, args.markdown, args.color)?;
     let pty_escape = xshell_pty::parse_escape_prefix(&model_config.session_fabric.pty_escape)?;
+    live::configure(model_config.agent.during_turn);
     if let Some(warning) = pty_escape_warning(&model_config.session_fabric.pty_escape, pty_escape) {
         eprintln!("{warning}");
     }
@@ -493,18 +496,35 @@ async fn run() -> Result<()> {
         chat::set_model(&active_model.model, active_model.context_tokens);
         chat::before_prompt(first_prompt);
         first_prompt = false;
-        let line = match if sticky_shell {
+        // A draft left in this session's input line comes back; messages
+        // queued during the last turn go now, as the next turn.
+        let draft_key = drafts_key(&sessions);
+        let queued = live::take_next();
+        let draft = drafts::get(&draft_key);
+        let read = if let Some(queued) = queued {
+            chat::show_input(&queued);
+            Ok(queued)
+        } else if let Some(draft) = &draft {
+            editor.readline_with_initial(&prompt, (draft.as_str(), ""))
+        } else if sticky_shell {
             editor.readline_with_initial(&prompt, ("$", ""))
         } else {
             editor.readline(&prompt)
-        } {
+        };
+        let line = match read {
             Ok(line) => {
+                if draft.is_some() {
+                    drafts::clear(&draft_key);
+                }
                 chat::echo_input(&line, &prompt);
                 line
             }
             Err(ReadlineError::Interrupted) if completion::take_quit() => break "eof",
             Err(ReadlineError::Interrupted) => {
                 if let Some(action) = controller_actions.take() {
+                    // Leaving the prompt for another session keeps what
+                    // was typed as this session's draft.
+                    drafts::set(&draft_key, &controller_actions.take_line());
                     match action {
                         xshell_pty::ControllerAction::Help => {
                             print_controller_help()?;
@@ -557,6 +577,8 @@ async fn run() -> Result<()> {
                     continue;
                 }
                 println!("^C");
+                // Ctrl-C at the prompt drops the line, and its draft.
+                drafts::clear(&draft_key);
                 continue;
             }
             Err(ReadlineError::Eof) => break "eof",
@@ -1168,6 +1190,8 @@ async fn run() -> Result<()> {
                     }
                 };
                 chat::turn_started(message.len());
+                live::set_model_steers(agent.supports_steering());
+                live::set_history(editor.history().iter().cloned().collect());
                 if sessions.enabled() {
                     // Pending attachments go with this message, whether or
                     // not the session host accepts it.
@@ -1218,6 +1242,7 @@ async fn run() -> Result<()> {
                     &turn_policy,
                     &mut audit,
                     render_options,
+                    pty_escape,
                 )
                 .await
                 {
@@ -1234,6 +1259,10 @@ async fn run() -> Result<()> {
                 unreachable!("sticky shell routes are normalized before dispatch")
             }
         }
+        // What was sent during a turn joins the input history.
+        for sent in live::take_sent() {
+            let _ = editor.add_history_entry(sent.as_str());
+        }
         if let Err(error) = sessions.sync(&active_model, &cwd, &history) {
             eprintln!("xshell: {}", crate::util::shown(&error));
         }
@@ -1241,6 +1270,14 @@ async fn run() -> Result<()> {
 
     sessions.sync(&active_model, &cwd, &history)?;
     audit.close(exit_reason)
+}
+
+/// Whose draft the input line holds: the active session's, or this
+/// process's own without a session host.
+pub(crate) fn drafts_key(sessions: &session::SessionRuntime) -> String {
+    sessions
+        .active()
+        .map_or_else(|| drafts::LOCAL.to_owned(), |session| session.id.clone())
 }
 
 /// The limit profile that applies to the next turn, and its limits.

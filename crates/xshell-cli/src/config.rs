@@ -253,6 +253,23 @@ pub struct AgentConfig {
     /// How long a session sits idle before its recap: "5m" by default.
     #[allow(dead_code)]
     pub recap_after: Option<String>,
+    /// What a message sent while a turn runs does: "steer" (the default)
+    /// hands it to the running turn when its model takes that, "queue"
+    /// keeps it for the next turn (docs/steering.md).
+    #[serde(default)]
+    pub during_turn: DuringTurn,
+}
+
+/// What a message sent during a turn does (`[agent] during_turn`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuringTurn {
+    /// Hand it to the running turn at its next step; queue it when the
+    /// model does not take messages mid-turn.
+    #[default]
+    Steer,
+    /// Send it as the next turn once the running one ends.
+    Queue,
 }
 
 /// Text that marks a system prompt as carrying the guide.
@@ -1442,6 +1459,17 @@ model = "m"
             XshellConfig::default().limits_name_for(None, &chat),
             "default"
         );
+    }
+
+    #[test]
+    fn during_turn_steers_unless_set_to_queue() {
+        let config: XshellConfig = toml::from_str("").unwrap();
+        assert_eq!(config.agent.during_turn, DuringTurn::Steer);
+        let config: XshellConfig = toml::from_str("[agent]\nduring_turn = \"queue\"\n").unwrap();
+        assert_eq!(config.agent.during_turn, DuringTurn::Queue);
+        let config: XshellConfig = toml::from_str("[agent]\nduring_turn = \"steer\"\n").unwrap();
+        assert_eq!(config.agent.during_turn, DuringTurn::Steer);
+        assert!(toml::from_str::<XshellConfig>("[agent]\nduring_turn = \"later\"\n").is_err());
     }
 
     #[test]

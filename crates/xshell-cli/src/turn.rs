@@ -35,12 +35,69 @@ pub(crate) fn follow_daemon_turn(
     render_options: RenderOptions,
     escape_prefix: u8,
 ) -> Result<DaemonTurnOutcome> {
+    // The input line stays live through the turn (docs/steering.md); what is
+    // typed there is the session's draft.
+    let draft_key = crate::drafts_key(sessions);
+    let mut live = (crate::chat::active() && xshell_pty::controller_is_terminal())
+        .then(|| crate::live::begin(&draft_key));
+    let outcome =
+        follow_daemon_turn_events(sessions, audit, render_options, escape_prefix, &mut live);
+    if let Some(turn) = live {
+        let completed = matches!(outcome, Ok(DaemonTurnOutcome::Completed(_)));
+        crate::live::end(turn, completed, &draft_key);
+    }
+    outcome
+}
+
+/// What was typed on the input line during a daemon turn: Enter steers the
+/// turn or queues the message, Ctrl-C cancels the turn.
+fn handle_live_input(
+    turn: &mut crate::live::LiveTurn,
+    bytes: &[u8],
+    sessions: &mut SessionRuntime,
+) {
+    for act in turn.feed(bytes) {
+        match act {
+            crate::live::Act::Interrupt => {
+                crate::chat::turn_notice("cancelling the turn (Ctrl-C)");
+                if let Err(error) = sessions.stop_current_activity() {
+                    crate::chat::turn_notice(&crate::util::shown(&error));
+                }
+            }
+            crate::live::Act::Send(text) => {
+                crate::live::dispatch(turn, text, |message| sessions.steer(message.to_owned()));
+            }
+        }
+    }
+    crate::chat::live_show(turn.view());
+}
+
+fn follow_daemon_turn_events(
+    sessions: &mut SessionRuntime,
+    audit: &mut AuditRuntime,
+    render_options: RenderOptions,
+    escape_prefix: u8,
+    live: &mut Option<crate::live::LiveTurn>,
+) -> Result<DaemonTurnOutcome> {
     let mut renderer = AgentRenderer::new(render_options);
     let mut stdout = crate::chat::Out::new();
     let mut shell_finished: Option<(String, String)> = None;
     let mut controller = xshell_pty::ControllerInput::acquire(escape_prefix)?;
     loop {
-        if let Some(action) = poll_controller_action(&mut controller)? {
+        let (typed, action) = poll_controller(&mut controller)?;
+        if !typed.is_empty() {
+            match live.as_mut() {
+                Some(turn) => handle_live_input(turn, &typed, sessions),
+                None => {
+                    // Structured agent output has no byte stream to receive
+                    // ordinary keystrokes. Ring the terminal bell instead of
+                    // silently treating them as agent or shell input.
+                    print!("\x07");
+                    io::stdout().flush()?;
+                }
+            }
+        }
+        if let Some(action) = action {
             match action {
                 xshell_pty::ControllerAction::Help => {
                     print_controller_help()?;
@@ -286,6 +343,21 @@ client, so it cannot be approved from here. Answer n to deny the call or q to en
                         }
                         // Removed by `into_innermost` above.
                         ExecutionEvent::Subagent { .. } => {}
+                        ExecutionEvent::Steered { message } => {
+                            renderer.finish(&mut stdout)?;
+                            renderer = AgentRenderer::new(render_options);
+                            crate::chat::echo_steered(&message);
+                            crate::chat::record_text(message.len());
+                            if let Some(turn) = live.as_mut() {
+                                turn.steered(&message);
+                                crate::chat::live_show(turn.view());
+                            }
+                            audit.append_execution(AuditEvent::Input {
+                                route: "steer".into(),
+                                text: message,
+                                images: Vec::new(),
+                            })?;
+                        }
                     }
                 }
                 SessionEventKind::ShellOutput { stream, text } => {
@@ -345,21 +417,14 @@ client, so it cannot be approved from here. Answer n to deny the call or q to en
     }
 }
 
-fn poll_controller_action(
+/// Keys typed since the last poll, and a controller action among them.
+fn poll_controller(
     controller: &mut Option<xshell_pty::ControllerInput>,
-) -> Result<Option<xshell_pty::ControllerAction>> {
+) -> Result<(Vec<u8>, Option<xshell_pty::ControllerAction>)> {
     let Some(controller) = controller else {
-        return Ok(None);
+        return Ok((Vec::new(), None));
     };
-    let (ignored, action) = controller.read(Duration::ZERO)?;
-    if !ignored.is_empty() {
-        // Structured agent output has no byte stream to receive ordinary
-        // keystrokes. Ring the terminal bell instead of silently treating
-        // them as agent or shell input.
-        print!("\x07");
-        io::stdout().flush()?;
-    }
-    Ok(action)
+    controller.read(Duration::ZERO)
 }
 
 pub(crate) fn print_controller_help() -> Result<()> {
@@ -512,6 +577,8 @@ pub(crate) struct LocalObserver<'a> {
     /// The subagent whose approval `approve` is about to ask for, so the
     /// prompt can name it.
     pub(crate) approval_agent: Option<String>,
+    /// The input line read while the turn runs (docs/steering.md).
+    pub(crate) live: Option<std::sync::Arc<crate::live::LocalShared>>,
 }
 
 impl<'a> LocalObserver<'a> {
@@ -526,6 +593,7 @@ impl<'a> LocalObserver<'a> {
             last_prompted: false,
             failure: None,
             approval_agent: None,
+            live: None,
         }
     }
 
@@ -739,6 +807,23 @@ impl TurnObserver for LocalObserver<'_> {
             }
             // Removed by `into_innermost` above.
             ExecutionEvent::Subagent { .. } => Ok(()),
+            ExecutionEvent::Steered { message } => {
+                let flush = self
+                    .renderer
+                    .finish(&mut stdout)
+                    .context("could not render agent response");
+                self.renderer = AgentRenderer::new(self.render_options);
+                crate::chat::echo_steered(&message);
+                crate::chat::record_text(message.len());
+                if let Some(live) = &self.live {
+                    live.steered(&message);
+                }
+                flush.and(self.audit.append(AuditEvent::Input {
+                    route: "steer".into(),
+                    text: message,
+                    images: Vec::new(),
+                }))
+            }
         };
         self.record(result);
     }
@@ -747,11 +832,26 @@ impl TurnObserver for LocalObserver<'_> {
         self.cancellation.clone()
     }
 
+    fn take_steering(&mut self) -> Vec<String> {
+        self.live
+            .as_ref()
+            .map(|live| live.take_steering())
+            .unwrap_or_default()
+    }
+
     async fn approve(&mut self, call: &ToolCall, reason: GateReason) -> ApprovalAnswer {
         if let Some(agent) = self.approval_agent.take() {
             print!("{}", agent_tag(Some(&agent)));
         }
-        let decision = match confirm_tool(call, reason) {
+        // The prompt reads a line: the input thread lets go of the terminal.
+        if let Some(live) = &self.live {
+            live.pause();
+        }
+        let answered = confirm_tool(call, reason);
+        if let Some(live) = &self.live {
+            live.resume();
+        }
+        let decision = match answered {
             Ok(decision) => decision,
             Err(error) => {
                 self.record(Err(error));
@@ -762,6 +862,7 @@ impl TurnObserver for LocalObserver<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_agent_turn(
     agent: &mut dyn AgentAdapter,
     history: &mut Vec<ChatMessage>,
@@ -770,6 +871,7 @@ pub(crate) async fn run_agent_turn(
     policy: &TurnPolicy,
     audit: &mut AuditRuntime,
     render_options: RenderOptions,
+    escape_prefix: u8,
 ) -> Result<()> {
     // This process executes, so it records the turn's authority before
     // anything runs under it, as the daemon does. The mode and limits are
@@ -785,6 +887,11 @@ pub(crate) async fn run_agent_turn(
         &[],
     ))?;
     let mut observer = LocalObserver::new(audit, render_options, cwd);
+    // What the person types while the turn runs steers it or waits for the
+    // next turn. In raw mode Ctrl-C arrives as a key, and the input thread
+    // cancels with it.
+    let live = crate::live::LocalLive::start(observer.cancellation.clone(), escape_prefix);
+    observer.live = live.as_ref().map(crate::live::LocalLive::shared);
     // Ctrl-C cancels this turn rather than ending xshell: the turn stops at
     // its next safe point and the prompt comes back.
     let cancellation = observer.cancellation.clone();
@@ -797,7 +904,12 @@ pub(crate) async fn run_agent_turn(
     let outcome =
         xshell_execution::run_agent_turn(agent, history, message, cwd, policy, &mut observer).await;
     interrupt.abort();
-    observer.finish(outcome)
+    let cancelled = observer.cancellation.is_cancelled();
+    let result = observer.finish(outcome);
+    if let Some(live) = live {
+        live.finish(result.is_ok() && !cancelled);
+    }
+    result
 }
 
 /// The session-wide compaction default, overridden by the active model's own

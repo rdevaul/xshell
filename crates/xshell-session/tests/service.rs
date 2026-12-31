@@ -5258,3 +5258,106 @@ fn f27_a_client_without_the_key_can_deny_a_call() {
     assert!(!results.iter().any(|result| result.contains("approved")));
     waiting.model_server.join().unwrap();
 }
+
+#[test]
+fn a_running_turn_takes_a_steering_message_from_the_client_that_started_it() {
+    let mut waiting = turn_waiting_for_approval();
+    // The submitter steers while the call waits; the engine takes the
+    // message before its next request.
+    waiting
+        .client
+        .steer(
+            waiting.session_id.clone(),
+            waiting.turn_id.clone(),
+            "print it twice".into(),
+        )
+        .unwrap();
+    // An empty message, or one for a turn that is not running, is refused.
+    assert!(
+        waiting
+            .client
+            .steer(
+                waiting.session_id.clone(),
+                waiting.turn_id.clone(),
+                " ".into()
+            )
+            .is_err()
+    );
+    assert!(
+        waiting
+            .client
+            .steer(
+                waiting.session_id.clone(),
+                "no-such-turn".into(),
+                "x".into()
+            )
+            .is_err()
+    );
+    // Without the turn's key, no client can steer it.
+    let key = waiting
+        .client
+        .approval_key(&waiting.turn_id)
+        .unwrap()
+        .to_owned();
+    waiting
+        .client
+        .set_approval_key(waiting.turn_id.clone(), "0".repeat(key.len()));
+    let refused = waiting
+        .client
+        .steer(
+            waiting.session_id.clone(),
+            waiting.turn_id.clone(),
+            "something else".into(),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("only the client"),
+        "{refused:#}"
+    );
+    waiting
+        .client
+        .set_approval_key(waiting.turn_id.clone(), key);
+
+    waiting
+        .client
+        .approve(
+            waiting.session_id.clone(),
+            waiting.turn_id.clone(),
+            waiting.call_id.clone(),
+            ApprovalDecision::Approve,
+            interactive(),
+        )
+        .unwrap();
+    let mut after = waiting.after;
+    let mut steered = Vec::new();
+    'follow: for _ in 0..100 {
+        let batch = waiting
+            .client
+            .events(waiting.session_id.clone(), after, 500)
+            .unwrap();
+        for event in batch.events {
+            after = event.sequence;
+            match event.event {
+                SessionEventKind::Execution {
+                    event: ExecutionEvent::Steered { message },
+                } => steered.push(message),
+                SessionEventKind::TurnCompleted => break 'follow,
+                SessionEventKind::TurnFailed { message, .. } => panic!("turn failed: {message}"),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(steered, ["print it twice"]);
+    // The message is in the session's history, after the tool result.
+    let snapshot = waiting.client.snapshot(waiting.session_id.clone()).unwrap();
+    let position = snapshot
+        .history
+        .iter()
+        .position(|message| message.content == "print it twice")
+        .expect("the steering message is in the history");
+    assert_eq!(
+        snapshot.history[position - 1].role,
+        xshell_core::MessageRole::Tool
+    );
+    waiting.model_server.join().unwrap();
+}

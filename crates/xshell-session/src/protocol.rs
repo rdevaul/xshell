@@ -78,6 +78,19 @@ pub enum ClientRequest {
         session_id: String,
         turn_id: String,
     },
+    /// Hand `message` to the running turn: the engine adds it as a user
+    /// message before its next step (docs/steering.md). Takes the turn's
+    /// approval key, like approving a call: only the client that submitted
+    /// the turn may steer it. Refused when the turn is not active or its
+    /// model does not take messages mid-turn; the client then queues the
+    /// message for the next turn.
+    Steer {
+        session_id: String,
+        turn_id: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_key: Option<String>,
+    },
     /// Where a turn is: the session running it, and its durable record once
     /// it has finished. Served to local clients only.
     LocateTurn {
@@ -231,6 +244,7 @@ impl ClientRequest {
             | Self::SkillVerify { .. }
             | Self::SkillRemove { .. } => crate::SKILLS_PROTOCOL_VERSION,
             Self::Rename { .. } => crate::RENAME_PROTOCOL_VERSION,
+            Self::Steer { .. } => crate::STEER_PROTOCOL_VERSION,
             Self::Open { .. }
             | Self::List
             | Self::Attach { .. }
@@ -294,6 +308,9 @@ pub enum ServerResponse {
     },
     ApprovalAccepted,
     CancellationAccepted,
+    /// The message was handed to the running turn. The turn reports it with
+    /// `ExecutionEvent::Steered` once the engine has taken it.
+    SteeringAccepted,
     TurnLocated {
         location: crate::TurnLocation,
     },

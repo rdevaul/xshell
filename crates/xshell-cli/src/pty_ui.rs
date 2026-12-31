@@ -27,6 +27,8 @@ pub(crate) struct TerminalFocusOutcome {
 struct PromptControllerState {
     prefix_pending: bool,
     action: Option<xshell_pty::ControllerAction>,
+    /// The line being typed when the action left the prompt.
+    line: String,
 }
 
 #[derive(Clone, Default)]
@@ -39,6 +41,17 @@ impl ControllerActionMailbox {
             .unwrap_or_else(|error| error.into_inner())
             .action
             .take()
+    }
+
+    /// The line that was being typed when the last action left the prompt.
+    pub(crate) fn take_line(&self) -> String {
+        std::mem::take(
+            &mut self
+                .0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .line,
+        )
     }
 }
 
@@ -79,14 +92,18 @@ impl ConditionalEventHandler for PromptControllerBinding {
         _event: &Event,
         _repeat: RepeatCount,
         _positive: bool,
-        _context: &EventContext,
+        context: &EventContext,
     ) -> Option<Cmd> {
         let mut state = self
             .mailbox
             .0
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        route_prompt_binding(&mut state, self.kind)
+        let command = route_prompt_binding(&mut state, self.kind);
+        if command == Some(Cmd::Interrupt) {
+            context.line().clone_into(&mut state.line);
+        }
+        command
     }
 }
 

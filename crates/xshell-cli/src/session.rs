@@ -705,6 +705,17 @@ session's interactive process is running; stop it first"
         )
     }
 
+    /// Hand `message` to the active session's running turn
+    /// (docs/steering.md).
+    pub fn steer(&mut self, message: String) -> Result<()> {
+        let session_id = self.active_session_id()?;
+        let turn_id = self
+            .active_turn_id()
+            .map(str::to_owned)
+            .context("the session has no running turn")?;
+        self.client_mut()?.steer(session_id, turn_id, message)
+    }
+
     pub fn refresh_snapshot(&mut self) -> Result<SessionSnapshot> {
         let session_id = self.active_session_id()?;
         let snapshot = self.client_mut()?.snapshot(session_id)?;
