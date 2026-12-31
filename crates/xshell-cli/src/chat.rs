@@ -1314,7 +1314,13 @@ fn model_bar_line(bars: &Bars, columns: usize) -> String {
             .map_or(0.0, |started| started.elapsed().as_secs_f64());
     }
     let speed = if tokens > 0 && seconds >= 0.1 {
-        format!("{:.1} tok/s", tokens as f64 / seconds)
+        // Fits its ten columns: no decimal from a hundred up.
+        let rate = tokens as f64 / seconds;
+        if rate >= 99.95 {
+            format!("{rate:.0} tok/s")
+        } else {
+            format!("{rate:.1} tok/s")
+        }
     } else {
         String::new()
     };
@@ -1483,7 +1489,13 @@ fn model_rows(bars: &Bars, columns: usize) -> Vec<String> {
     let layout = Layout::for_width(columns);
     let gap = columns.saturating_sub(layout.left() + layout.right() + 2);
     let styled = styled();
+    let now = Instant::now();
     for sub in subs.iter().take(SUBS_SHOWN) {
+        // Its row is held for it, blank, until its turn in the listing.
+        if now < sub.shown_at {
+            rows.push(String::new());
+            continue;
+        }
         let model = cell(&sub.model, layout.model.saturating_sub(5));
         let state = if sub.waiting { "waiting" } else { "running" };
         let seconds = format!("{:.1}s", sub.started.elapsed().as_secs_f64());
@@ -1519,7 +1531,16 @@ fn model_rows(bars: &Bars, columns: usize) -> Vec<String> {
             grey(),
         ));
     }
-    if subs.len() > SUBS_SHOWN {
+    // "… N more" comes last, after the rows above it.
+    let more_at = subs
+        .iter()
+        .take(SUBS_SHOWN)
+        .map(|sub| sub.shown_at)
+        .max()
+        .map(|at| at + STAGGER);
+    if subs.len() > SUBS_SHOWN && more_at.is_some_and(|at| now < at) {
+        rows.push(String::new());
+    } else if subs.len() > SUBS_SHOWN {
         rows.push(format!(
             "{}{}…  {} more{RESET}",
             " ".repeat(NAME_COLUMN),
@@ -1543,7 +1564,15 @@ struct Sub {
     /// Its square's own pattern.
     seed: u32,
     waiting: bool,
+    /// When its row shows: subagents started together are listed one
+    /// after another, `STAGGER` apart.
+    shown_at: Instant,
 }
+
+/// How far apart the rows of subagents started together appear.
+const STAGGER: Duration = Duration::from_millis(90);
+/// When the last subagent row was set to appear.
+static LAST_SHOWN: Mutex<Option<Instant>> = Mutex::new(None);
 
 impl Sub {
     fn tokens(&self) -> u64 {
@@ -1591,14 +1620,26 @@ pub(crate) fn subagent_started(agent: &str, model: Option<&str>) {
         if subs.iter().any(|sub| sub.agent == agent) {
             return;
         }
+        // Listed one after another: each row a little after the last.
+        let now = Instant::now();
+        let shown_at = LAST_SHOWN
+            .lock()
+            .ok()
+            .map(|mut last| {
+                let at = last.map_or(now, |last| (last + STAGGER).max(now));
+                *last = Some(at);
+                at
+            })
+            .unwrap_or(now);
         subs.push(Sub {
             agent: agent.to_owned(),
             model,
-            started: Instant::now(),
+            started: now,
             reported: 0,
             streamed: 0,
             seed,
             waiting: false,
+            shown_at,
         });
     }
     relayout(before);
