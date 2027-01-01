@@ -4995,6 +4995,7 @@ fn f30_adopted_orphans_are_reaped() {
                 max_images: None,
                 anthropic: Default::default(),
                 openai: Default::default(),
+                think: None,
                 subagents: None,
             },
             cwd: temporary.path().into(),
