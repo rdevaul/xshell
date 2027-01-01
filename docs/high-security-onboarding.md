@@ -10,8 +10,11 @@ whether a deployment is high security, whatever this flow did.
 ## 1. Summary
 
 - One question, one administrator password, one checklist, one test.
-- **Model API keys move by themselves.** The person does not have to enter or
-  replace any. Replacing them is their choice, mentioned once at the end.
+- **Written for local models first.** xshell is designed for local inference,
+  where there is usually no API key, so the screens are about the agent's
+  rules and the log. Keys appear only for someone who has one.
+- **Model API keys, if any, move by themselves.** Replacing them is the
+  person's choice, mentioned once at the end.
 - The switch happens only after the new deployment passes its test. Until
   then the person's existing setup is stopped but unchanged, and a failure
   starts it again.
@@ -19,6 +22,10 @@ whether a deployment is high security, whatever this flow did.
   like protection and is not is worse than none.
 
 ## 2. Model API keys
+
+A local model usually has no key, and then none of this section applies and no
+screen mentions keys. It is for a hosted provider, or a local server that
+asks for a key.
 
 In a standard deployment `xshelld` and the agent's commands run as the same
 person, so a command could read the model API key. In high security only the
@@ -30,7 +37,6 @@ cannot find:
 | A key in a file or an environment variable | Moves it to storage only the service account can read |
 | An `api_key_command` that only prints a file | Moves the key in that file |
 | Any other `api_key_command` | Checks that it works as the service account, and if not, names the profile and what the command is missing |
-| The model needs no key (a local server) | Nothing |
 | The key cannot be found | Asks for it; the current one is fine |
 
 Moving a key protects it from then on. It does nothing about a copy taken
@@ -50,8 +56,8 @@ The wording below is the proposal. Names and paths are provisional.
 How should xshell protect this machine?
 
 › Standard        runs under your account, nothing to set up
-  High security   the agent can't reach your model API keys, its own
-                  rules, or the log of what it did
+  High security   the agent can't change its own rules, or the log
+                  of what it did
 
 High security needs your administrator password once.
 ```
@@ -68,14 +74,16 @@ This will:
   1  install xshell's services where the agent can't replace them
   2  create two accounts: one for xshelld, one for the log
   3  stop the xshell you have now, and anything it left running
-  4  move your model API keys: OpenRouter, Anthropic
-  5  run a test, then switch over
+  4  run a test, then switch over
 
 Your files stay where they are, and the agent still works as you.
 If a step fails, you go back to the setup you have now.
 
 ⏎ continue   esc cancel
 ```
+
+With keys to move, a step before the test says which: `move your model API
+keys: OpenRouter`.
 
 ### 3.3 The password
 
@@ -94,26 +102,31 @@ Password: ▌
 ✓ Services installed
 ✓ Accounts created
 ✓ Log running
-✓ Model API keys moved
 ● Running a test command…
 ```
+
+With keys, `✓ Model API keys moved` comes before the test.
 
 ### 3.5 The result
 
 ```
 High security is on.
 
-  The agent can't reach   your model API keys, its rules, the log
-  The agent can reach     your own files, as before
-  Auto mode               on; sensitive actions still ask
-
-Your API keys were readable before today. Replacing them is
-optional.
+  The agent can't change   its rules, the log
+  The agent can reach      your own files, as before
+  Auto mode                on; sensitive actions still ask
 
 Turn it off any time:  xshelld setup --undo
 ```
 
-The line about keys is left out when there were none to move.
+With keys, two lines are added:
+
+```
+  The agent can't read     your model API keys
+
+Your API keys were readable before today. Replacing them is
+optional.
+```
 
 "The agent can reach" matters as much as the line above it. Until
 [contained commands](shell-sandbox.md) are enforced, an approved command can
@@ -128,8 +141,8 @@ read and change anything the person can.
 - **Old copies are removed after the switch.** Setup deletes a key file that
   xshell wrote itself. It does not edit a file the person wrote, such as
   a shell profile or a `.env`, since other programs may use it. The agent
-  can still read such a copy, so the result then names the file and the variable, without the
-  value, in place of saying the agent can't reach that key.
+  can still read such a copy, so the result then names the file and the
+  variable, without the value, in place of saying the agent can't read that key.
 - **If a key has to be typed**, the prompt belongs to the privileged setup
   command, not to the `xshell` client, and does not echo. The old `xshelld`
   and what it left running are stopped by then.
@@ -225,6 +238,6 @@ should say so.
 
 Tests to have before step 5: a key setup can find, in each form in §2, is moved
 without a question; no credential appears in output, logs, arguments or
-progress lines; a failure at each step returns to a working Standard setup, and so does undo;
-and, from the person's account, the moved key cannot be read, and the policy,
+progress lines; a failure at each step returns to a working Standard setup,
+and so does undo; and, from the person's account, the moved key cannot be read, and the policy,
 the log and the service binaries cannot be changed.
