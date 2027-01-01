@@ -22,12 +22,12 @@ pub struct RelayConfig {
     /// The account that must be serving it: the session's owner.
     pub expect_uid: u32,
     pub request: Request,
-    /// The program to hand the connection to (as `PROGRAM hold`) when the
-    /// command exits leaving processes running, so that [`relay`] can
+    /// The command line to hand the connection to (with `hold` added) when
+    /// the command exits leaving processes running, so that [`relay`] can
     /// return the command's status at once while something still stands
     /// for those processes. Without one, [`relay`] itself stays until the
     /// last of them has gone.
-    pub holder: Option<PathBuf>,
+    pub holder: Option<Vec<std::ffi::OsString>>,
 }
 
 /// Connect to the executor at `config.socket`, check that the expected
@@ -89,8 +89,8 @@ pub fn relay(
                 // now; they are held by whatever keeps this connection
                 // open, and end when it closes.
                 match &config.holder {
-                    Some(program) => {
-                        if let Err(error) = hand_over(program, &stream) {
+                    Some(holder) => {
+                        if let Err(error) = hand_over(holder, &stream) {
                             let _ = writeln!(stderr, "xshell-executor: {error:#}");
                         }
                     }
@@ -150,15 +150,24 @@ fn forward_input(mut stdin: impl Read, writer: &UnixStream) {
     }
 }
 
-/// Start `program hold` with the connection as its standard input and this
+/// Start `holder hold` with the connection as its standard input and this
 /// process's standard output and error, and leave it running.
-fn hand_over(program: &std::path::Path, stream: &UnixStream) -> Result<()> {
+fn hand_over(holder: &[std::ffi::OsString], stream: &UnixStream) -> Result<()> {
+    let (program, leading) = holder
+        .split_first()
+        .context("no program to hold the connection")?;
     let connection: std::os::fd::OwnedFd = stream.try_clone()?.into();
     std::process::Command::new(program)
+        .args(leading)
         .arg("hold")
         .stdin(std::process::Stdio::from(connection))
         .spawn()
-        .with_context(|| format!("cannot start {} to hold the connection", program.display()))?;
+        .with_context(|| {
+            format!(
+                "cannot start {} to hold the connection",
+                std::path::Path::new(program).display()
+            )
+        })?;
     Ok(())
 }
 

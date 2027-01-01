@@ -1,6 +1,6 @@
-//! A daemon with `[session_fabric.executor]` on: the agent's shell commands
-//! run through an executor the daemon starts for itself
-//! (docs/fabric-executor-design.md, stage E2).
+//! The agent's shell commands run through an executor the daemon starts
+//! for itself: this same program, run again as `xshelld executor serve`
+//! (docs/fabric-executor-design.md, stages E2 to E2c).
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -24,25 +24,11 @@ impl Drop for Daemon {
     }
 }
 
-/// The `xshell-executor` built beside `xshelld`, which is where a daemon
-/// looks for it. `cargo test --workspace` builds it; a run of this package
-/// alone may not have.
-fn executor_program() -> Option<PathBuf> {
-    let program = Path::new(env!("CARGO_BIN_EXE_xshelld"))
-        .parent()?
-        .join("xshell-executor");
-    program.is_file().then_some(program)
-}
-
-/// Whether these tests can run: an executor refuses to run as root, and
-/// the program has to have been built.
+/// Whether these tests can run: an executor refuses to run as root, so a
+/// daemon run as root starts commands itself.
 fn runnable() -> bool {
     if xshell_platform::effective_uid() == 0 {
         eprintln!("skipped: running as root, and an executor refuses to");
-        return false;
-    }
-    if executor_program().is_none() {
-        eprintln!("skipped: xshell-executor is not built; run cargo test --workspace");
         return false;
     }
     true
@@ -171,7 +157,7 @@ fn what_a_command_leaves_running_is_a_job_until_the_turn_ends() {
     if !runnable() {
         return;
     }
-    for executor in ["[session_fabric.executor]\nenabled = true\n", ""] {
+    for executor in ["", OFF] {
         let temporary = TempDir::new().unwrap();
         let pid_file = temporary.path().join("pid");
         let (child, socket) = daemon(&temporary, executor);
@@ -203,7 +189,7 @@ fn what_a_command_leaves_running_is_a_job_until_the_turn_ends() {
             assert!(
                 Instant::now() < deadline,
                 "the job outlived its turn (executor: {})",
-                !executor.is_empty()
+                executor.is_empty()
             );
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -218,7 +204,7 @@ fn a_background_process_holding_the_output_is_ended_with_a_note() {
         return;
     }
     let temporary = TempDir::new().unwrap();
-    let (child, socket) = daemon(&temporary, "[session_fabric.executor]\nenabled = true\n");
+    let (child, socket) = daemon(&temporary, "");
     let _daemon = Daemon(child);
     let result = run_shell(&socket, temporary.path(), "sleep 600 & echo started");
     assert!(result.contains("started"), "{result}");
@@ -228,6 +214,8 @@ fn a_background_process_holding_the_output_is_ended_with_a_note() {
     );
 }
 
+const OFF: &str = "[session_fabric.executor]\nenabled = false\n";
+
 #[test]
 fn agent_shell_commands_run_under_the_daemons_own_executor() {
     if !runnable() {
@@ -235,23 +223,18 @@ fn agent_shell_commands_run_under_the_daemons_own_executor() {
     }
     let temporary = TempDir::new().unwrap();
     let work = temporary.path().canonicalize().unwrap();
-    let (child, socket) = daemon(&temporary, "[session_fabric.executor]\nenabled = true\n");
+    // No setting at all: an executor is the default.
+    let (child, socket) = daemon(&temporary, "");
     let daemon = Daemon(child);
     // The shell's parent is what started it.
     let result = run_shell(
         &socket,
         &work,
-        "echo \"executor=$PPID\"; ps -o comm= -p $PPID; pwd; exit 3",
+        "echo \"executor=$PPID\"; ps -o args= -p $PPID; pwd; exit 3",
     );
-    assert!(result.contains("xshell-executor"), "{result}");
+    assert!(result.starts_with("exit status: 3\n"), "{result}");
+    assert!(result.contains("executor serve"), "{result}");
     assert!(result.contains(work.to_str().unwrap()), "{result}");
-    assert!(
-        result.starts_with(
-            "exit status: 3
-"
-        ),
-        "{result}"
-    );
     let executor: i32 = result
         .lines()
         .find_map(|line| line.trim().strip_prefix("executor="))
@@ -274,16 +257,35 @@ fn agent_shell_commands_run_under_the_daemons_own_executor() {
 }
 
 #[test]
-fn without_the_setting_the_daemon_starts_commands_itself() {
+fn turned_off_the_daemon_starts_commands_itself_and_says_it_is_deprecated() {
     if !runnable() {
         return;
     }
     let temporary = TempDir::new().unwrap();
-    let (child, socket) = daemon(&temporary, "");
-    let _daemon = Daemon(child);
-    let result = run_shell(&socket, temporary.path(), "ps -o comm= -p $PPID");
+    let (mut child, socket) = daemon(&temporary, OFF);
+    let result = run_shell(&socket, temporary.path(), "ps -o args= -p $PPID");
+    child.kill().unwrap();
+    let output = child.wait_with_output().unwrap();
     assert!(result.contains("xshelld"), "{result}");
-    assert!(!result.contains("xshell-executor"), "{result}");
+    assert!(!result.contains("executor serve"), "{result}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("DEPRECATED"), "{stderr}");
+    assert!(stderr.contains("enabled is false"), "{stderr}");
+}
+
+/// The default says nothing about deprecation.
+#[test]
+fn a_daemon_using_an_executor_prints_no_deprecation() {
+    if !runnable() {
+        return;
+    }
+    let temporary = TempDir::new().unwrap();
+    let (mut child, socket) = daemon(&temporary, "");
+    run_shell(&socket, temporary.path(), "true");
+    child.kill().unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("DEPRECATED"), "{stderr}");
 }
 
 #[test]
@@ -295,7 +297,7 @@ fn a_daemon_that_cannot_start_its_executor_does_not_start() {
     let temporary = TempDir::new().unwrap();
     let (child, _socket) = daemon(
         &temporary,
-        "[session_fabric.executor]\nenabled = true\nprogram = \"/nonexistent/xshell-executor\"\n",
+        "[session_fabric.executor]\nprogram = \"/nonexistent/xshell-executor\"\n",
     );
     let output = child.wait_with_output().unwrap();
     assert!(!output.status.success(), "{output:?}");

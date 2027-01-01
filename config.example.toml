@@ -301,15 +301,15 @@ pty_escape = "ctrl-]"
 
 # Signed skills (docs/signed-skills.md): off until you name who may sign them
 # and install each one with `xshell skills install DIR`.
-# Run the agent's shell commands through an executor instead of starting
-# them in xshelld (docs/fabric-executor-design.md). Off by default. When on,
-# xshelld uses an xshell-executor that already answers on the socket, and
-# otherwise starts one itself, so nothing else needs installing. For now
-# this covers the agent's run_shell only.
+# The agent's shell commands run through an executor, which xshelld starts
+# for itself (docs/fabric-executor-design.md). Nothing needs configuring.
+# xshelld starts commands directly only when it runs as root or when this is
+# turned off; that path is deprecated, is announced at startup, and will be
+# removed.
 # [session_fabric.executor]
-# enabled = true
+# enabled = false                      # deprecated: start commands directly
 # socket = "/path/to/executor.sock"    # default: executor.sock in the state directory
-# program = "/path/to/xshell-executor" # default: beside xshelld
+# program = "/path/to/xshell-executor" # default: xshelld itself, as `xshelld executor`
 
 # [session_fabric.skills]
 # enabled = true
