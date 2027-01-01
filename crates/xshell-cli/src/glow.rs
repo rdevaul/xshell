@@ -1,6 +1,6 @@
 //! The glow on the chat's `›`: at the prompt it wanders through xshell's
-//! red, orange and a red pink, hurrying and dawdling, without repeating
-//! itself. While xshell waits on the person (a list to choose from, a
+//! red, orange and pink, with now and then a touch of gold, hurrying and
+//! dawdling, without repeating itself. While xshell waits on the person (a list to choose from, a
 //! question) it fades to gold, and at the next prompt back to red. See
 //! docs/design-guidelines.md.
 //!
@@ -19,7 +19,7 @@ type Colour = [f32; 3];
 /// The prompt's red, as the design has it.
 const RED: Colour = [236.0, 42.0, 30.0];
 const ORANGE: Colour = [255.0, 118.0, 14.0];
-const PINK: Colour = [240.0, 44.0, 82.0];
+const PINK: Colour = [250.0, 70.0, 130.0];
 /// The galaxy's gold, and a yellower one beside it.
 const GOLD: Colour = [255.0, 175.0, 0.0];
 const YELLOW: Colour = [255.0, 200.0, 48.0];
@@ -84,16 +84,20 @@ fn uneven(seconds: f64) -> f64 {
 }
 
 /// The model's side `seconds` in: red to orange, and into pink more when it
-/// is not orange. The waves' rates share no beat, so it does not repeat.
+/// is not orange. Gold comes up slowly over those, every thirteen seconds or
+/// so, and not all the way: full gold is for waiting on the person. The
+/// waves' rates share no beat, so it does not repeat.
 fn red_glow(seconds: f64) -> Colour {
     let at = uneven(seconds);
     let warm = 0.5 + 0.5 * (at * 0.83 + 1.7 * wave(at, 0.31, 0.0)).sin();
     let pink = 0.5 + 0.5 * (at * 0.57 + 2.1 + 1.3 * wave(at, 0.23, 0.0)).sin();
-    chat::super_lerp(
+    let gold = chat::ease(((wave(at, 0.19, 4.0) - 0.3) / 0.7) as f32);
+    let colour = chat::super_lerp(
         chat::super_lerp(RED, ORANGE, warm as f32),
         PINK,
         (pink * (1.0 - warm * 0.6)) as f32,
-    )
+    );
+    chat::super_lerp(colour, YELLOW, gold * 0.75)
 }
 
 /// Waiting on the person: gold to yellow and back, every three seconds.
@@ -291,20 +295,22 @@ mod tests {
     }
 
     #[test]
-    fn red_stays_red_and_gold_stays_gold() {
+    fn red_only_touches_gold_and_gold_stays_gold() {
         let mut reached = [false; 3];
+        let mut touches = 0;
         for step in 0..6000 {
             let at = f64::from(step) * 0.1;
-            // Gold's green is over 170; the model's side stays well under.
+            // Gold's green is over 170; the model's side seldom gets there.
             let red = red_glow(at);
-            assert!(red[1] < 125.0);
+            touches += usize::from(red[1] > 170.0);
             assert!(gold_glow(at)[1] > 170.0);
             for (reached, colour) in reached.iter_mut().zip([RED, ORANGE, PINK]) {
                 *reached |= largest_change(red, colour) < 15.0;
             }
         }
-        // It does get to all three.
+        // It does get to all three, and to gold for a small part of the time.
         assert_eq!(reached, [true; 3]);
+        assert!((60..600).contains(&touches), "{touches}");
     }
 
     #[test]

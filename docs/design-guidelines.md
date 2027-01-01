@@ -110,10 +110,11 @@ Bold is for the chosen answer and for problems only. Italics are for asides
 - The cursor shows only where typing goes (the prompt, an approval, a
   question). Through a turn or while a picker is open it stays hidden, so
   redraws never flash it.
-- The `›` where the person types glows: red to orange to a red pink,
-  hurrying and dawdling, never the same way twice. It fades to gold while
-  xshell waits on the person (a picker, a question, an approval) and back to
-  red after, in 0.9 s. Red is the model's side; gold is xshell's own
+- The `›` where the person types glows: red to orange to pink, with a
+  touch of gold every thirteen seconds or so, hurrying and dawdling, never
+  the same way twice. It fades to gold and stays there while xshell waits on
+  the person (a picker, a question, an approval) and back to red after, in
+  0.9 s. Red is the model's side; gold is xshell's own
   questions and security. The cursor itself is steady.
 - Pixels fade between frames (eased) rather than switch.
 - In the chat, the `xshell` word glitches into a six-cell pixel galaxy while
