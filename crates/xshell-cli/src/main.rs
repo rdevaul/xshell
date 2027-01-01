@@ -51,6 +51,7 @@ mod model;
 mod picker;
 mod pty_ui;
 mod resize;
+mod server_think;
 mod session;
 mod sessions_ui;
 mod skills;

@@ -400,6 +400,7 @@ impl LiveTurn {
             Kind::Model => None,
             Kind::Think => self.waiting(Kind::Model),
         };
+        choices::waits(&text);
         self.pending.insert(
             after.map_or(0, |model| model + 1),
             Pending {

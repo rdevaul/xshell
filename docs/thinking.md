@@ -14,8 +14,9 @@ value is refused when the file is read.
 
 `//think` (also `//thinking`) lists the levels to choose from, with the one
 in use marked. `default` comes first and says what it stands for: what the
-profile sets, or the model's own way where the profile sets nothing (xshell
-does not know which level that is). `//think LEVEL` sets one, and
+profile sets; where it sets nothing, what the server says it uses
+([below](#the-servers-default)); else the model's own way, with no level
+named. `//think LEVEL` sets one, and
 `//think default` goes back to the profile's; without the chat screen `//think`
 prints the level and what it is sent as. Either changes it for this session
 from the next turn, and both work while a turn runs. It rebuilds
@@ -48,6 +49,22 @@ On Anthropic, `think` chooses the thinking, so a profile sets `think` or
 from earlier replies, the adapter still asks for adaptive thinking so those
 blocks can be sent back (docs/anthropic-provider.md): `//think off` then turns
 thinking off only for a conversation without them.
+
+## The server's default
+
+With no `think` or `effort` in the profile, xshell sends nothing and the
+server decides. REXL3 reports what it then does, in the model's `/v1/models`
+entry: `reasoning.default.level`, and `reasoning.default.thinks` (`false` is
+shown as off). vLLM, SGLang, LM Studio and llama.cpp report nothing like it,
+so `default` names no level there.
+
+The level is only shown. It is never sent, so a server restarted with another
+default is not held to the old one. xshell asks in the background, when the
+model comes into use or waits for the next turn, at most once a minute, and
+nothing waits for the answer. It asks only OpenAI-compatible servers other than
+api.openai.com, and only for models of the person's own configuration. A key
+goes along under the same rule as with any request (never over plain `http`
+to another machine); a key from `api_key_command` does not.
 
 ## Recaps
 

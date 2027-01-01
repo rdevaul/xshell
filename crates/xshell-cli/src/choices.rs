@@ -6,6 +6,7 @@
 use crate::config::{ActiveModel, XshellConfig};
 use crate::model::{DEFAULT_THINK, think_word};
 use crate::picker::{Item, Tone};
+use crate::server_think::Served;
 use std::sync::Mutex;
 use xshell_core::{ControlCommand, InputRoute, ThinkLevel, classify_input};
 
@@ -39,6 +40,19 @@ struct Profile {
     detail: String,
     /// How hard it thinks when nothing else is chosen: [`think_word`].
     think: Option<String>,
+    /// Where to ask how hard that is when `think` does not say.
+    served: Option<Served>,
+}
+
+impl Profile {
+    /// Ask its server how hard it thinks, if nothing else says.
+    fn ask(&self) {
+        if self.think.is_none()
+            && let Some(served) = &self.served
+        {
+            served.ask();
+        }
+    }
 }
 
 /// The model in use, and how hard it thinks.
@@ -73,17 +87,18 @@ pub(crate) fn set_profiles(config: &XshellConfig) {
     let profiles = config
         .models
         .iter()
-        .map(|(name, profile)| Profile {
-            name: name.clone(),
-            model: profile.model.clone(),
-            detail: detail(
-                profile.provider.as_str(),
-                profile.base_url.as_deref().unwrap_or(""),
-            ),
-            think: config
-                .resolve_profile(name)
-                .ok()
-                .and_then(|model| think_word(&model)),
+        .map(|(name, profile)| {
+            let model = config.resolve_profile(name).ok();
+            Profile {
+                name: name.clone(),
+                model: profile.model.clone(),
+                detail: detail(
+                    profile.provider.as_str(),
+                    profile.base_url.as_deref().unwrap_or(""),
+                ),
+                think: model.as_ref().and_then(think_word),
+                served: model.as_ref().and_then(Served::by),
+            }
         })
         .collect();
     if let Ok(mut held) = PROFILES.lock() {
@@ -100,11 +115,41 @@ pub(crate) fn set_current(active: &ActiveModel) {
             model: active.model.clone(),
             detail: detail(active.provider.as_str(), &active.base_url),
             think: think_word(active),
+            served: Served::by(active),
         },
     };
+    if let Ok(profiles) = PROFILES.lock()
+        && let Some(own) = own(&profiles, &current)
+    {
+        own.ask();
+    } else if active.profile_name.is_none() && active.origin_host_id.is_none() {
+        current.profile.ask();
+    }
     if let Ok(mut held) = CURRENT.lock() {
         *held = Some(current);
     }
+}
+
+/// The person's own profile of the model in use.
+fn own<'a>(profiles: &'a [Profile], current: &Current) -> Option<&'a Profile> {
+    let name = current.name.as_deref()?;
+    profiles.iter().find(|profile| profile.name == name)
+}
+
+/// A `//model` command waits for the next turn: have what its list of
+/// levels says by the time it is opened.
+pub(crate) fn waits(text: &str) {
+    if let Some(name) = switches_to(text)
+        && let Ok(profiles) = PROFILES.lock()
+        && let Some(next) = profiles.iter().find(|profile| profile.name == name)
+    {
+        next.ask();
+    }
+}
+
+/// How hard `active` thinks with nothing set, where its server says.
+pub(crate) fn server_default(active: &ActiveModel) -> Option<String> {
+    Served::by(active)?.level()
 }
 
 /// The list `kind` opens now. `switch` is the `//model` command that waits
@@ -126,16 +171,16 @@ fn thinking(profiles: &[Profile], current: Option<&Current>, switch: Option<&str
     let named = |name: &str| profiles.iter().find(|profile| profile.name == name);
     if let Some(next) = switch.and_then(switches_to).and_then(|name| named(&name)) {
         let think = next.think.as_deref();
-        return levels(&next.name, think, think);
+        return levels(&next.name, think, think, next.served.as_ref());
     }
     let Some(current) = current else {
-        return levels("the model", None, None);
+        return levels("the model", None, None, None);
     };
-    let own = current.name.as_deref().and_then(named);
     levels(
         &current.profile.name,
-        own.and_then(|own| own.think.as_deref()),
+        own(profiles, current).and_then(|own| own.think.as_deref()),
         current.profile.think.as_deref(),
+        current.profile.served.as_ref(),
     )
 }
 
@@ -200,16 +245,23 @@ fn models(profiles: &[Profile], current: Option<&Current>) -> Choices {
 }
 
 /// The levels for the model `name`, its `default` above them: what its
-/// profile sets, or `None` where the model decides. `current` is in use.
-fn levels(name: &str, default: Option<&str>, current: Option<&str>) -> Choices {
+/// profile sets, or `None` where the server at `served` decides. `current`
+/// is in use.
+fn levels(
+    name: &str,
+    default: Option<&str>,
+    current: Option<&str>,
+    served: Option<&Served>,
+) -> Choices {
+    let (word, detail) = match (default, served.and_then(Served::level)) {
+        (Some(default), _) => (default.to_owned(), ", set in its profile"),
+        (None, Some(level)) => (level, ", the server's default"),
+        (None, None) => (String::new(), "as the model does on its own"),
+    };
     let item = Item {
         label: DEFAULT_THINK.into(),
-        bold: default.unwrap_or_default().into(),
-        detail: match default {
-            Some(_) => ", set in its profile",
-            None => "as the model does on its own",
-        }
-        .into(),
+        bold: word,
+        detail: detail.into(),
         ..Item::default()
     };
     let (mut items, mut sends) = if current == default {
@@ -315,6 +367,7 @@ pub(crate) fn pick(kind: Kind) -> Option<InputRoute> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server_think::said;
 
     fn profile(name: &str) -> Profile {
         Profile {
@@ -322,6 +375,7 @@ mod tests {
             model: format!("{name}-model"),
             detail: detail("openai", "http://box:8000/v1"),
             think: None,
+            served: None,
         }
     }
 
@@ -377,7 +431,7 @@ mod tests {
 
     #[test]
     fn the_thinking_list_starts_on_the_level_in_use() {
-        let choices = levels("alpha", None, Some("high"));
+        let choices = levels("alpha", None, Some("high"), None);
         assert_eq!(
             labels(&choices),
             ["default", "off", "low", "medium", "high", "xhigh"]
@@ -389,7 +443,7 @@ mod tests {
         assert_eq!(choices.sends[0].as_deref(), Some("//think default"));
         assert_eq!(choices.sends[1].as_deref(), Some("//think off"));
         // Nothing set: the model's default is what is in use.
-        let choices = levels("alpha", None, None);
+        let choices = levels("alpha", None, None, None);
         assert_eq!(
             (choices.items[0].state.as_str(), choices.start),
             ("current", 0)
@@ -422,6 +476,37 @@ mod tests {
         // Adding a model says nothing of what it will be.
         let choices = thinking(&profiles, Some(&current), Some(ADD_MODEL));
         assert!(choices.hint.contains("alpha"), "{}", choices.hint);
+    }
+
+    #[test]
+    fn the_default_level_is_the_servers_when_the_profile_sets_none() {
+        let mut profiles = ["alpha", "beta"].map(profile);
+        profiles[0].served = Some(said("alpha-model", "high"));
+        profiles[1].served = Some(said("beta-model", "max"));
+        let current = |think: Option<&str>| Current {
+            name: Some("alpha".into()),
+            profile: Profile {
+                think: think.map(str::to_owned),
+                ..profiles[0].clone()
+            },
+        };
+        let choices = thinking(&profiles, Some(&current(None)), None);
+        let default = &choices.items[0];
+        assert_eq!(
+            (&*default.bold, &*default.detail, &*default.state),
+            ("high", ", the server's default", "current")
+        );
+        // The same level chosen here is a choice, and the default stays.
+        let choices = thinking(&profiles, Some(&current(Some("high"))), None);
+        assert_eq!((choices.start, &*choices.items[0].bold), (4, "high"));
+        assert_eq!(choices.sends[0].as_deref(), Some("//think default"));
+        let choices = thinking(&profiles, Some(&current(None)), Some("//model beta"));
+        assert_eq!(choices.items[0].bold, "max");
+        // The profile's own comes first.
+        profiles[1].think = Some("low".into());
+        let choices = thinking(&profiles, None, Some("//model beta"));
+        assert_eq!(choices.items[0].bold, "low");
+        assert_eq!(choices.items[0].detail, ", set in its profile");
     }
 
     #[test]

@@ -16,6 +16,7 @@ use crate::config::{ModelProfile, XshellConfig};
 use anyhow::Result;
 use app::{Action, App, Chat, Field, Profile, Setup, Status, Step, View};
 pub(crate) use logo::hash;
+pub(crate) use probe::default_think;
 pub(crate) use screen::Depth;
 
 /// The colour depth the environment points to: 24-bit unless it names one

@@ -68,6 +68,9 @@ else with `provider = "openai"` and a `base_url` ending in `/v1`.
 Before saving, the model is sent the smallest request it answers (one token of
 reply) to show that it works; a model that is not loaded yet may take a while.
 
+A server's default thinking level is read later, when the model is used, and
+is shown but not saved: docs/thinking.md.
+
 ## Later: finding servers nearby
 
 Not built yet. The plan, in order of cost:

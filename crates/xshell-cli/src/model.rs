@@ -102,7 +102,10 @@ fn default_think(
     *active = next;
     let says = match think_word(active) {
         Some(word) => format!("{DEFAULT_THINK} ({word}, set in the profile)"),
-        None => format!("{DEFAULT_THINK} (the model decides)"),
+        None => match crate::choices::server_default(active) {
+            Some(level) => format!("{DEFAULT_THINK} ({level}, the server's default)"),
+            None => format!("{DEFAULT_THINK} (the model decides)"),
+        },
     };
     print_next_think(&says, active, daemon_owned);
     Ok(())
@@ -144,7 +147,10 @@ pub(crate) fn think_word(active: &ActiveModel) -> Option<String> {
 fn print_think(active: &ActiveModel) {
     match active.think {
         Some(level) => println!("think: {level}"),
-        None => println!("think: not set (the model's default)"),
+        None => match crate::choices::server_default(active) {
+            Some(level) => println!("think: not set (the server's default, {level})"),
+            None => println!("think: not set (the model's default)"),
+        },
     }
     println!("sent as: {}", think_wire(active));
     println!(

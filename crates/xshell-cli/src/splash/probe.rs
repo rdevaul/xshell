@@ -475,6 +475,48 @@ pub fn parse_llamacpp_props(props: &Value) -> ModelInfo {
     }
 }
 
+/// How hard `model` thinks when a request does not say, where the server at
+/// `base_url` reports it. A redirect is not followed: it could take the key
+/// elsewhere.
+pub async fn default_think(
+    base_url: &str,
+    model: &str,
+    key: Option<&str>,
+) -> Result<Option<String>> {
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let (list, _) = get_json(
+        &client,
+        &format!("{}/models", with_v1(strip_v1(base_url))),
+        ServerKind::OpenAiCompatible,
+        key,
+        Duration::from_secs(4),
+    )
+    .await?;
+    Ok(find(&list, model).and_then(parse_default_think))
+}
+
+/// REXL3's `reasoning.default`: the level a request that names none gets,
+/// and whether it thinks at all.
+fn parse_default_think(entry: &Value) -> Option<String> {
+    let default = &entry["reasoning"]["default"];
+    if default["thinks"].as_bool() == Some(false) {
+        return Some("off".into());
+    }
+    // It is shown in a list, so it has to be a word.
+    default["level"]
+        .as_str()
+        .filter(|level| (1..=16).contains(&level.len()))
+        .filter(|level| {
+            level
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+        .map(|level| if level == "none" { "off" } else { level }.to_owned())
+}
+
 pub fn parse_openai_entry(entry: &Value) -> ModelInfo {
     let source = "/v1/models max_model_len";
     let length = as_usize(&entry["max_model_len"]);
@@ -673,6 +715,35 @@ mod tests {
             parse_anthropic(&json!({ "id": "c", "max_input_tokens": 200000, "max_tokens": 64000 }));
         assert_eq!(claude.max_context.unwrap().value, 200000);
         assert!(parse_anthropic(&json!({ "id": "c" })).max_context.is_none());
+    }
+
+    #[test]
+    fn a_server_may_say_how_hard_it_thinks_by_default() {
+        let says = |default: Value| {
+            parse_default_think(&json!({ "id": "m", "reasoning": { "default": default } }))
+        };
+        assert_eq!(
+            says(json!({ "thinks": true, "level": "high" })).as_deref(),
+            Some("high")
+        );
+        // Not one of xshell's levels, and still what the server uses.
+        assert_eq!(says(json!({ "level": "max" })).as_deref(), Some("max"));
+        for off in [
+            json!({ "thinks": false, "level": null }),
+            json!({ "level": "none" }),
+        ] {
+            assert_eq!(says(off).as_deref(), Some("off"));
+        }
+        for nothing in [
+            json!(null),
+            json!({ "thinks": true, "level": null }),
+            json!({ "level": "" }),
+            json!({ "level": "hi\u{1b}[2J" }),
+            json!({ "level": "a level that is far too long" }),
+        ] {
+            assert_eq!(says(nothing.clone()), None, "{nothing}");
+        }
+        assert_eq!(parse_default_think(&json!({ "id": "m" })), None);
     }
 
     #[test]
