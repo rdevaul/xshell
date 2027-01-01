@@ -3,7 +3,7 @@
 **Status:** stages E1 to E2c are implemented. The agent's `run_shell`
 commands run through an executor by default, which a same-account daemon
 starts for itself. Everything from E3 on is proposed and not built.
-**Updated:** 31 December 2026. The decisions of that date are in §11.
+**Updated:** 1 January 2027. The decisions of 31 December are in §11.
 
 ## 1. Summary
 
@@ -89,6 +89,13 @@ enforced, because enforcement is in the daemon.
   agent's commands are the executor's descendants, not the daemon's, so the
   descendant rule no longer covers them and the approval key carries the
   whole weight.
+- **A person who is an administrator.** If the person can become root, so
+  can a command that captures how: a changed shell start-up file, or a
+  program put ahead of `sudo` on the path. Separate accounts hold only for
+  as long as the agent never learns the person's administrator password.
+  Where that matters the person's everyday account should not be an
+  administrator at all. The profile refuses the cases it can see (§12) and
+  warns about this one.
 - A person attacking their own executor. They can replace it, and gain
   nothing: it only ever had their own access. The daemon's record of what
   was requested and approved is unaffected. The executor's own record (§8)
@@ -188,6 +195,9 @@ run once per person on a high-security host. It:
    executor's own record (§8);
 4. prints how to start their executor at login.
 
+It also says what it grants: the person's sessions use the session host's
+model credentials, which belong to the host and not to whoever set it up.
+
 It changes nothing else, and running it again for the same person is
 harmless. A matching `deluser` removes the three entries. A home-lab
 deployment does not need it.
@@ -223,6 +233,16 @@ reads from a file only that account can read. Neither survives the split.
   configuration as `[session_fabric] service_uid`.
 - A client configured this way does not run turns locally. `required = true`
   becomes the only valid setting, so a turn cannot bypass the daemon.
+
+- The daemon's own socket can no longer sit in its state directory, which
+  only the service account can enter. It moves to a directory every client
+  can reach and only the service account can write, and it is connectable
+  by anyone: who is served is decided by `client_uids` on the peer's
+  credentials, as the executor does (§5). The control token beside it goes.
+- The client's configuration is the person's own file. Setup writes the
+  socket and `service_uid` into it when it enables them. A person can edit
+  it, and gains nothing: it chooses which daemon their client talks to, not
+  what that daemon allows.
 
 This is a protocol change: session descriptors gain an owner, and listing
 becomes per owner.
@@ -367,6 +387,11 @@ Still open:
 - **Starting an executor for someone who is not logged in** (decision 3):
   lingering on Linux, and whatever macOS allows outside a login session.
   The privileged tier in §10 is the other answer.
+- **One name for the other profile.** This document says home lab; the
+  onboarding design says Standard.
+- **Existing sessions at the switch to high security.** Proposed in the
+  onboarding design: start empty and leave the old sessions in the person's
+  account.
 
 ## 12. The high-security profile
 
@@ -381,15 +406,35 @@ it starts and refuses to start if any fails, naming each one:
 - Auditing is enabled and required, and the account serving the audit
   socket is neither the service account nor any client account.
 - The approval ceiling is not `auto-sensitive`, and `auto` is accepted only
-  with the always-ask rules in place (a separate change to the approval
-  policy).
+  with the always-ask rules in place (stage A1).
 - No model profile reads a credential that a client account could read.
+- **Nothing the daemon runs can be replaced by a client.** Its own program,
+  every directory above it, its configuration file, its service definition
+  and the program of each `api_key_command` are owned by neither a client
+  account nor a group a client is in, and are not writable by others. A
+  client that could replace any of them would have the credentials at the
+  next restart.
+- **No client is in a group equivalent to root.** The list is fixed per
+  platform, such as `docker`, `lxd` and `disk` on Linux. Group membership
+  is readable by anyone, so the daemon can check it.
 
 At run time, a turn whose owner has no executor is refused; it is never run
-by the daemon instead.
+by the daemon instead. So is a `$` command or an interactive program, until
+those run through the executor (E5): the daemon starting one would start it
+as the service account.
+
+**What only setup can check.** Whether a client can use `sudo` without a
+password is not readable by the service account, so the daemon cannot check
+it. Setup, which runs as an administrator, refuses to continue when a
+client can, and `--check` repeats the test. It can change afterwards
+without the daemon noticing, and the documentation has to say so.
+
+**Upgrades.** Once the programs belong to an administrator, so does every
+upgrade of them. Setup is also the upgrade path.
 
 The setup wizard writes this profile or a home-lab one. The checks do not
-depend on the wizard having run.
+depend on the wizard having run. What a person sees when they turn the
+profile on is a separate design (rdevaul/xshell#238).
 
 ## 13. Stages
 
@@ -403,7 +448,8 @@ depend on the wizard having run.
 | E4 | File tools, working directory and context files through the executor, with the decision kept in the daemon | E1 |
 | E5 | `$` commands, interactive programs and completion through the executor | E1 |
 | E6 | The executor's own audit record | E1 |
-| E7 | The high-security profile's start-up checks | E3, E4, E6 |
+| A1 | Always-ask rules in the approval policy: calls that prompt even in `auto` | — |
+| E7 | The high-security profile's start-up checks; `$` commands and interactive programs refused unless E5 is in | E3, E4, E6, A1 |
 | E8 | Setup: accounts, services, the rendezvous directory, profiles, and enabling a person (`adduser`) | E7 |
 | E9 | Remove the daemon's direct spawning; a daemon that cannot use an executor refuses to start | E2c, E4, E5 |
 
