@@ -87,14 +87,18 @@ struct Args {
     approval_policy: Option<PathBuf>,
 
     #[arg(
-        long,
+        long = "approval",
         global = true,
         env = "XSHELL_APPROVAL",
         value_enum,
-        default_value = "ask",
         help = "Approval policy: ask (prompt, default), auto (run all but writes to sensitive \
-paths), auto-sensitive (run all), off (deny shell)"
+paths), auto-sensitive (run all), off (deny shell). Unset, [agent] approval in the \
+configuration chooses"
     )]
+    approval_choice: Option<ApprovalPolicy>,
+
+    /// The policy in force: `approval_choice`, else the configuration's.
+    #[arg(skip)]
     approval: ApprovalPolicy,
 
     #[arg(
@@ -164,6 +168,26 @@ async fn main() -> std::process::ExitCode {
 
 async fn run() -> Result<()> {
     let mut args = Args::parse();
+    if let Some(Command::Skills(skills)) = args
+        .command
+        .take_if(|command| matches!(command, Command::Skills(_)))
+    {
+        let config = args.config.clone();
+        let code =
+            tokio::task::spawn_blocking(move || skills::run(config.as_deref(), skills)).await??;
+        std::process::exit(code);
+    }
+    // The approval policy: the command line's or XSHELL_APPROVAL, else the
+    // configuration's [agent] approval. A configuration that does not load
+    // is never read as "ask", which would quietly replace a configured
+    // "off": the shell stops here, and a headless command reports the error
+    // in its own output format, with its usage exit code, before it runs
+    // anything.
+    args.approval = match XshellConfig::load(args.config.as_deref()) {
+        Ok((configured, _)) => configured.agent.approval(args.approval_choice),
+        Err(_) if args.command.is_some() => args.approval_choice.unwrap_or_default(),
+        Err(error) => return Err(error),
+    };
     if args.approve_sensitive_writes {
         match args.approval {
             ApprovalPolicy::Auto | ApprovalPolicy::AutoSensitive => {
@@ -178,15 +202,6 @@ async fn run() -> Result<()> {
                 std::process::exit(2);
             }
         }
-    }
-    if let Some(Command::Skills(skills)) = args
-        .command
-        .take_if(|command| matches!(command, Command::Skills(_)))
-    {
-        let config = args.config.clone();
-        let code =
-            tokio::task::spawn_blocking(move || skills::run(config.as_deref(), skills)).await??;
-        std::process::exit(code);
     }
     if let Some(command) = args.command.take() {
         let interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use xshell_adapters::AnthropicOptions;
 use xshell_audit::AuditConfig;
 use xshell_core::{AnthropicSettings, OpenAiSettings};
+use xshell_execution::ApprovalPolicy;
 use xshell_execution::{
     CommandCredential, CredentialCommandSpec, LimitSettings, Policy, PolicyConfig, TurnLimits,
 };
@@ -231,6 +232,18 @@ pub struct AgentConfig {
     pub limits: Option<String>,
     #[serde(default)]
     pub limit_profiles: BTreeMap<String, LimitSettings>,
+    /// The approval policy this client asks for when neither --approval nor
+    /// XSHELL_APPROVAL chooses one; unset means "ask". A request, not a
+    /// control: the session host lowers it to its own `max_approval`.
+    pub approval: Option<ApprovalPolicy>,
+}
+
+impl AgentConfig {
+    /// The approval policy for this process: the command line's, else the
+    /// configured one, else "ask".
+    pub fn approval(&self, chosen: Option<ApprovalPolicy>) -> ApprovalPolicy {
+        chosen.or(self.approval).unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -671,6 +684,18 @@ fn default_base_url(provider: Provider) -> &'static str {
 mod tests {
     use super::*;
     use crate::view::PaginationMode;
+
+    #[test]
+    fn approval_comes_from_the_command_line_then_the_configuration() {
+        let mut agent = AgentConfig::default();
+        assert_eq!(agent.approval(None), ApprovalPolicy::Ask);
+        agent.approval = Some(ApprovalPolicy::Auto);
+        assert_eq!(agent.approval(None), ApprovalPolicy::Auto);
+        assert_eq!(
+            agent.approval(Some(ApprovalPolicy::Off)),
+            ApprovalPolicy::Off
+        );
+    }
 
     /// M-14: a configuration file that does not parse is reported by line,
     /// without its text.

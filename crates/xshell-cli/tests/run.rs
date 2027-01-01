@@ -1267,3 +1267,57 @@ fn durable_and_ephemeral_conflict() {
     let output = fabric.run(&["--durable", "--ephemeral", "hello"]);
     assert_eq!(output.status.code(), Some(2));
 }
+
+/// The applied approval mode of a run's turn, as `turn_started` reports it.
+fn applied_approval(output: &Output) -> String {
+    events(output)
+        .iter()
+        .find(|event| event["event"] == "turn_started")
+        .map(|event| event["approval"].as_str().unwrap_or_default().to_owned())
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_run_takes_the_configured_approval_unless_the_command_line_chooses() {
+    let agent = "[agent]\napproval = \"off\"\n";
+    let fabric = Fabric::with_config(&serve(vec![sse_text("ok")]), true, true, "", agent);
+    let output = fabric.run(&["--output", "jsonl", "--ephemeral", "hello"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        applied_approval(&output),
+        "deny shell execution",
+        "{output:?}"
+    );
+
+    let fabric = Fabric::with_config(&serve(vec![sse_text("ok")]), true, true, "", agent);
+    let output = fabric.run(&[
+        "--approval",
+        "ask",
+        "--output",
+        "jsonl",
+        "--ephemeral",
+        "hello",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        applied_approval(&output),
+        "ask before shell execution",
+        "{output:?}"
+    );
+}
+
+/// A configuration that does not load stops the run before anything is
+/// submitted, with the usage outcome. Falling back to the default would
+/// quietly replace a configured `off` with `ask`.
+#[test]
+fn a_configuration_that_does_not_load_stops_the_run() {
+    let broken = "[agent]\napproval = \"off\"\nno_such_key = 1\n";
+    let fabric = Fabric::with_config(&serve(vec![sse_text("ok")]), false, true, "", broken);
+    let output = fabric.run(&["--output", "jsonl", "--ephemeral", "hello"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let events = events(&output);
+    assert_eq!(names(&events), ["result"], "{output:?}");
+    assert_eq!(events[0]["outcome"], "usage");
+    let message = events[0]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("invalid configuration file"), "{message}");
+}
