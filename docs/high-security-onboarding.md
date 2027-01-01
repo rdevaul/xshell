@@ -10,7 +10,7 @@ whether a deployment is high security, whatever this flow did.
 ## 1. Summary
 
 - One question, one administrator password, one checklist, one test.
-- **Model keys move by themselves.** The person does not have to enter or
+- **Model API keys move by themselves.** The person does not have to enter or
   replace any. Replacing them is their choice, mentioned once at the end.
 - The switch happens only after the new deployment passes its test. Until
   then the person's existing setup is stopped but unchanged, and a failure
@@ -18,10 +18,10 @@ whether a deployment is high security, whatever this flow did.
 - High security is not offered until E7 and E8 work. An option that looks
   like protection and is not is worse than none.
 
-## 2. Model keys
+## 2. Model API keys
 
 In a standard deployment `xshelld` and the agent's commands run as the same
-person, so a command could read the model key. In high security only the
+person, so a command could read the model API key. In high security only the
 service account can. Setup makes that change itself, and asks only for a key it
 cannot find:
 
@@ -50,7 +50,7 @@ The wording below is the proposal. Names and paths are provisional.
 How should xshell protect this machine?
 
 › Standard        runs under your account, nothing to set up
-  High security   the agent can't reach your model keys, its own
+  High security   the agent can't reach your model API keys, its own
                   rules, or the log of what it did
 
 High security needs your administrator password once.
@@ -68,7 +68,7 @@ This will:
   1  install xshell's services where the agent can't replace them
   2  create two accounts: one for xshelld, one for the log
   3  stop the xshell you have now, and anything it left running
-  4  move your model keys: OpenRouter, Anthropic
+  4  move your model API keys: OpenRouter, Anthropic
   5  run a test, then switch over
 
 Your files stay where they are, and the agent still works as you.
@@ -94,7 +94,7 @@ Password: ▌
 ✓ Services installed
 ✓ Accounts created
 ✓ Log running
-✓ Model keys moved
+✓ Model API keys moved
 ● Running a test command…
 ```
 
@@ -103,11 +103,12 @@ Password: ▌
 ```
 High security is on.
 
-  The agent can't reach   your model keys, its rules, the log
+  The agent can't reach   your model API keys, its rules, the log
   The agent can reach     your own files, as before
   Auto mode               on; sensitive actions still ask
 
-Your keys were readable before today. Replacing them is optional.
+Your API keys were readable before today. Replacing them is
+optional.
 
 Turn it off any time:  xshelld setup --undo
 ```
@@ -126,8 +127,8 @@ read and change anything the person can.
   sent only to that profile's own endpoint.
 - **Old copies are removed after the switch.** Setup deletes a key file that
   xshell wrote itself. It does not edit a file the person wrote, such as
-  a shell profile or a `.env`, since other programs may use it. The agent can still read such
-  a copy, so the result then names the file and the variable, without the
+  a shell profile or a `.env`, since other programs may use it. The agent
+  can still read such a copy, so the result then names the file and the variable, without the
   value, in place of saying the agent can't reach that key.
 - **If a key has to be typed**, the prompt belongs to the privileged setup
   command, not to the `xshell` client, and does not echo. The old `xshelld`
@@ -152,7 +153,7 @@ person's approval choice:
   fixes it. xshell does not fall back to Standard by itself: the person would
   believe they were protected when they were not.
 - **Undo** needs the administrator password, so an agent cannot do it alone.
-  It keeps the audit logs and moves the model keys back, so Standard works
+  It keeps the audit logs and moves the model API keys back, so Standard works
   straight away.
 
 Each start-up check needs a message in this shape:
@@ -210,7 +211,7 @@ should say so.
 2. **Passwordless `sudo`:** refuse, or allow with the status showing
    "incomplete"? Proposed: refuse.
 3. **More than one person on a host.** Each runs their own executor, but whose
-   model keys does the daemon use? Proposed: those of the person who ran
+   model API keys does the daemon use? Proposed: those of the person who ran
    setup; `adduser` then involves no keys.
 
 ## 9. Order of work
@@ -223,7 +224,7 @@ should say so.
 5. Offer the choice in §3.1 once 1 to 4 pass on macOS and Linux.
 
 Tests to have before step 5: a key setup can find, in each form in §2, is moved
-without a question; no credential appears in output, logs, arguments or progress lines;
-a failure at each step returns to a working Standard setup, and so does undo;
+without a question; no credential appears in output, logs, arguments or
+progress lines; a failure at each step returns to a working Standard setup, and so does undo;
 and, from the person's account, the moved key cannot be read, and the policy,
 the log and the service binaries cannot be changed.
