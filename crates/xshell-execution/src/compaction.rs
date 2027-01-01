@@ -159,15 +159,32 @@ pub trait Compactor: Send + Sync {
 pub fn message_bytes(message: &ChatMessage) -> usize {
     message.content.len()
         + message.reasoning.as_ref().map_or(0, String::len)
-        + message
-            .provider_blocks
-            .as_ref()
-            .map_or(0, xshell_core::ProviderBlocks::bytes)
+        + message.provider_blocks.as_ref().map_or(0, blocks_bytes)
         + message
             .tool_calls
             .iter()
             .map(|call| call.name.len() + call.arguments.to_string().len())
             .sum::<usize>()
+}
+
+/// What stored provider blocks weigh in a history budget. Encrypted content
+/// whose token cost the provider reported weighs those tokens at
+/// [`BYTES_PER_TOKEN`] instead of its own size: encrypted reasoning is a
+/// base64 blob that can be tens of bytes per token it stands for, and
+/// counting it as prompt text compacts the history long before the window is
+/// full. The weight is never more than the blocks' own size.
+fn blocks_bytes(blocks: &xshell_core::ProviderBlocks) -> usize {
+    let bytes = blocks.bytes();
+    match blocks.encrypted_tokens {
+        Some(tokens) => {
+            let tokens = usize::try_from(tokens).unwrap_or(usize::MAX);
+            bytes
+                .saturating_sub(blocks.encrypted_bytes())
+                .saturating_add(tokens.saturating_mul(BYTES_PER_TOKEN))
+                .min(bytes)
+        }
+        None => bytes,
+    }
 }
 
 pub fn history_bytes(history: &[ChatMessage]) -> usize {
@@ -257,9 +274,7 @@ fn elide_oversized_bodies(history: &mut [ChatMessage], max_bytes: usize) -> usiz
             let blocks = message.provider_blocks.take();
             let reasoning = message.reasoning.take();
             if blocks.is_some() || reasoning.is_some() {
-                total -= blocks
-                    .as_ref()
-                    .map_or(0, xshell_core::ProviderBlocks::bytes)
+                total -= blocks.as_ref().map_or(0, blocks_bytes)
                     + reasoning.as_ref().map_or(0, String::len);
                 changed += 1;
             }
@@ -736,6 +751,7 @@ mod tests {
                 provider: "anthropic".into(),
                 model: "m".into(),
                 blocks: json!([{"type": "thinking", "thinking": "", "signature": "s".repeat(8192)}]),
+                encrypted_tokens: None,
             }),
         );
         assert!(
@@ -753,6 +769,69 @@ mod tests {
             .expect("over budget must compact");
         assert!(h[2].provider_blocks.is_none());
         assert!(is_well_formed(&h));
+    }
+
+    /// An assistant step carrying encrypted reasoning the way the Responses
+    /// API returns it: a large base64 blob standing for `tokens` tokens.
+    fn encrypted_step(call: &ToolCall, tokens: Option<u64>) -> ChatMessage {
+        ChatMessage::assistant_with_tools("", vec![call.clone()]).with_provider_blocks(Some(
+            xshell_core::ProviderBlocks {
+                provider: "openai-responses".into(),
+                model: "m".into(),
+                blocks: json!([
+                    {"type": "reasoning", "summary": [], "encrypted_content": "g".repeat(8192)},
+                    {"type": "function_call", "call_id": call.id, "name": call.name, "arguments": "{}"},
+                ]),
+                encrypted_tokens: tokens,
+            },
+        ))
+    }
+
+    #[test]
+    fn encrypted_reasoning_weighs_its_reported_tokens_not_its_base64() {
+        let call = ToolCall {
+            id: "call-1".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "a"}),
+        };
+        let weighed = message_bytes(&encrypted_step(&call, Some(100)));
+        assert!(
+            weighed < 8192 / 4,
+            "100 reported tokens must not weigh 8 KB: {weighed}"
+        );
+        assert!(weighed >= 100 * BYTES_PER_TOKEN);
+        // Without a reported count the blob's own bytes are counted, as for
+        // sessions written before the count was kept.
+        assert!(message_bytes(&encrypted_step(&call, None)) > 8192);
+        // The weight is never more than the blocks' own size.
+        assert!(message_bytes(&encrypted_step(&call, Some(u64::MAX))) <= 8192 + 256);
+
+        // A history of such steps that fits the budget by tokens is left
+        // alone, though its bytes are several times the budget.
+        let mut h = vec![
+            ChatMessage::system("You are helpful."),
+            ChatMessage::user("go"),
+        ];
+        for _ in 0..8 {
+            h.push(encrypted_step(&call, Some(100)));
+            h.push(ChatMessage::tool_result(&call, "ok"));
+        }
+        assert!(history_bytes(&h) < 16 * 1024);
+        let raw: usize = h
+            .iter()
+            .filter_map(|m| m.provider_blocks.as_ref())
+            .map(xshell_core::ProviderBlocks::bytes)
+            .sum();
+        assert!(raw > 64 * 1024);
+        let before = h.clone();
+        assert!(
+            MaxBytesCompactor {
+                max_bytes: 16 * 1024
+            }
+            .compact(&mut h)
+            .is_none()
+        );
+        assert_eq!(h, before);
     }
 
     #[test]

@@ -1346,6 +1346,7 @@ impl Collected {
                 .into_values()
                 .filter(|block| block["type"] != "text" || block["text"] != "")
                 .collect(),
+            encrypted_tokens: None,
         });
         // A block with no summary compacted nothing, so it is not reported
         // as a compaction of what the model sees; `usage.compactions` still
@@ -1881,6 +1882,7 @@ mod tests {
                 provider: "anthropic".into(),
                 model: "m".into(),
                 blocks: blocks.clone(),
+                encrypted_tokens: None,
             }));
         let body = body_for(
             vec![
@@ -1899,6 +1901,7 @@ mod tests {
             provider: "openai".into(),
             model: "m".into(),
             blocks,
+            encrypted_tokens: None,
         }));
         let body = body_for(vec![ChatMessage::user("go"), foreign], Vec::new());
         assert_eq!(
@@ -2376,6 +2379,7 @@ mod tests {
                     {"type": "thinking", "thinking": "", "signature": "c2lnLTE="},
                     {"type": "tool_use", "id": "toolu_a", "name": "read_file", "input": {"path": "a"}},
                 ]),
+                encrypted_tokens: None,
             }));
         let mut request = ChatRequest::new(
             vec![
@@ -2731,6 +2735,7 @@ mod tests {
                 {"type": "compaction", "content": content},
                 {"type": "text", "text": "continuing"},
             ]),
+            encrypted_tokens: None,
         }))
     }
 
@@ -2742,6 +2747,7 @@ mod tests {
                 {"type": "thinking", "thinking": "", "signature": "c2lnLTE="},
                 {"type": "text", "text": "answer"},
             ]),
+            encrypted_tokens: None,
         }))
     }
 
