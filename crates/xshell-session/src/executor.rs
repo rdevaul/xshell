@@ -1,18 +1,24 @@
 //! Running a session's shell commands through an executor
-//! (docs/fabric-executor-design.md, stage E2).
+//! (docs/fabric-executor-design.md, stages E2 to E2c).
 //!
-//! With `[session_fabric.executor] enabled = true` the daemon does not
-//! start an agent's shell commands itself. It starts a relay, which hands
-//! the command to an executor and copies its streams, so everything the
-//! engine does after spawning (bounded output, the time limit,
-//! cancellation) applies as before.
+//! The daemon does not start an agent's shell commands itself. It starts a
+//! relay, which hands the command to an executor and copies its streams,
+//! so everything the engine does after spawning (bounded output, the time
+//! limit, cancellation, jobs) applies as before.
 //!
 //! In this stage the executor's account is the daemon's own. The daemon
 //! uses an executor that already answers on the socket, and otherwise
-//! starts one as its child, so turning this on needs nothing installed.
+//! starts one as its child: this same program, run again as
+//! `xshelld executor serve`, so nothing else has to be installed.
+//!
+//! Starting commands directly is deprecated and survives for three cases,
+//! each announced when the daemon starts: a daemon that runs as root, a
+//! program embedding the daemon that cannot be run again as an executor,
+//! and `enabled = false`.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -23,23 +29,28 @@ use xshell_execution::{ShellAssurance, ShellRunner};
 /// How long an executor the daemon starts has to answer.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// `[session_fabric.executor]`. Off by default.
+/// `[session_fabric.executor]`. On unless turned off.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExecutorConfig {
-    /// Run agent shell commands through an executor.
-    pub enabled: bool,
+    /// Run agent shell commands through an executor. Unset means yes.
+    /// `false` keeps the deprecated direct path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
     /// The executor's socket. Defaults to `executor.sock` in the daemon's
     /// state directory.
     pub socket: Option<PathBuf>,
-    /// The `xshell-executor` program. Defaults to the one beside `xshelld`.
+    /// An `xshell-executor` program to use. By default the daemon runs
+    /// itself again as `xshelld executor`.
     pub program: Option<PathBuf>,
 }
 
 /// Starts a session's shell commands through an executor.
 #[derive(Debug, Clone)]
 pub struct ExecutorRunner {
-    program: PathBuf,
+    /// The executor's command line up to its mode: a program, and for the
+    /// daemon's own built-in executor the `executor` that selects it.
+    program: Vec<OsString>,
     socket: PathBuf,
     owner_uid: u32,
 }
@@ -51,11 +62,16 @@ impl ShellRunner for ExecutorRunner {
     }
 
     fn command(&self, _shell: &Path, command: &str, cwd: &Path) -> Result<tokio::process::Command> {
-        let mut relay = tokio::process::Command::new(&self.program);
+        let (program, leading) = self
+            .program
+            .split_first()
+            .context("the executor has no program")?;
+        let mut relay = tokio::process::Command::new(program);
         // The shell is the executor's own, and the executor enters the
         // directory: the relay is not started in it, since the daemon may
         // not be able to enter it.
         relay
+            .args(leading)
             .arg("relay")
             .arg("--socket")
             .arg(&self.socket)
@@ -97,13 +113,15 @@ fn answers(socket: &Path, uid: u32) -> bool {
         == Some(uid)
 }
 
-/// The `xshell-executor` installed beside this program.
-fn sibling_program() -> Result<PathBuf> {
-    let own = std::env::current_exe().context("cannot find this program's own path")?;
-    let directory = own
-        .parent()
-        .context("this program's path has no directory")?;
-    Ok(directory.join("xshell-executor"))
+/// Say, loudly, that this daemon starts commands itself, why, and how to
+/// stop doing so.
+fn deprecated(reason: &str, remedy: &str) {
+    eprintln!(
+        "xshelld: DEPRECATED: this daemon starts agent commands itself instead of through an \
+         executor, because {reason}. Starting commands directly will be removed in a coming \
+         release, and a daemon set up this way will then refuse to start. {remedy} \
+         (docs/fabric-executor-design.md)"
+    );
 }
 
 /// What a daemon with executors on uses.
@@ -116,30 +134,55 @@ pub struct Prepared {
     pub managed: Option<ManagedExecutor>,
 }
 
-/// The runner for this daemon's sessions under `config`. `None` when
-/// executors are off.
-pub fn prepare(config: &ExecutorConfig, state_directory: &Path) -> Result<Option<Prepared>> {
-    if !config.enabled {
+/// The runner for this daemon's sessions under `config`. `None` means the
+/// deprecated direct path, which is announced here. `reenterable` says
+/// that running this program again with `executor ...` reaches the
+/// built-in executor.
+pub fn prepare(
+    config: &ExecutorConfig,
+    state_directory: &Path,
+    reenterable: bool,
+) -> Result<Option<Prepared>> {
+    if config.enabled == Some(false) {
+        deprecated(
+            "session_fabric.executor.enabled is false",
+            "Remove that setting.",
+        );
         return Ok(None);
     }
     let own = xshell_platform::effective_uid();
     if own == 0 {
-        bail!(
-            "session_fabric.executor is enabled, but this daemon runs as root and an executor \
-             refuses to; run xshelld as an ordinary account"
+        deprecated(
+            "it runs as root, and an executor refuses to",
+            "Run xshelld as an ordinary account.",
         );
+        return Ok(None);
     }
-    let program = match &config.program {
-        Some(program) => program.clone(),
-        None => sibling_program()?,
+    let program: Vec<OsString> = match &config.program {
+        // A program the configuration names has to be there.
+        Some(program) => {
+            if !program.is_file() {
+                bail!(
+                    "session_fabric.executor.program is {}, which does not exist",
+                    program.display()
+                );
+            }
+            vec![program.clone().into_os_string()]
+        }
+        None if reenterable => vec![
+            std::env::current_exe()
+                .context("cannot find this program's own path")?
+                .into_os_string(),
+            "executor".into(),
+        ],
+        None => {
+            deprecated(
+                "the program that built it cannot be run again as an executor",
+                "Set session_fabric.executor.program to an xshell-executor program.",
+            );
+            return Ok(None);
+        }
     };
-    if !program.is_file() {
-        bail!(
-            "session_fabric.executor is enabled, but {} does not exist; install xshell-executor \
-             beside xshelld or set session_fabric.executor.program",
-            program.display()
-        );
-    }
     let socket = config
         .socket
         .clone()
@@ -156,8 +199,9 @@ pub fn prepare(config: &ExecutorConfig, state_directory: &Path) -> Result<Option
             managed: None,
         }));
     }
-    let mut serve = std::process::Command::new(&program);
+    let mut serve = std::process::Command::new(&program[0]);
     serve
+        .args(&program[1..])
         .arg("serve")
         .arg("--socket")
         .arg(&socket)
@@ -170,7 +214,7 @@ pub fn prepare(config: &ExecutorConfig, state_directory: &Path) -> Result<Option
     // it alone.
     let mut child =
         xshell_platform::children::spawn_waited(|| serve.spawn(), |child| Some(child.id()))
-            .with_context(|| format!("cannot start {}", program.display()))?;
+            .with_context(|| format!("cannot start {}", Path::new(&program[0]).display()))?;
     let deadline = Instant::now() + START_TIMEOUT;
     while !answers(&socket, own) {
         if let Some(status) = child.try_wait()? {
@@ -200,7 +244,7 @@ mod tests {
     #[test]
     fn the_runner_starts_a_relay_and_leaves_the_directory_to_the_executor() {
         let runner = ExecutorRunner {
-            program: "/opt/xshell/xshell-executor".into(),
+            program: vec!["/opt/xshell/xshelld".into(), "executor".into()],
             socket: "/run/xshell/1000.sock".into(),
             owner_uid: 1000,
         };
@@ -212,7 +256,7 @@ mod tests {
             )
             .unwrap();
         let command = command.as_std();
-        assert_eq!(command.get_program(), "/opt/xshell/xshell-executor");
+        assert_eq!(command.get_program(), "/opt/xshell/xshelld");
         let arguments: Vec<_> = command
             .get_args()
             .map(|argument| argument.to_str().unwrap())
@@ -220,6 +264,7 @@ mod tests {
         assert_eq!(
             arguments,
             [
+                "executor",
                 "relay",
                 "--socket",
                 "/run/xshell/1000.sock",
@@ -237,25 +282,34 @@ mod tests {
     }
 
     #[test]
-    fn executors_are_off_unless_configured() {
+    fn the_direct_path_is_kept_only_where_an_executor_cannot_be_used() {
         let directory = tempfile::tempdir().unwrap();
+        // Turned off: the direct path.
+        let off = ExecutorConfig {
+            enabled: Some(false),
+            ..Default::default()
+        };
+        assert!(prepare(&off, directory.path(), true).unwrap().is_none());
+        if xshell_platform::effective_uid() == 0 {
+            // As root: the direct path, whatever the configuration says.
+            let on = ExecutorConfig::default();
+            assert!(prepare(&on, directory.path(), true).unwrap().is_none());
+            return;
+        }
+        // A program that cannot be run again as an executor, and names no
+        // other: the direct path.
+        let embedded = ExecutorConfig::default();
         assert!(
-            prepare(&ExecutorConfig::default(), directory.path())
+            prepare(&embedded, directory.path(), false)
                 .unwrap()
                 .is_none()
         );
-        // Turned on with no program to run, the daemon says so and does
-        // not start.
+        // A named program that is missing is an error, not a fallback.
         let missing = ExecutorConfig {
-            enabled: true,
-            socket: None,
             program: Some(directory.path().join("absent")),
+            ..Default::default()
         };
-        let error = prepare(&missing, directory.path()).unwrap_err();
-        let message = format!("{error:#}");
-        assert!(
-            message.contains("does not exist") || message.contains("runs as root"),
-            "{message}"
-        );
+        let error = prepare(&missing, directory.path(), true).unwrap_err();
+        assert!(format!("{error:#}").contains("does not exist"));
     }
 }

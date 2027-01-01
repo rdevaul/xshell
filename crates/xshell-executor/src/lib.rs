@@ -12,6 +12,7 @@
 //!
 //! See `docs/fabric-executor-design.md`.
 
+pub mod cli;
 mod client;
 mod protocol;
 mod server;

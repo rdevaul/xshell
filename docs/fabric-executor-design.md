@@ -1,10 +1,8 @@
 # Per-user executors: design and staged plan
 
-**Status:** proposed. Stage E1 (the executor, its protocol and the relay) is
-implemented in `crates/xshell-executor`. Stage E2 is implemented behind
-`[session_fabric.executor] enabled = true`, off by default, for the agent's
-`run_shell` only, and with E2b a command's leftover processes behave as
-they do when the daemon starts the command itself. Nothing else is built.
+**Status:** stages E1 to E2c are implemented. The agent's `run_shell`
+commands run through an executor by default, which a same-account daemon
+starts for itself. Everything from E3 on is proposed and not built.
 **Updated:** 31 December 2026. The decisions of that date are in §11.
 
 ## 1. Summary
@@ -334,6 +332,27 @@ Decided on 31 December 2026, later the same day:
    - A daemon under a separate account never does this. It cannot become
      another account, and a missing executor stays a failure there.
 
+7. **The executor is built into `xshelld`, and is the default.** A daemon
+   starts its own executor by running itself again as
+   `xshelld executor serve`; the relay and the holder are the same program
+   too. No second program has to be shipped or installed, so the release,
+   `cargo install` and the remote installer are unchanged. The separate
+   `xshell-executor` program remains for an executor run as a service of
+   its own, and `[session_fabric.executor] program` selects it.
+
+8. **The direct path is deprecated, and kept for three cases for now.** A
+   daemon starts commands itself only when it cannot use an executor, and
+   says so prominently each time it starts:
+
+   - it runs as root, where an executor refuses to run;
+   - it was built into another program through `run_with_args`, which may
+     not pass `executor ...` through when run again, and no `program` is
+     configured;
+   - `[session_fabric.executor] enabled = false`.
+
+   E9 removes the direct path. A daemon in one of these cases will then
+   refuse to start, which is what the message says.
+
 **A home lab needs no root.** The daemon and the executor are ordinary user
 services, or a foreground process each, and the socket lives in the
 daemon's own state directory. The one step that can need an administrator
@@ -372,6 +391,47 @@ The setup wizard writes this profile or a home-lab one. The checks do not
 depend on the wizard having run.
 
 ## 13. Stages
+
+| Stage | What | Depends on |
+|---|---|---|
+| E1 | `xshell-executor`: `serve` and `relay`, the request and stream protocol, peer checks both ways, process-group supervision, tests | — |
+| E2 | Executor runner behind `ShellRunner`; `[session_fabric.executor]`; `run_shell` through it; the daemon starting its own executor in a same-account deployment | E1 |
+| E2b | Processes a command leaves running behave as on the direct path: ended after the grace if they hold its output, otherwise jobs | E2 |
+| E2c | The executor built into `xshelld`; on by default; the direct path deprecated and kept only for root, embedding programs and `enabled = false` | E2b |
+| E3 | Clients from other accounts: `client_uids`, `owner_uid` on sessions, per-owner listing, `service_uid` on the client, protocol version | — |
+| E4 | File tools, working directory and context files through the executor, with the decision kept in the daemon | E1 |
+| E5 | `$` commands, interactive programs and completion through the executor | E1 |
+| E6 | The executor's own audit record | E1 |
+| E7 | The high-security profile's start-up checks | E3, E4, E6 |
+| E8 | Setup: accounts, services, the rendezvous directory, profiles, and enabling a person (`adduser`) | E7 |
+| E9 | Remove the daemon's direct spawning; a daemon that cannot use an executor refuses to start | E2c, E4, E5 |
+
+**Trying E1 by hand.** As the person, with `SERVICE_UID` the account the
+relay will run under:
+
+```sh
+xshell-executor serve --socket /tmp/xshell-exec/$(id -u).sock --service-uid SERVICE_UID
+```
+
+As that service account, with `OWNER_UID` the person's:
+
+```sh
+xshell-executor relay --socket /tmp/xshell-exec/OWNER_UID.sock \
+    --expect-uid OWNER_UID --cwd /some/directory 'id -u; pwd'
+```
+
+The command prints the person's uid, not the service account's, and runs in
+a directory the service account may be unable to enter.
+
+**What E2 does and does not cover.** With
+`[session_fabric.executor] enabled = true`, the agent's `run_shell` commands
+go through an executor, which the daemon starts for itself when none
+answers (§11, decision 6). Not yet through it: `$` commands a person types,
+interactive programs, and the file tools (E4, E5). With E2b, what a command
+leaves running behaves as on the direct path (§4).
+
+With E2c an executor is the default and needs nothing installed (§11,
+decisions 7 and 8).
 
 | Stage | What | Depends on |
 |---|---|---|

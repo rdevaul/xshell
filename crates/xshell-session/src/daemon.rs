@@ -97,6 +97,11 @@ enum DaemonCommand {
     /// Manage this user's xshelld service (launchd or systemd --user).
     #[command(subcommand)]
     Service(ServiceCommand),
+    /// The executor built into this program: what `xshell-executor` does,
+    /// so a session host can start its own without a second program
+    /// (docs/fabric-executor-design.md).
+    #[command(subcommand, hide = true)]
+    Executor(xshell_executor::cli::Mode),
 }
 
 #[derive(Debug, Subcommand)]
@@ -167,7 +172,9 @@ impl Daemon {
     /// Parse the process's command line and run, exactly as `xshelld` does.
     /// `--help` and argument errors exit the process, as for any CLI.
     pub fn main(self) -> Result<()> {
-        run(Args::parse(), self.tools, self.context)
+        // This process's own command line is the daemon's, so running this
+        // program again with `executor ...` reaches the built-in executor.
+        run(Args::parse(), self.tools, self.context, true)
     }
 
     /// Run with an explicit command line (`args[0]` is the program name), for
@@ -178,11 +185,28 @@ impl Daemon {
         I: IntoIterator<Item = T>,
         T: Into<std::ffi::OsString> + Clone,
     {
-        run(Args::parse_from(args), self.tools, self.context)
+        // The program chose its own arguments, so it may not pass
+        // `executor ...` through to here when run again.
+        run(Args::parse_from(args), self.tools, self.context, false)
     }
 }
 
-fn run(args: Args, tools: Arc<ToolRegistry>, context: Option<ContextSource>) -> Result<()> {
+fn run(
+    mut args: Args,
+    tools: Arc<ToolRegistry>,
+    context: Option<ContextSource>,
+    reenterable: bool,
+) -> Result<()> {
+    // The built-in executor reads no configuration and touches no state.
+    if let Some(DaemonCommand::Executor(mode)) = args
+        .command
+        .take_if(|command| matches!(command, DaemonCommand::Executor(_)))
+    {
+        let own = std::env::current_exe()
+            .map(|program| vec![program.into_os_string(), "executor".into()])
+            .unwrap_or_default();
+        std::process::exit(xshell_executor::cli::run(mode, own)?);
+    }
     let config_path = if args.no_user_config {
         None
     } else {
@@ -250,10 +274,10 @@ fn run(args: Args, tools: Arc<ToolRegistry>, context: Option<ContextSource>) -> 
     // With executors on, agent shell commands are handed to one. The daemon
     // uses an executor that already answers, and otherwise starts its own,
     // which lives until this function returns.
-    let executor = crate::executor::prepare(&config.executor, &state_directory)?;
+    let executor = crate::executor::prepare(&config.executor, &state_directory, reenterable)?;
     if let Some(executor) = &executor {
         println!(
-            "executor: agent shell commands run through xshell-executor ({})",
+            "executor: agent shell commands run through an executor ({})",
             if executor.managed.is_some() {
                 "started by this daemon"
             } else {
