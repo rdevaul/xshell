@@ -3,7 +3,8 @@
 **Status:** proposed. Stage E1 (the executor, its protocol and the relay) is
 implemented in `crates/xshell-executor`. Stage E2 is implemented behind
 `[session_fabric.executor] enabled = true`, off by default, for the agent's
-`run_shell` only. Nothing else is built.
+`run_shell` only, and with E2b a command's leftover processes behave as
+they do when the daemon starts the command itself. Nothing else is built.
 **Updated:** 31 December 2026. The decisions of that date are in §11.
 
 ## 1. Summary
@@ -117,6 +118,25 @@ user service on Linux. It:
 One connection carries one command. There is no multiplexing: closing the
 connection is how a command is abandoned, and it cannot be ambiguous which
 command that was.
+
+**What a command leaves running.** A command can exit and leave processes
+behind in its group, such as a server started with `&`. The executor
+reports the exit at once, marked as lingering, and keeps the connection
+open for as long as any of them runs. Output they still write follows;
+when nothing holds the command's output any longer the executor says so;
+and when the last of them exits it closes the connection. Closing it from
+the other side ends them.
+
+The relay cannot both exit with the command's status and keep that
+connection. So on a lingering exit it hands the connection to a small
+holder process in its own process group, and exits. To the engine this
+looks exactly like a shell that left a process behind: the relay has
+exited, and its group still has a member. The engine's existing rules then
+apply unchanged. A process still holding the output is ended after the
+grace, with a note. One that holds no output becomes a job, which lasts
+until the agent stops it or the turn ends. Either way the engine ends the
+relay's group, the holder with it, the connection closes, and the executor
+ends the real processes.
 
 **Environment.** A command gets the same allowlist a command gets today
 (`AGENT_ENVIRONMENT_ALLOWLIST`: `PATH`, `HOME`, the locale and a few more),
@@ -357,7 +377,8 @@ depend on the wizard having run.
 |---|---|---|
 | E1 | `xshell-executor`: `serve` and `relay`, the request and stream protocol, peer checks both ways, process-group supervision, tests | — |
 | E2 | Executor runner behind `ShellRunner`; `[session_fabric.executor]`; `run_shell` through it; the daemon starting its own executor in a same-account deployment | E1 |
-| E2b | Processes a command leaves running become jobs, as on the direct path; then on by default for home lab | E2 |
+| E2b | Processes a command leaves running behave as on the direct path: ended after the grace if they hold its output, otherwise jobs | E2 |
+| E2c | Ship `xshell-executor` in the release; decide what a root daemon does; on by default for home lab | E2b |
 | E3 | Clients from other accounts: `client_uids`, `owner_uid` on sessions, per-owner listing, `service_uid` on the client, protocol version | — |
 | E4 | File tools, working directory and context files through the executor, with the decision kept in the daemon | E1 |
 | E5 | `$` commands, interactive programs and completion through the executor | E1 |
@@ -381,18 +402,17 @@ xshell-executor relay --socket /tmp/xshell-exec/OWNER_UID.sock \
 ```
 
 The command prints the person's uid, not the service account's, and runs in
-a directory the service account may be unable to enter. In E1 whatever a
-command leaves running is ended when the command exits; handing such
-processes on as jobs, as the ambient runner does, is part of E2.
+a directory the service account may be unable to enter.
 
 **What E2 does and does not cover.** With
 `[session_fabric.executor] enabled = true`, the agent's `run_shell` commands
 go through an executor, which the daemon starts for itself when none
 answers (§11, decision 6). Not yet through it: `$` commands a person types,
-interactive programs, and the file tools (E4, E5). And one difference
-remains from the direct path: whatever a command leaves running is ended
-when the command exits, where the direct path keeps it as a job until the
-turn ends. The setting stays off by default until that is matched, so E1
-and E2 can merge without changing any existing deployment. Home lab then
-moves to the executor by default, and E9 removes the direct path (§11,
-decision 4).
+interactive programs, and the file tools (E4, E5). With E2b, what a command
+leaves running behaves as on the direct path (§4).
+
+The setting is still off by default. Two things stand between it and being
+on for home lab: the release has to ship `xshell-executor` beside
+`xshelld`, and a daemon that runs as root, as in some containers, cannot
+use an executor and needs a decision: keep the direct path for it, or
+refuse. E9 removes the direct path once that is settled (§11, decision 4).

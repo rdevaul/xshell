@@ -79,16 +79,22 @@ fn daemon(temporary: &TempDir, executor: &str) -> (Child, PathBuf) {
     (child, socket)
 }
 
-/// Run `command` as one agent turn's `run_shell` call and return its result.
-fn run_shell(socket: &Path, cwd: &Path, command: &str) -> String {
-    let (base_url, model_server) = serve_sse(vec![
-        sse_tool_call(
-            "call_1",
-            "run_shell",
-            serde_json::json!({ "command": command }),
-        ),
-        sse_text("done"),
-    ]);
+/// Run `commands` as one agent turn's `run_shell` calls, one response
+/// each, and return their results in order.
+fn run_turn(socket: &Path, cwd: &Path, commands: &[&str]) -> Vec<String> {
+    let mut responses: Vec<String> = commands
+        .iter()
+        .enumerate()
+        .map(|(index, command)| {
+            sse_tool_call(
+                &format!("call_{}", index + 1),
+                "run_shell",
+                serde_json::json!({ "command": command }),
+            )
+        })
+        .collect();
+    responses.push(sse_text("done"));
+    let (base_url, model_server) = serve_sse(responses);
     let mut client = connect_when_ready(socket);
     let session = client
         .create(SessionCreation {
@@ -129,8 +135,8 @@ fn run_shell(socket: &Path, cwd: &Path, command: &str) -> String {
         )
         .unwrap();
     let mut after = 0;
-    let mut result = None;
-    for _ in 0..100 {
+    let mut results = Vec::new();
+    for _ in 0..200 {
         let batch = client
             .events(session.descriptor.id.clone(), after, 500)
             .unwrap();
@@ -139,17 +145,87 @@ fn run_shell(socket: &Path, cwd: &Path, command: &str) -> String {
             match record.event {
                 SessionEventKind::Execution {
                     event: ExecutionEvent::ToolResult { result: text, .. },
-                } => result = Some(text),
+                } => results.push(text),
                 SessionEventKind::TurnFailed { message, .. } => panic!("turn failed: {message}"),
                 SessionEventKind::TurnCompleted => {
                     model_server.join().unwrap();
-                    return result.expect("the turn completed without a tool result");
+                    assert_eq!(results.len(), commands.len(), "{results:?}");
+                    return results;
                 }
                 _ => {}
             }
         }
     }
     panic!("the turn did not complete");
+}
+
+fn run_shell(socket: &Path, cwd: &Path, command: &str) -> String {
+    run_turn(socket, cwd, &[command]).remove(0)
+}
+
+/// What a command leaves running is a job, as when the daemon starts the
+/// command itself: it is still there for the turn's next command, and it
+/// ends with the turn.
+#[test]
+fn what_a_command_leaves_running_is_a_job_until_the_turn_ends() {
+    if !runnable() {
+        return;
+    }
+    for executor in ["[session_fabric.executor]\nenabled = true\n", ""] {
+        let temporary = TempDir::new().unwrap();
+        let pid_file = temporary.path().join("pid");
+        let (child, socket) = daemon(&temporary, executor);
+        let _daemon = Daemon(child);
+        let results = run_turn(
+            &socket,
+            temporary.path(),
+            &[
+                &format!(
+                    "sleep 600 >/dev/null 2>&1 </dev/null & echo $! > {}",
+                    pid_file.display()
+                ),
+                &format!(
+                    "kill -0 $(cat {}) && echo still-running",
+                    pid_file.display()
+                ),
+            ],
+        );
+        assert!(results[0].starts_with("exit status: 0\n"), "{results:?}");
+        assert!(results[0].contains("still running, as job"), "{results:?}");
+        assert!(results[1].contains("still-running"), "{results:?}");
+        let left: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while alive(left) {
+            assert!(
+                Instant::now() < deadline,
+                "the job outlived its turn (executor: {})",
+                !executor.is_empty()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// A background process that still holds the command's output is ended
+/// after the engine's grace, with a note, through an executor as without.
+#[test]
+fn a_background_process_holding_the_output_is_ended_with_a_note() {
+    if !runnable() {
+        return;
+    }
+    let temporary = TempDir::new().unwrap();
+    let (child, socket) = daemon(&temporary, "[session_fabric.executor]\nenabled = true\n");
+    let _daemon = Daemon(child);
+    let result = run_shell(&socket, temporary.path(), "sleep 600 & echo started");
+    assert!(result.contains("started"), "{result}");
+    assert!(
+        result.contains("background processes still held its output"),
+        "{result}"
+    );
 }
 
 #[test]

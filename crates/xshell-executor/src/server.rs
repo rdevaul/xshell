@@ -313,38 +313,83 @@ fn check(request: &Request) -> Result<()> {
     Ok(())
 }
 
-/// Whether the command's process has been reaped. Its process group id is
-/// only safe to signal while it has not been: until then the id cannot be
-/// given to anything else.
+/// Where a command's process group is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// The command has not been reaped. Its pid, which is the group's id,
+    /// cannot be given to anything else, so the group is safe to signal.
+    Running,
+    /// The command has been reaped and may have left processes in the
+    /// group. The id stays theirs while any of them lives.
+    Lingering,
+    /// Nothing is left, or nothing more is to be signalled.
+    Ended,
+}
+
+/// A command's process group.
 struct Group {
     pid: u32,
-    reaped: Mutex<bool>,
+    phase: Mutex<Phase>,
 }
 
 impl Group {
-    /// End every process in the group, unless the command has been reaped.
-    fn kill(&self) {
-        let reaped = self
-            .reaped
+    fn signal(&self, signal: libc::c_int) -> bool {
+        // SAFETY: kill(2) with a negative pid signals a process group and
+        // takes no pointers. Signal 0 only checks that it has members.
+        unsafe { libc::kill(-(self.pid as libc::pid_t), signal) == 0 }
+    }
+
+    fn phase(&self) -> std::sync::MutexGuard<'_, Phase> {
+        self.phase
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !*reaped {
-            // SAFETY: kill(2) with a negative pid signals a process group
-            // and takes no pointers. The group id is the command's pid,
-            // which is still held by the unreaped command.
-            unsafe {
-                libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// End every process in the group.
+    fn kill(&self) {
+        let mut phase = self.phase();
+        match *phase {
+            Phase::Running => {
+                self.signal(libc::SIGKILL);
             }
+            // Only while the group still has members: once it is empty its
+            // id can be given to something else.
+            Phase::Lingering => {
+                if self.signal(0) {
+                    self.signal(libc::SIGKILL);
+                }
+                *phase = Phase::Ended;
+            }
+            Phase::Ended => {}
         }
+    }
+
+    /// Whether processes the reaped command left behind still run.
+    fn lingers(&self) -> bool {
+        let mut phase = self.phase();
+        if *phase == Phase::Lingering && !self.signal(0) {
+            *phase = Phase::Ended;
+        }
+        *phase == Phase::Lingering
     }
 }
 
-/// Relay the command's streams, and end its whole process group when it
-/// exits or when the connection closes, whichever comes first.
+/// How long output is waited for once a command and everything it started
+/// have gone: what they wrote is already in the pipes.
+const DRAIN: Duration = Duration::from_secs(2);
+
+/// How often a lingering group is checked.
+const LINGER_POLL: Duration = Duration::from_millis(50);
+
+/// Relay the command's streams and report its exit. Processes it leaves
+/// running keep the connection open: their output still follows, the relay
+/// is told when nothing holds the output any longer, and the connection
+/// closes when the last of them exits. The connection closing from the
+/// other side, at any point, ends the whole group.
 fn supervise(stream: UnixStream, mut child: Child, running: &Running) -> Result<()> {
     let group = Arc::new(Group {
         pid: child.id(),
-        reaped: Mutex::new(false),
+        phase: Mutex::new(Phase::Running),
     });
     {
         let mut running = running
@@ -388,42 +433,62 @@ fn supervise(stream: UnixStream, mut child: Child, running: &Running) -> Result<
         })
     };
 
-    // Wait without reaping, so the group id stays the command's while what
-    // it left running is ended. Nothing the command started outlives it
-    // here: a relay has no way yet to hand such a process on as a job.
-    if wait_without_reaping(child.id()) {
-        group.kill();
-    } else {
-        // Without the unreaped command holding the group id, signalling it
-        // could reach something else, so what the command left running is
-        // not ended here.
+    // Wait without reaping, so the group id stays the command's until the
+    // phase changes under the lock: a kill from the input thread or the
+    // stop watcher never signals an id that has been given away.
+    if !wait_without_reaping(child.id()) {
         eprintln!("xshell-executor: cannot wait for the command without reaping it");
     }
     let status = {
-        let mut reaped = group
-            .reaped
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut phase = group.phase();
         let status = child.wait();
-        *reaped = true;
+        if *phase == Phase::Running {
+            *phase = Phase::Lingering;
+        }
         status
     };
-    let _ = output.join();
-    let _ = errors.join();
+    let lingering = group.lingers();
     let report = match status {
         Ok(status) => ExitReport {
             code: status.code(),
             signal: status.signal(),
+            lingering,
         },
         Err(_) => ExitReport {
             code: None,
             signal: None,
+            lingering,
         },
     };
-    send(&writer, &Frame::Exit(report));
+    if !lingering {
+        // Nothing is left to write; what was written is read to its end.
+        join_within(&output, DRAIN);
+        join_within(&errors, DRAIN);
+        send(&writer, &Frame::Exit(report));
+    } else {
+        send(&writer, &Frame::Exit(report));
+        let mut told = false;
+        while group.lingers() {
+            if !told && output.is_finished() && errors.is_finished() {
+                told = send(&writer, &Frame::OutputEnd);
+            }
+            std::thread::sleep(LINGER_POLL);
+        }
+        join_within(&output, DRAIN);
+        join_within(&errors, DRAIN);
+    }
+    *group.phase() = Phase::Ended;
     let _ = stream.shutdown(std::net::Shutdown::Both);
     let _ = input.join();
     Ok(())
+}
+
+/// Wait up to `limit` for a stream's pump to reach the end of its stream.
+fn join_within(pump: &std::thread::JoinHandle<()>, limit: Duration) {
+    let deadline = std::time::Instant::now() + limit;
+    while !pump.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Block until the process `pid` has exited, leaving it for `wait` to reap.

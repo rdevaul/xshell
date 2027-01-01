@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 /// The protocol this build speaks. A request with another version is
 /// refused.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// The most bytes one frame may carry.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -50,6 +50,11 @@ pub struct ExitReport {
     pub code: Option<i32>,
     /// The signal that ended it, when one did.
     pub signal: Option<i32>,
+    /// The command left processes running in its group. The connection
+    /// stays open for as long as they run: output they still produce
+    /// follows, and closing the connection ends them.
+    #[serde(default)]
+    pub lingering: bool,
 }
 
 impl ExitReport {
@@ -75,7 +80,7 @@ pub fn permitted_variable(name: &str) -> bool {
 
 /// One frame.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Frame {
+pub enum Frame {
     /// Relay to executor: what to run.
     Request(Request),
     /// Relay to executor: bytes for the command's standard input.
@@ -92,6 +97,9 @@ pub(crate) enum Frame {
     Exit(ExitReport),
     /// Executor to relay: nothing was run, and why.
     Refused(String),
+    /// Executor to relay, after a lingering exit: nothing holds the
+    /// command's output any longer, so no more will come.
+    OutputEnd,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -114,6 +122,7 @@ impl Frame {
             Self::Output(bytes) => (b'O', bytes.clone()),
             Self::Error(bytes) => (b'E', bytes.clone()),
             Self::Exit(report) => (b'X', serde_json::to_vec(report)?),
+            Self::OutputEnd => (b'D', Vec::new()),
             Self::Refused(message) => (
                 b'F',
                 serde_json::to_vec(&RefusedBody {
@@ -123,7 +132,7 @@ impl Frame {
         })
     }
 
-    pub(crate) fn write(&self, mut writer: impl Write) -> Result<()> {
+    pub fn write(&self, mut writer: impl Write) -> Result<()> {
         let (tag, body) = self.parts()?;
         if body.len() > MAX_FRAME_BYTES {
             bail!("a frame of {} bytes is over the limit", body.len());
@@ -139,7 +148,7 @@ impl Frame {
 
     /// The next frame, or `None` when the peer closed the connection
     /// between frames.
-    pub(crate) fn read(mut reader: impl Read) -> Result<Option<Self>> {
+    pub fn read(mut reader: impl Read) -> Result<Option<Self>> {
         let mut head = [0_u8; 5];
         match reader.read(&mut head[..1]) {
             Ok(0) => return Ok(None),
@@ -171,6 +180,7 @@ impl Frame {
             b'O' => Self::Output(body),
             b'E' => Self::Error(body),
             b'X' => Self::Exit(serde_json::from_slice(&body)?),
+            b'D' => Self::OutputEnd,
             b'F' => {
                 let refused: RefusedBody = serde_json::from_slice(&body)?;
                 Self::Refused(refused.message)
@@ -207,7 +217,9 @@ mod tests {
             Frame::Exit(ExitReport {
                 code: Some(3),
                 signal: None,
+                lingering: true,
             }),
+            Frame::OutputEnd,
             Frame::Refused("no".into()),
         ];
         let mut wire = Vec::new();
@@ -230,7 +242,7 @@ mod tests {
         assert!(Frame::read([b'?', 0, 0, 0, 0].as_slice()).is_err());
         // A request with a field this build does not know is refused, not
         // run without it.
-        let body = br#"{"version":1,"shell":"/bin/sh","command":"true","cwd":"/","uid":0}"#;
+        let body = br#"{"version":2,"shell":"/bin/sh","command":"true","cwd":"/","uid":0}"#;
         let mut frame = vec![b'R'];
         frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
         frame.extend_from_slice(body);
@@ -267,11 +279,13 @@ mod tests {
         let killed = ExitReport {
             code: None,
             signal: Some(9),
+            lingering: false,
         };
         assert_eq!(killed.status(), 137);
         let exited = ExitReport {
             code: Some(2),
             signal: None,
+            lingering: false,
         };
         assert_eq!(exited.status(), 2);
     }
