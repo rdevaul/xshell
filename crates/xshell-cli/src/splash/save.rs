@@ -265,23 +265,17 @@ pub fn replace_checked(config_path: &Path, text: &str) -> Result<()> {
     write_private(config_path, text.as_bytes(), mode)
 }
 
-/// Record the setup's answers: the approval policy and high security mode
-/// under `[agent]`, and the session service under `[session_fabric]`.
-pub fn save_setup(config_path: &Path, auto: bool, high: bool, sessions: bool) -> Result<()> {
+/// Record the setup's answers: the approval policy under `[agent]`, and the session service under `[session_fabric]`.
+pub fn save_setup(config_path: &Path, auto: bool, sessions: bool) -> Result<()> {
     let source = std::fs::read_to_string(config_path).unwrap_or_default();
-    let approval = if auto && !high { "auto" } else { "ask" };
+    let approval = if auto { "auto" } else { "ask" };
     let text = set_table_keys(
         &source,
         "agent",
-        &[
-            ("approval", quote(approval)),
-            ("high_security", high.to_string()),
-            ("guide", "true".into()),
-        ],
+        &[("approval", quote(approval)), ("guide", "true".into())],
     );
     // The session host runs agent commands for every client, so it may run
-    // them unattended only when this person chose auto mode, and never in
-    // high security mode. Not required: without the daemon, xshell carries
+    // them unattended only when this person chose auto mode. Not required: without the daemon, xshell carries
     // on locally rather than refusing to start.
     let text = set_table_keys(
         &text,
@@ -509,24 +503,23 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.toml");
         std::fs::write(&path, "default_model = \"m\"\n\n[models.m]\nprovider = \"ollama\"\nmodel = \"x\"\nbase_url = \"http://h:11434\"\n").unwrap();
-        save_setup(&path, true, false, true).unwrap();
+        save_setup(&path, true, true).unwrap();
         let (config, _) = XshellConfig::load(Some(&path)).unwrap();
         assert_eq!(
             config.agent.approval,
             Some(xshell_execution::ApprovalPolicy::Auto)
         );
-        assert!(!config.agent.high_security);
         assert!(config.agent.guide);
         assert!(config.session_fabric.enabled);
-        // High security records ask, for the client and the session host.
-        save_setup(&path, true, true, false).unwrap();
+        // Without auto mode it records ask, for the client and the session host.
+        save_setup(&path, false, false).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
             text.contains("approval = \"ask\"") && text.contains("max_approval = \"ask\""),
             "{text}"
         );
         let (config, _) = XshellConfig::load(Some(&path)).unwrap();
-        assert!(config.agent.high_security && !config.session_fabric.enabled);
+        assert!(!config.session_fabric.enabled);
     }
 
     fn server(kind: ServerKind, root: &str) -> Discovery {

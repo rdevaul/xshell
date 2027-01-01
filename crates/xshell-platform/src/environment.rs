@@ -24,6 +24,41 @@ use std::sync::{Mutex, PoisonError};
 /// output is displayed.
 pub const DISPLAY_VARIABLES: &[&str] = &["XSHELL_COLOR", "XSHELL_MARKDOWN"];
 
+/// Variables passed through to model-authored shell commands. They locate
+/// tools and the user's files, and set the locale, terminal type, temporary
+/// directory, and time zone. None carries a credential.
+///
+/// This list is a constant; making it configurable in daemon configuration is
+/// a follow-up.
+pub const AGENT_ENVIRONMENT_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LANGUAGE",
+    "TERM",
+    "COLORTERM",
+    "TMPDIR",
+    "TZ",
+];
+
+/// Variable-name prefixes passed through as well (locale categories).
+const AGENT_ENVIRONMENT_PREFIXES: &[&str] = &["LC_"];
+
+/// Whether a model-authored command receives the variable `name` from the
+/// environment of whatever starts it.
+pub fn is_agent_variable(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    AGENT_ENVIRONMENT_ALLOWLIST.contains(&name)
+        || AGENT_ENVIRONMENT_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
 static CREDENTIAL_VARIABLES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// Record `name` as holding a credential, such as a configured provider's

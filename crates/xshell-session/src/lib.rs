@@ -6,6 +6,7 @@ mod control_token;
 mod credentials;
 pub mod daemon;
 mod execution;
+mod executor;
 mod model;
 mod protocol;
 mod pty;
@@ -35,6 +36,7 @@ pub use credentials::{
     parse_config_toml,
 };
 pub use execution::{ContextSource, DaemonPolicy, ExecutionCoordinator};
+pub use executor::{ExecutorConfig, ExecutorRunner, ManagedExecutor};
 pub use model::{
     AccessMode, AgentTurnPhase, ApprovalReply, ApprovalUnauthorized, AttachmentRole,
     CapacityExhausted, DAEMON_PROBE_SCHEMA_VERSION, DEFAULT_MAX_CONCURRENT_TURNS,

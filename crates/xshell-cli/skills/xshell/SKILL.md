@@ -69,9 +69,9 @@ The person chose one of these in setup, or with `--approval`:
   sensitive paths (credentials, shell start-up files, git hooks), which
   still ask.
 - **off**: you have no shell.
-- **High security mode** (`[agent] high_security = true`) forces **ask**
-  whatever else is chosen, and the session host will not run anything
-  unattended.
+
+The session host has its own limit, `[session_fabric] max_approval`, and
+lowers a more permissive choice to it.
 
 Reads of sensitive paths (`.env`, `*.pem`, `*.key`, `.ssh/`, `.aws/`,
 `.git/config`, …) always need approval, and xshell's own configuration,

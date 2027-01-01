@@ -405,6 +405,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn typed_session_names_are_normalised() {
+        assert_eq!(session_name("my project"), "my-project");
+        assert_eq!(session_name("  bees & wasps!  "), "bees-wasps");
+        assert_eq!(session_name("ok_name-2"), "ok_name-2");
+        assert_eq!(session_name("???"), "");
+    }
+
+    #[test]
     fn parses_new_session_lifecycle_visibility_and_model() {
         let args = vec![
             "robot".into(),

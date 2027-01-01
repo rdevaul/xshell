@@ -82,6 +82,14 @@ ack_timeout_ms = 5000
 # stops the turn, so do not set it for a provider that reports none.
 # [agent]
 # limits = "default"
+# The approval policy when neither --approval nor XSHELL_APPROVAL chooses one:
+# "ask" (the default), "auto", "auto-sensitive" or "off". It applies to
+# headless runs (`xshell run`) as well as interactive ones.
+# approval = "ask"
+# This is what this client asks for, not a control. The session host decides:
+# it lowers a request to its own [session_fabric] max_approval and says so.
+# Anything that must hold whichever client connects belongs in the session
+# host's configuration (docs/fabric-executor-design.md).
 #
 # A message typed while a turn runs: "steer" (the default) hands it to the
 # running turn at its next step when the model takes that, "queue" sends it
@@ -311,6 +319,16 @@ pty_escape = "ctrl-]"
 
 # Signed skills (docs/signed-skills.md): off until you name who may sign them
 # and install each one with `xshell skills install DIR`.
+# Run the agent's shell commands through an executor instead of starting
+# them in xshelld (docs/fabric-executor-design.md). Off by default. When on,
+# xshelld uses an xshell-executor that already answers on the socket, and
+# otherwise starts one itself, so nothing else needs installing. For now
+# this covers the agent's run_shell only.
+# [session_fabric.executor]
+# enabled = true
+# socket = "/path/to/executor.sock"    # default: executor.sock in the state directory
+# program = "/path/to/xshell-executor" # default: beside xshelld
+
 # [session_fabric.skills]
 # enabled = true
 # allowed_signers = "~/.config/xshell/skill_signers"   # OpenSSH allowed_signers

@@ -279,7 +279,7 @@ async fn finish(
 }
 
 /// Show the welcome screen until the person starts the shell or quits.
-/// The setup (auto mode, high security, sessions) follows a model that
+/// The setup (auto mode, sessions) follows a model that
 /// answers when `xshell setup` asked for it, when the configuration has
 /// never recorded its answers, or once a model is added.
 pub fn run(config: Option<&Path>, profile: Option<&str>, forced: bool) -> Result<Outcome> {
@@ -319,8 +319,8 @@ pub fn add_model(config_path: &Path) -> Result<Option<String>> {
 
 /// Save the setup's answers, then with `sessions` install `xshelld` and
 /// wait for it to answer.
-fn configure(config_path: &Path, auto: bool, high: bool, sessions: bool) -> Result<bool, String> {
-    save::save_setup(config_path, auto, high, sessions).map_err(|error| {
+fn configure(config_path: &Path, auto: bool, sessions: bool) -> Result<bool, String> {
+    save::save_setup(config_path, auto, sessions).map_err(|error| {
         format!(
             "Could not save the setup: {}",
             probe::one_line(&format!("{error:#}"), 70)
@@ -497,15 +497,11 @@ fn show(
                         let _ = events.send(Event::Discovered(result));
                     });
                 }
-                Action::Configure {
-                    auto,
-                    high,
-                    sessions,
-                } => {
+                Action::Configure { auto, sessions } => {
                     let events = events.clone();
                     let path = config_path.to_owned();
                     handle.spawn_blocking(move || {
-                        let result = configure(&path, auto, high, sessions);
+                        let result = configure(&path, auto, sessions);
                         let _ = events.send(if sessions {
                             Event::Daemon(result)
                         } else {
@@ -524,13 +520,12 @@ fn show(
                     let path = config_path.to_owned();
                     std::thread::spawn(move || wait_for_daemon(&path, &stop, &events));
                 }
-                Action::StopWaiting { auto, high } => {
+                Action::StopWaiting { auto } => {
                     if let Some(stop) = waiting.take() {
                         stop.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                     pending.push(Action::Configure {
                         auto,
-                        high,
                         sessions: false,
                     });
                 }
@@ -767,11 +762,6 @@ fn setup_lines(lines: &mut Vec<Line>, setup: &Setup, profile: &Profile) {
             "run the agent's commands without asking",
         ),
         (
-            Step::Security,
-            "High security",
-            "ask before every command, even in auto",
-        ),
-        (
             Step::Sessions,
             "Sessions",
             "keep chats running in xshelld, the daemon",
@@ -779,9 +769,8 @@ fn setup_lines(lines: &mut Vec<Line>, setup: &Setup, profile: &Profile) {
     ];
     let reached = match setup.step {
         Step::Auto => 0,
-        Step::Security => 1,
-        Step::Sessions => 2,
-        _ => 3,
+        Step::Sessions => 1,
+        _ => 2,
     };
     for (index, (_, name, meaning)) in order.iter().enumerate() {
         if index > reached {
@@ -791,7 +780,6 @@ fn setup_lines(lines: &mut Vec<Line>, setup: &Setup, profile: &Profile) {
         let answer = match index {
             _ if asked => setup.choice,
             0 => setup.auto,
-            1 => setup.high,
             _ => setup.sessions,
         };
         block.push(question(name, meaning, asked, answer));
@@ -799,7 +787,7 @@ fn setup_lines(lines: &mut Vec<Line>, setup: &Setup, profile: &Profile) {
     let dots = ".".repeat(1 + (setup.since.elapsed().as_millis() / 400 % 3) as usize);
     let mut keys_line: Vec<(&str, &str)> = Vec::new();
     match &setup.step {
-        Step::Auto | Step::Security | Step::Sessions => {
+        Step::Auto | Step::Sessions => {
             keys_line.extend([("esc", "skip"), ("←→", "change"), ("⏎", "accept")]);
         }
         Step::Starting => {
@@ -1457,7 +1445,6 @@ mod tests {
         };
         for step in [
             Step::Auto,
-            Step::Security,
             Step::Sessions,
             Step::Starting,
             Step::Blocked("Bootstrap failed: 5: Input/output error".into()),

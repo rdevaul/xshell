@@ -79,6 +79,9 @@ pub struct DaemonPolicy {
     /// The installed skills and who is trusted to sign them; `None` when
     /// skills are off.
     pub skills: Option<Arc<crate::DaemonSkills>>,
+    /// How sessions' shell commands are started: by the daemon itself, or
+    /// through an executor (docs/fabric-executor-design.md).
+    pub runner: Arc<dyn xshell_execution::ShellRunner>,
 }
 
 /// A compiled-in [`ContextProvider`], as the daemon's policy holds it.
@@ -114,6 +117,7 @@ impl Default for DaemonPolicy {
             shell: crate::ShellBounds::default(),
             protected_paths: Vec::new(),
             skills: None,
+            runner: Arc::new(xshell_execution::AmbientRunner),
         }
     }
 }
@@ -1064,15 +1068,17 @@ with `cd`",
                                 .reserving(context_bytes),
                         )
                         .with_message_images(images);
-                    if let Some(skills) = &self.inner.policy.skills {
+                    let runner = Arc::clone(&self.inner.policy.runner);
+                    policy = policy.with_shell(match &self.inner.policy.skills {
                         // A command that names a skill's directory runs only
                         // if the skill still matches what was signed.
-                        policy = policy.with_shell(crate::skills::SkillShell::wrap(
-                            Arc::new(xshell_execution::AmbientRunner),
+                        Some(skills) => crate::skills::SkillShell::wrap(
+                            runner,
                             skills,
                             &snapshot.descriptor.skills,
-                        ));
-                    }
+                        ),
+                        None => runner,
+                    });
                     // Subagents that run at the same time each need an
                     // adapter of their own for the session's model.
                     let parent_model = adapter_config(model, &self.inner.policy.credential_routes);

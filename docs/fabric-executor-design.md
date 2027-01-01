@@ -1,0 +1,418 @@
+# Per-user executors: design and staged plan
+
+**Status:** proposed. Stage E1 (the executor, its protocol and the relay) is
+implemented in `crates/xshell-executor`. Stage E2 is implemented behind
+`[session_fabric.executor] enabled = true`, off by default, for the agent's
+`run_shell` only, and with E2b a command's leftover processes behave as
+they do when the daemon starts the command itself. Nothing else is built.
+**Updated:** 31 December 2026. The decisions of that date are in §11.
+
+## 1. Summary
+
+Today `xshelld` runs as the person who uses it. It decides which agent tool
+calls run, records them, holds the model credentials, and also runs the
+commands, all under one account. The agent's commands therefore have the
+authority of the account that holds the policy, the credentials and (in a
+same-user audit deployment) the audit log.
+
+This design separates deciding from doing:
+
+- **`xshelld` decides and records.** It runs under its own account. It holds
+  the approval policy, the limits, the model credentials and the audit
+  session. It never runs an agent's command itself.
+- **A per-user executor does.** Each person runs a small process,
+  `xshell-executor`, as themselves. It runs what the daemon has approved, as
+  that person, with whatever access that person has and no more.
+
+Every action is approved and logged by the daemon and carried out as the
+user. A command the agent runs cannot read the daemon's credentials or
+policy, and cannot write the audit log, because it runs under a different
+account from all three.
+
+The executor needs no privilege. Nothing in this tier is set-user-ID and
+nothing runs as root. A later tier (§10) adds a privileged launcher for
+hosts that must run work for people who have no executor running.
+
+This is not containment. A command still runs with all of the user's own
+access. Containment is the separate design in
+[shell-sandbox.md](shell-sandbox.md), and the executor is where its
+enforcement will run (§9).
+
+## 2. Why not the alternatives
+
+**The daemon runs commands under its own, separate account.** Commands could
+then attack the daemon directly, since they share its account. The daemon
+would also have to decide what each person may reach, and re-implement the
+operating system's permission checks to do it.
+
+**A set-user-ID helper, or a root service that switches user.** This gives
+the same split, but something privileged must exist, and a daemon that is
+compromised can then run anything as any permitted user. It is the right
+tool for unattended multi-user hosts and is kept as a later tier.
+
+**The client runs the commands.** The interactive client already runs as the
+user. But a headless run or a detached session has no client attached, and
+the client is also what answers approval prompts, so the thing that approves
+and the thing that acts would be one process.
+
+## 3. Who trusts whom
+
+Three accounts in a high-security deployment:
+
+| Account | Runs | Can reach |
+|---|---|---|
+| The service account | `xshelld` | Policy, limits, model credentials, session state |
+| The auditor's account | `xshell-auditd` | The audit logs and signing key |
+| Each person | `xshell`, `xshell-executor`, and every command the agent runs for them | Their own files |
+
+What each side checks, using the peer credentials the kernel reports for a
+Unix socket (`xshell_platform::peer_uid`), never anything a peer says about
+itself:
+
+- The executor serves only the service account. A connection from any other
+  account is closed before a request is read.
+- The daemon uses an executor only if the account that serves the socket is
+  the session owner's. Otherwise the call fails.
+- The daemon accepts clients only from accounts on a configured list, and a
+  session belongs to the account that created it (§6).
+
+**What this protects.** The agent cannot change the policy that governs it,
+cannot read the model keys, and cannot alter or stop the audit record. A
+different client, or a different configuration file, changes nothing that is
+enforced, because enforcement is in the daemon.
+
+**What it does not protect.**
+
+- The user's own files and credentials. The agent acts as the user.
+- **Self-approval (accepted for now, §11).** The agent's commands and the client that
+  answers approval prompts run under the same account. Today the daemon
+  refuses control connections from its own descendants (F27), and the
+  per-turn approval key is the stronger control. With an executor, the
+  agent's commands are the executor's descendants, not the daemon's, so the
+  descendant rule no longer covers them and the approval key carries the
+  whole weight.
+- A person attacking their own executor. They can replace it, and gain
+  nothing: it only ever had their own access. The daemon's record of what
+  was requested and approved is unaffected. The executor's own record (§8)
+  would then be missing, which a reviewer can see.
+- The daemon itself being compromised. It can then ask any connected
+  executor to run anything. This tier limits that to people whose executor
+  is running; the privileged tier in §10 would not.
+
+## 4. The executor
+
+`xshell-executor serve` runs as the user, as a login agent on macOS and a
+user service on Linux. It:
+
+1. Binds its socket in the rendezvous directory (§5).
+2. Accepts a connection, checks the peer is the service account, and
+   otherwise closes it.
+3. Reads one request: what to run, where, and with which settings.
+4. Runs it in a new process group, as the user, relaying input and output.
+5. Stays in place as the command's supervisor. The daemon cannot signal
+   another account's processes, so stopping a command, on a time limit, a
+   cancellation or a dropped connection, is the executor's job. When the
+   connection closes for any reason, the executor ends the whole process
+   group.
+
+One connection carries one command. There is no multiplexing: closing the
+connection is how a command is abandoned, and it cannot be ambiguous which
+command that was.
+
+**What a command leaves running.** A command can exit and leave processes
+behind in its group, such as a server started with `&`. The executor
+reports the exit at once, marked as lingering, and keeps the connection
+open for as long as any of them runs. Output they still write follows;
+when nothing holds the command's output any longer the executor says so;
+and when the last of them exits it closes the connection. Closing it from
+the other side ends them.
+
+The relay cannot both exit with the command's status and keep that
+connection. So on a lingering exit it hands the connection to a small
+holder process in its own process group, and exits. To the engine this
+looks exactly like a shell that left a process behind: the relay has
+exited, and its group still has a member. The engine's existing rules then
+apply unchanged. A process still holding the output is ended after the
+grace, with a note. One that holds no output becomes a job, which lasts
+until the agent stops it or the turn ends. Either way the engine ends the
+relay's group, the holder with it, the connection closes, and the executor
+ends the real processes.
+
+**Environment.** A command gets the same allowlist a command gets today
+(`AGENT_ENVIRONMENT_ALLOWLIST`: `PATH`, `HOME`, the locale and a few more),
+drawn from the executor's environment, which is the person's, not the
+daemon's. A token the executor happened to be started with is therefore not
+handed to every command, as now (F18). The request may add or replace
+variables from a short fixed list (`TERM`, `LANG`, `LC_*`, `COLUMNS`,
+`LINES`, `NO_COLOR` and the `XSHELL_*` variables the tools set). The
+daemon's environment never reaches the command.
+
+**Shell.** Unless the request names one, the command runs with the
+executor's own `SHELL`: the person's, not the service account's.
+
+**Working directory.** The executor changes to the requested directory
+itself. The daemon may not be able to enter it at all, so the daemon never
+tries (§7).
+
+**Limits the executor applies whatever it is asked.** It refuses to run when
+it is itself root. It applies a ceiling on concurrent commands. A request it
+cannot parse, or that is too large, is refused without running anything.
+
+## 5. How the daemon reaches an executor
+
+Where an executor listens depends on the profile. In both layouts the
+socket itself is connectable by anyone, because a person cannot grant access
+to one other account without sharing a group with it. Access is decided by
+the peer check in §3, not by the file's mode.
+
+**Home lab: one shared directory.** The executor listens on
+`<rendezvous>/<uid>.sock`. The directory is world-writable with the sticky
+bit, like `/tmp`: anyone may create their socket there and nobody may remove
+another's. Another account can create `<uid>.sock` first. The daemon then
+finds the wrong account serving it and refuses, so this can deny service to
+that person but cannot run anything or receive any request. That is accepted
+for a home lab, where the accounts on the machine are the owner's own.
+
+**High security: one subdirectory per person.** The executor listens on
+`<rendezvous>/<uid>/executor.sock`. The rendezvous directory is not writable
+by anyone but its owner, and each person's subdirectory is owned by that
+person and writable only by them, so no other account can occupy the name.
+The subdirectory is created when the person is enabled (below), which is the
+one step that needs root, since it creates a directory for one account
+inside a directory that account cannot write.
+
+**Enabling a person.** `xshelld adduser USER` (the name is provisional) is
+run once per person on a high-security host. It:
+
+1. creates the person's rendezvous subdirectory, owned by them;
+2. adds their account to `[session_fabric] client_uids`;
+3. adds their account to the accounts `xshell-auditd` serves, for the
+   executor's own record (§8);
+4. prints how to start their executor at login.
+
+It changes nothing else, and running it again for the same person is
+harmless. A matching `deluser` removes the three entries. A home-lab
+deployment does not need it.
+
+**The relay.** `run_shell` today builds a command line and supervises the
+process it starts. The seam between the two is `ShellRunner`
+([shell-sandbox.md §8](shell-sandbox.md#8-the-runner-seam)). An executor
+runner returns a command line that starts `xshell-executor relay`, a small
+process under the service account that connects to the user's executor,
+checks who serves it, sends the request and copies the streams. It exits with
+the command's status.
+
+Everything the engine does after spawning is unchanged: bounded output, the
+time limit, cancellation and the linger grace all act on the relay. Ending
+the relay closes the connection, and the executor ends the real command.
+The engine does not need to know that the command ran elsewhere.
+
+## 6. Clients from other accounts
+
+Today the daemon accepts only its own account
+(`require_same_user`), and a client proves itself with a control token it
+reads from a file only that account can read. Neither survives the split.
+
+- `[session_fabric] client_uids` lists the accounts that may connect. An
+  account on the list is authenticated by its peer credentials; the control
+  token remains only for a same-account deployment.
+- Each session records `owner_uid`, set from the connection that created it
+  and never from the request. A client sees, attaches to and controls only
+  sessions it owns.
+- A session's commands go to its owner's executor and no other.
+- The client stops requiring that the daemon is its own account
+  (`require_own_daemon`, F26). It instead requires the account named in its
+  configuration as `[session_fabric] service_uid`.
+- A client configured this way does not run turns locally. `required = true`
+  becomes the only valid setting, so a turn cannot bypass the daemon.
+
+This is a protocol change: session descriptors gain an owner, and listing
+becomes per owner.
+
+## 7. Everything else the daemon does to the user's files
+
+Shell commands are the smallest part. The daemon touches the user's files in
+other places, and each must move to the executor, or the daemon would act on
+the user's files with its own identity, which is wrong in both directions:
+it may lack access the user has, and it may have access the user lacks.
+
+| What | Today | With an executor |
+|---|---|---|
+| `run_shell`, `$` commands | The daemon spawns the shell | Relay to the executor (E2) |
+| `read_file`, `list_directory`, `view_image`, `write_file`, `edit_file` | The daemon opens the path, with a link-safe walk and the sensitive-path rules | The executor does the walk and the open; the daemon applies policy to what the executor reports (E4) |
+| The session's working directory | The daemon checks and follows it | The executor resolves it (E4) |
+| Context files (`XSHELL.md`) | The daemon reads them | The executor reads them (E4) |
+| Interactive programs (PTY) | The daemon owns the terminal | The executor owns it and relays (E5) |
+| Shell completion | The daemon lists paths | The executor lists them (E5) |
+| Signed skills | The daemon's own store | Unchanged: the store is the service account's, which is an improvement, since no command can alter it |
+
+For the file tools the order matters. The sensitive-path and blocked-path
+decisions are made on the path the walk actually opened. The executor must
+therefore report the resolved path before the content is released, and the
+daemon decides on that. A request that says "read this path" and returns
+content in one step would move the decision into the executor.
+
+**Until E4 is done a daemon under a separate account cannot serve file
+tools**, so the high-security profile cannot be offered before then. E1 to
+E3 are usable earlier in a same-account deployment, where they change
+nothing about who can reach what and exist to be tested.
+
+## 8. Audit
+
+The daemon records each request, decision and result as it does now.
+
+In addition the executor opens its own audit session and records what it
+actually started: the command, the directory, the resolved program and the
+exit status, keyed by the daemon's call id. Two independent records of each
+action then exist, written by different accounts. A daemon that reported one
+command and ran another would show as a mismatch, as would an action with no
+executor record.
+
+`xshell-auditd` already limits who it serves with `--allow-uid`; setup adds
+each person's account alongside the service account.
+
+## 9. Containment
+
+The executor is where a contained session's commands will be wrapped. The
+macOS sandbox profile and the Linux equivalent in
+[shell-sandbox.md](shell-sandbox.md) are applied by whatever starts the
+command, and under this design that is the executor. The session's roots
+travel in the request. Nothing in this document changes that design; it
+gives it a place to run that the agent's commands cannot reach.
+
+## 10. A later tier: a privileged launcher
+
+For a host that must run work for people with no executor running, a root
+service, or a set-user-ID helper that only the service account may run,
+would start an executor for a named account on demand. It speaks the same
+protocol, so nothing above it changes. It is deliberately not first: it adds
+privileged code, and a compromised daemon could then act as any permitted
+account at any time.
+
+## 11. Decisions and what stays open
+
+Decided on 31 December 2026:
+
+1. **Self-approval is accepted for now.** The per-turn approval key held by
+   the submitting client is the control. The design keeps room for a
+   stronger approver that the agent's account cannot reach, a second device
+   or a second account: an approval is already a separate request carrying
+   its own key, so who may send one can be narrowed later without changing
+   how a turn runs.
+2. **Rendezvous layout by profile.** One shared sticky directory for home
+   lab; one subdirectory per person for high security, created by the
+   one-time enabling step (§5).
+3. **No executor, no run.** A turn whose owner has no executor running
+   fails with a message saying so. Nothing starts an executor on demand in
+   this tier.
+4. **One code path.** A home-lab deployment uses the executor too, with the
+   daemon and the person as the same account. Once E2 to E5 are in, the
+   daemon's own direct spawning is removed rather than kept as a second
+   path.
+5. **The environment list in §4 stands** as a starting point.
+
+Decided on 31 December 2026, later the same day:
+
+6. **A same-account daemon starts its own executor.** An existing home-lab
+   install has a daemon and no executor, so without this every turn would
+   fail after an upgrade. When the daemon and the person are one account
+   and no executor answers on the socket, `xshelld` starts
+   `xshell-executor serve` as its child and uses it. Nothing has to be
+   installed and nothing needs root. It is still one code path: every
+   command goes through a relay and an executor, and only who started the
+   executor differs.
+
+   - The executor is given the daemon's pid and exits, ending its commands,
+     once the daemon is no longer its parent, however the daemon ended.
+   - An executor that already answers is used as it is, so one installed as
+     a service of its own takes precedence.
+   - Because the executor is the daemon's child, the agent's commands are
+     still the daemon's descendants, and the rule that refuses control
+     connections from descendants (F27) keeps covering them. A home lab
+     therefore does not lose that protection; a separate-account deployment
+     does (§3).
+   - A daemon under a separate account never does this. It cannot become
+     another account, and a missing executor stays a failure there.
+
+**A home lab needs no root.** The daemon and the executor are ordinary user
+services, or a foreground process each, and the socket lives in the
+daemon's own state directory. The one step that can need an administrator
+is unrelated to executors and exists today: keeping a user service running
+after logout on Linux (lingering).
+
+Still open:
+
+- **What a second approver looks like** (decision 1): its protocol, and
+  whether high security should require it.
+- **Starting an executor for someone who is not logged in** (decision 3):
+  lingering on Linux, and whatever macOS allows outside a login session.
+  The privileged tier in §10 is the other answer.
+
+## 12. The high-security profile
+
+`[session_fabric] profile = "high-security"`. The daemon checks these when
+it starts and refuses to start if any fails, naming each one:
+
+- It is not root, and no entry in `client_uids` is its own account.
+- `client_uids` is not empty.
+- The rendezvous directory is the per-person layout: it is not writable by
+  any account but its owner, and each listed client has a subdirectory that
+  only that client can write.
+- Auditing is enabled and required, and the account serving the audit
+  socket is neither the service account nor any client account.
+- The approval ceiling is not `auto-sensitive`, and `auto` is accepted only
+  with the always-ask rules in place (a separate change to the approval
+  policy).
+- No model profile reads a credential that a client account could read.
+
+At run time, a turn whose owner has no executor is refused; it is never run
+by the daemon instead.
+
+The setup wizard writes this profile or a home-lab one. The checks do not
+depend on the wizard having run.
+
+## 13. Stages
+
+| Stage | What | Depends on |
+|---|---|---|
+| E1 | `xshell-executor`: `serve` and `relay`, the request and stream protocol, peer checks both ways, process-group supervision, tests | — |
+| E2 | Executor runner behind `ShellRunner`; `[session_fabric.executor]`; `run_shell` through it; the daemon starting its own executor in a same-account deployment | E1 |
+| E2b | Processes a command leaves running behave as on the direct path: ended after the grace if they hold its output, otherwise jobs | E2 |
+| E2c | Ship `xshell-executor` in the release; decide what a root daemon does; on by default for home lab | E2b |
+| E3 | Clients from other accounts: `client_uids`, `owner_uid` on sessions, per-owner listing, `service_uid` on the client, protocol version | — |
+| E4 | File tools, working directory and context files through the executor, with the decision kept in the daemon | E1 |
+| E5 | `$` commands, interactive programs and completion through the executor | E1 |
+| E6 | The executor's own audit record | E1 |
+| E7 | The high-security profile's start-up checks | E3, E4, E6 |
+| E8 | Setup: accounts, services, the rendezvous directory, profiles, and enabling a person (`adduser`) | E7 |
+| E9 | Remove the daemon's direct spawning, once every deployment uses an executor | E2, E4, E5 |
+
+**Trying E1 by hand.** As the person, with `SERVICE_UID` the account the
+relay will run under:
+
+```sh
+xshell-executor serve --socket /tmp/xshell-exec/$(id -u).sock --service-uid SERVICE_UID
+```
+
+As that service account, with `OWNER_UID` the person's:
+
+```sh
+xshell-executor relay --socket /tmp/xshell-exec/OWNER_UID.sock \
+    --expect-uid OWNER_UID --cwd /some/directory 'id -u; pwd'
+```
+
+The command prints the person's uid, not the service account's, and runs in
+a directory the service account may be unable to enter.
+
+**What E2 does and does not cover.** With
+`[session_fabric.executor] enabled = true`, the agent's `run_shell` commands
+go through an executor, which the daemon starts for itself when none
+answers (§11, decision 6). Not yet through it: `$` commands a person types,
+interactive programs, and the file tools (E4, E5). With E2b, what a command
+leaves running behaves as on the direct path (§4).
+
+The setting is still off by default. Two things stand between it and being
+on for home lab: the release has to ship `xshell-executor` beside
+`xshelld`, and a daemon that runs as root, as in some containers, cannot
+use an executor and needs a decision: keep the direct path for it, or
+refuse. E9 removes the direct path once that is settled (§11, decision 4).

@@ -638,7 +638,7 @@ only these variables, when the daemon has them: `PATH`, `HOME`, `USER`,
 loaded configuration) is removed even if its name is on that list. The
 command's shell can still set variables from its own startup files (zsh reads
 `~/.zshenv` even for `-c`). The list is a constant
-(`AGENT_ENVIRONMENT_ALLOWLIST` in `xshell-execution`); making it configurable
+(`AGENT_ENVIRONMENT_ALLOWLIST`, defined in `xshell-platform`); making it configurable
 is a follow-up.
 
 Captured `$` commands and interactive (PTY) commands are typed by the user,

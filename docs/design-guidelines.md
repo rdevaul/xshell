@@ -141,7 +141,6 @@ Shown once a model answers, the first time (or with `xshell setup`):
 ● qwen3:8b  connected · gpu-box
 
 Auto mode      run the agent's commands without asking       › yes    no
-High security  ask before every command, even in auto          yes  › no
 Sessions       keep chats running in xshelld, the daemon     › yes    no
 
             esc skip   ←→ change   ⏎ accept
@@ -149,8 +148,7 @@ Sessions       keep chats running in xshelld, the daemon     › yes    no
 
 The model's details give way to the one model line, so the questions sit
 where the eye already is. Each question keeps its answer once given, and
-the next appears under it; the order (auto, then high security, then the
-daemon) lets each question explain the one after it.
+the next appears under it.
 
 | First question | macOS has not allowed xshelld | Done |
 |---|---|---|

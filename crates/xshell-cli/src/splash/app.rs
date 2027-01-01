@@ -78,13 +78,11 @@ pub enum Scan {
     Done(Vec<Discovery>),
 }
 
-/// Where the setup is: three yes/no questions, then the session service.
+/// Where the setup is: two yes/no questions, then the session service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     /// Run the agent's commands without asking?
     Auto,
-    /// Ask before every command, whatever auto mode says?
-    Security,
     /// Keep chats in the session service, `xshelld`?
     Sessions,
     /// Installing and starting `xshelld`.
@@ -105,13 +103,12 @@ pub enum Step {
     Done,
 }
 
-/// The setup shown once a model answers: auto mode, high security mode and
-/// the session service, in that order, each defaulting to what ⏎ accepts.
+/// The setup shown once a model answers: auto mode and the session
+/// service, in that order, each defaulting to yes.
 #[derive(Debug, Clone)]
 pub struct Setup {
     pub step: Step,
     pub auto: bool,
-    pub high: bool,
     pub sessions: bool,
     /// The answer chosen on the current question.
     pub choice: bool,
@@ -131,7 +128,6 @@ impl Default for Setup {
         Self {
             step: Step::Auto,
             auto: false,
-            high: false,
             sessions: false,
             choice: true,
             daemon: false,
@@ -149,53 +145,40 @@ impl Setup {
         self.since = std::time::Instant::now();
     }
 
-    /// The default answer to each question: auto mode on, high security
-    /// off, sessions on.
-    fn default_for(step: &Step) -> bool {
-        !matches!(step, Step::Security)
-    }
-
     fn save(&self) -> Action {
         Action::Configure {
             auto: self.auto,
-            high: self.high,
             sessions: self.sessions,
         }
     }
 
     pub fn key(&mut self, key: Key) -> Action {
         match (&self.step, key) {
-            (Step::Auto | Step::Security | Step::Sessions, Key::Esc) => {
+            (Step::Auto | Step::Sessions, Key::Esc) => {
                 // Skipped: what was answered stands, sessions stay off.
                 self.sessions = false;
                 self.to(Step::Done);
                 self.save()
             }
             (
-                Step::Auto | Step::Security | Step::Sessions,
+                Step::Auto | Step::Sessions,
                 Key::Left | Key::Right | Key::Tab | Key::BackTab | Key::Up | Key::Down,
             ) => {
                 self.choice = !self.choice;
                 Action::None
             }
-            (Step::Auto | Step::Security | Step::Sessions, Key::Char('y' | 'Y')) => {
+            (Step::Auto | Step::Sessions, Key::Char('y' | 'Y')) => {
                 self.choice = true;
                 self.key(Key::Enter)
             }
-            (Step::Auto | Step::Security | Step::Sessions, Key::Char('n' | 'N')) => {
+            (Step::Auto | Step::Sessions, Key::Char('n' | 'N')) => {
                 self.choice = false;
                 self.key(Key::Enter)
             }
             (Step::Auto, Key::Enter) => {
                 self.auto = self.choice;
-                self.to(Step::Security);
-                self.choice = Self::default_for(&self.step);
-                Action::None
-            }
-            (Step::Security, Key::Enter) => {
-                self.high = self.choice;
                 self.to(Step::Sessions);
-                self.choice = Self::default_for(&self.step);
+                self.choice = true;
                 Action::None
             }
             (Step::Sessions, Key::Enter) => {
@@ -215,7 +198,6 @@ impl Setup {
                 self.to(Step::Starting);
                 Action::Configure {
                     auto: self.auto,
-                    high: self.high,
                     sessions: true,
                 }
             }
@@ -223,10 +205,7 @@ impl Setup {
                 // Go on without sessions; //new still starts a fresh chat.
                 self.sessions = false;
                 self.to(Step::Done);
-                Action::StopWaiting {
-                    auto: self.auto,
-                    high: self.high,
-                }
+                Action::StopWaiting { auto: self.auto }
             }
             (Step::Password, Key::Esc) => {
                 self.password.clear();
@@ -332,7 +311,6 @@ pub enum Action {
     /// `xshelld`.
     Configure {
         auto: bool,
-        high: bool,
         sessions: bool,
     },
     /// Open the settings that let `xshelld` run, and wait for it.
@@ -340,7 +318,6 @@ pub enum Action {
     /// Stop waiting for `xshelld` and save the setup with sessions off.
     StopWaiting {
         auto: bool,
-        high: bool,
     },
     /// Run `sudo loginctl enable-linger` with this password.
     Linger(String),
@@ -851,13 +828,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_setup_takes_three_enters_in_order() {
+    fn the_setup_takes_its_enters_in_order() {
         let mut setup = Setup::default();
         assert_eq!(setup.step, Step::Auto);
-        assert_eq!(setup.key(Key::Enter), Action::None);
-        assert_eq!(setup.step, Step::Security);
-        // High security defaults to no.
-        assert!(!setup.choice);
         assert_eq!(setup.key(Key::Enter), Action::None);
         assert_eq!(setup.step, Step::Sessions);
         assert!(setup.choice);
@@ -865,7 +838,6 @@ mod tests {
             setup.key(Key::Enter),
             Action::Configure {
                 auto: true,
-                high: false,
                 sessions: true
             }
         );
@@ -883,7 +855,6 @@ mod tests {
             setup.key(Key::Esc),
             Action::Configure {
                 auto: true,
-                high: false,
                 sessions: false
             }
         );
@@ -897,14 +868,11 @@ mod tests {
         assert!(!setup.choice);
         setup.key(Key::Enter);
         assert!(!setup.auto);
-        setup.key(Key::Char('y'));
-        assert!(setup.high);
         assert_eq!(setup.step, Step::Sessions);
         assert_eq!(
             setup.key(Key::Char('n')),
             Action::Configure {
                 auto: false,
-                high: true,
                 sessions: false
             }
         );
@@ -1031,7 +999,7 @@ mod tests {
         assert_eq!(app.key(Key::Enter), Action::None);
         assert_eq!(
             app.setup.as_ref().map(|setup| &setup.step),
-            Some(&Step::Security)
+            Some(&Step::Sessions)
         );
     }
 

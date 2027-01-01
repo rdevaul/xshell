@@ -253,6 +253,23 @@ fn run(args: Args, tools: Arc<ToolRegistry>, context: Option<ContextSource>) -> 
         None => tools,
     };
     let audit = DaemonAudit::from_config(&audit_config)?;
+    // With executors on, agent shell commands are handed to one. The daemon
+    // uses an executor that already answers, and otherwise starts its own,
+    // which lives until this function returns.
+    let executor = crate::executor::prepare(&config.executor, &state_directory)?;
+    if let Some(executor) = &executor {
+        println!(
+            "executor: agent shell commands run through xshell-executor ({})",
+            if executor.managed.is_some() {
+                "started by this daemon"
+            } else {
+                "already running"
+            }
+        );
+    }
+    let runner = executor
+        .as_ref()
+        .map(|executor| Arc::clone(&executor.runner));
     let (rules, warnings) = config.approval_policy()?;
     for warning in warnings {
         eprintln!("xshelld: approval policy: {warning}");
@@ -274,6 +291,7 @@ fn run(args: Args, tools: Arc<ToolRegistry>, context: Option<ContextSource>) -> 
             .chain(config.skills.protected_paths())
             .collect(),
             skills: skills.clone(),
+            runner: runner.unwrap_or_else(|| Arc::new(xshell_execution::AmbientRunner)),
             ..daemon_policy(
                 &config,
                 rules,
@@ -494,6 +512,8 @@ fn daemon_policy(
         // Set by the caller, which knows the paths in use.
         protected_paths: Vec::new(),
         skills: None,
+        // Set by the caller when executors are on.
+        runner: Arc::new(xshell_execution::AmbientRunner),
     })
 }
 

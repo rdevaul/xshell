@@ -153,8 +153,8 @@ a line confirming the install. If `~/.cargo/bin` is not on your `PATH` yet, it
 prints the line to add to your shell's start-up file.
 
 Then run `xshell`. The first time, it opens a welcome screen that finds your
-model server and saves a profile for you, then asks three questions (auto
-mode, high security, sessions) and starts `xshelld` if you want sessions (see
+model server and saves a profile for you, then asks two questions (auto
+mode, sessions) and starts `xshelld` if you want sessions (see
 [the welcome screen](docs/welcome-screen.md)); `xshell setup` opens it again
 later. How xshell looks is set out in the
 [design guidelines](docs/design-guidelines.md). To run from the checkout without installing:
@@ -361,6 +361,7 @@ Useful session commands include:
 //history                             # list input entered in this client
 //new bees --durable                  # durable conversation and cwd
 //new ornithopter --model local-qwen  # create with a selected model
+//name wasps                          # rename the current session (protocol 44)
 //switch bees                         # switch by local session name
 //switch local:default                # explicitly select this host
 //resume                              # return to this session's active work
@@ -658,6 +659,7 @@ rollback guarantees.
 - [Tool providers, per-session tool selections, turn context, and the embeddable daemon](docs/tool-providers.md)
 - [MCP bridge (design)](docs/mcp-bridge.md)
 - [Contained shell commands (design)](docs/shell-sandbox.md)
+- [Per-user executors (design)](docs/fabric-executor-design.md)
 - [Signed skills (design)](docs/signed-skills.md)
 - [Agentic CAD plan](docs/agentic-cad-plan.md)
 - [XSHELL.md durable handoff and goals (proposal)](docs/xshell-md-continuity.md)

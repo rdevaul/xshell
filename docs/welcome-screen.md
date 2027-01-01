@@ -60,13 +60,12 @@ The code is in `crates/xshell-cli/src/splash/`.
 5. **Setup:** once the model answers, the first time xshell runs (the
    configuration has no `[agent] approval` yet), after a model is added, or
    with `xshell setup`. The model's details give way to one line, the red
-   dot and the model, left-aligned with three questions asked one at a time,
+   dot and the model, left-aligned with two questions asked one at a time,
    each answered with `⏎` for its default (`←→`, `y` or `n` change it):
 
    | Question | Default | Writes |
    |---|---|---|
-   | Auto mode: run the agent's commands without asking | yes | `[agent] approval = "auto"` |
-   | High security: ask before every command, even in auto | no | `[agent] high_security`, and `approval = "ask"` when on |
+   | Auto mode: run the agent's commands without asking | yes | `[agent] approval`: `"auto"`, or `"ask"` for no |
    | Sessions: keep chats running in xshelld, the daemon | yes | `[session_fabric] enabled`, `required = false`, `max_approval` |
 
    Every answer also writes `[agent] guide = true`, which adds xshell's
