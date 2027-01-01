@@ -336,7 +336,8 @@ Decided on 31 December 2026, later the same day:
    starts its own executor by running itself again as
    `xshelld executor serve`; the relay and the holder are the same program
    too. No second program has to be shipped or installed, so the release,
-   `cargo install` and the remote installer are unchanged. The separate
+   which is one signed `xshelld` per platform, and `cargo install` are
+   unchanged. The separate
    `xshell-executor` program remains for an executor run as a service of
    its own, and `[session_fabric.executor] program` selects it.
 
@@ -423,8 +424,7 @@ xshell-executor relay --socket /tmp/xshell-exec/OWNER_UID.sock \
 The command prints the person's uid, not the service account's, and runs in
 a directory the service account may be unable to enter.
 
-**What E2 does and does not cover.** With
-`[session_fabric.executor] enabled = true`, the agent's `run_shell` commands
+**What runs through an executor so far.** The agent's `run_shell` commands
 go through an executor, which the daemon starts for itself when none
 answers (§11, decision 6). Not yet through it: `$` commands a person types,
 interactive programs, and the file tools (E4, E5). With E2b, what a command
@@ -432,47 +432,3 @@ leaves running behaves as on the direct path (§4).
 
 With E2c an executor is the default and needs nothing installed (§11,
 decisions 7 and 8).
-
-| Stage | What | Depends on |
-|---|---|---|
-| E1 | `xshell-executor`: `serve` and `relay`, the request and stream protocol, peer checks both ways, process-group supervision, tests | — |
-| E2 | Executor runner behind `ShellRunner`; `[session_fabric.executor]`; `run_shell` through it; the daemon starting its own executor in a same-account deployment | E1 |
-| E2b | Processes a command leaves running behave as on the direct path: ended after the grace if they hold its output, otherwise jobs | E2 |
-| E2c | Ship `xshell-executor` in the release; decide what a root daemon does; on by default for home lab | E2b |
-| E3 | Clients from other accounts: `client_uids`, `owner_uid` on sessions, per-owner listing, `service_uid` on the client, protocol version | — |
-| E4 | File tools, working directory and context files through the executor, with the decision kept in the daemon | E1 |
-| E5 | `$` commands, interactive programs and completion through the executor | E1 |
-| E6 | The executor's own audit record | E1 |
-| E7 | The high-security profile's start-up checks | E3, E4, E6 |
-| E8 | Setup: accounts, services, the rendezvous directory, profiles, and enabling a person (`adduser`) | E7 |
-| E9 | Remove the daemon's direct spawning, once every deployment uses an executor | E2, E4, E5 |
-
-**Trying E1 by hand.** As the person, with `SERVICE_UID` the account the
-relay will run under:
-
-```sh
-xshell-executor serve --socket /tmp/xshell-exec/$(id -u).sock --service-uid SERVICE_UID
-```
-
-As that service account, with `OWNER_UID` the person's:
-
-```sh
-xshell-executor relay --socket /tmp/xshell-exec/OWNER_UID.sock \
-    --expect-uid OWNER_UID --cwd /some/directory 'id -u; pwd'
-```
-
-The command prints the person's uid, not the service account's, and runs in
-a directory the service account may be unable to enter.
-
-**What E2 does and does not cover.** With
-`[session_fabric.executor] enabled = true`, the agent's `run_shell` commands
-go through an executor, which the daemon starts for itself when none
-answers (§11, decision 6). Not yet through it: `$` commands a person types,
-interactive programs, and the file tools (E4, E5). With E2b, what a command
-leaves running behaves as on the direct path (§4).
-
-The setting is still off by default. Two things stand between it and being
-on for home lab: the release has to ship `xshell-executor` beside
-`xshelld`, and a daemon that runs as root, as in some containers, cannot
-use an executor and needs a decision: keep the direct path for it, or
-refuse. E9 removes the direct path once that is settled (§11, decision 4).
