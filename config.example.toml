@@ -86,7 +86,10 @@ ack_timeout_ms = 5000
 # "ask" (the default), "auto", "auto-sensitive" or "off". It applies to
 # headless runs (`xshell run`) as well as interactive ones.
 # approval = "ask"
-# A session host's own ceiling is [session_fabric] max_approval.
+# This is what this client asks for, not a control. The session host decides:
+# it lowers a request to its own [session_fabric] max_approval and says so.
+# Anything that must hold whichever client connects belongs in the session
+# host's configuration (docs/fabric-executor-design.md).
 #
 # [agent.limit_profiles.relaxed]
 # wall_time = "12h"

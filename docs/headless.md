@@ -153,6 +153,11 @@ ones; pass `--approval ask` to a run that must not inherit it. A
 configuration that does not load is a usage error (exit code 2), not a
 fallback to `ask`.
 
+`[agent] approval` is what the client asks for. It is not a control: the
+daemon lowers a request to its `max_approval`, as the table says, whichever
+client sent it. What must hold for every client is set on the session host
+(see [per-user executors](fabric-executor-design.md), §12).
+
 **Approval channel.** `--approval-channel FD` (on `run` and `wait`) names a
 file descriptor, 3 or above, that the run reads decisions from. For each
 `approval_needed` event, write one line:

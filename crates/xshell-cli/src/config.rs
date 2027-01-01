@@ -232,8 +232,9 @@ pub struct AgentConfig {
     pub limits: Option<String>,
     #[serde(default)]
     pub limit_profiles: BTreeMap<String, LimitSettings>,
-    /// The approval policy when neither --approval nor XSHELL_APPROVAL
-    /// chooses one; unset means "ask".
+    /// The approval policy this client asks for when neither --approval nor
+    /// XSHELL_APPROVAL chooses one; unset means "ask". A request, not a
+    /// control: the session host lowers it to its own `max_approval`.
     pub approval: Option<ApprovalPolicy>,
 }
 
