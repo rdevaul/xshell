@@ -4,6 +4,7 @@
 //! command the person could have typed.
 
 use crate::config::{ActiveModel, XshellConfig};
+use crate::model::{DEFAULT_THINK, think_word};
 use crate::picker::{Item, Tone};
 use std::sync::Mutex;
 use xshell_core::{ControlCommand, InputRoute, ThinkLevel, classify_input};
@@ -36,6 +37,8 @@ struct Profile {
     name: String,
     model: String,
     detail: String,
+    /// How hard it thinks when nothing else is chosen: [`think_word`].
+    think: Option<String>,
 }
 
 /// The model in use, and how hard it thinks.
@@ -44,7 +47,6 @@ struct Current {
     /// `None` for a model given on the command line.
     name: Option<String>,
     profile: Profile,
-    think: Option<ThinkLevel>,
 }
 
 static PROFILES: Mutex<Vec<Profile>> = Mutex::new(Vec::new());
@@ -78,6 +80,10 @@ pub(crate) fn set_profiles(config: &XshellConfig) {
                 profile.provider.as_str(),
                 profile.base_url.as_deref().unwrap_or(""),
             ),
+            think: config
+                .resolve_profile(name)
+                .ok()
+                .and_then(|model| think_word(&model)),
         })
         .collect();
     if let Ok(mut held) = PROFILES.lock() {
@@ -93,26 +99,55 @@ pub(crate) fn set_current(active: &ActiveModel) {
             name: crate::model::active_model_label(active).to_owned(),
             model: active.model.clone(),
             detail: detail(active.provider.as_str(), &active.base_url),
+            think: think_word(active),
         },
-        think: active.think,
     };
     if let Ok(mut held) = CURRENT.lock() {
         *held = Some(current);
     }
 }
 
-/// The list `kind` opens now.
-pub(crate) fn list(kind: Kind) -> Choices {
+/// The list `kind` opens now. `switch` is the `//model` command that waits
+/// for the next turn, if one does: the levels are then that model's.
+pub(crate) fn list(kind: Kind, switch: Option<&str>) -> Choices {
     let current = CURRENT.lock().ok().and_then(|current| current.clone());
+    let profiles = PROFILES
+        .lock()
+        .map(|profiles| profiles.clone())
+        .unwrap_or_default();
     match kind {
-        Kind::Model => {
-            let profiles = PROFILES
-                .lock()
-                .map(|profiles| profiles.clone())
-                .unwrap_or_default();
-            models(&profiles, current.as_ref())
-        }
-        Kind::Think => levels(current.and_then(|current| current.think)),
+        Kind::Model => models(&profiles, current.as_ref()),
+        Kind::Think => thinking(&profiles, current.as_ref(), switch),
+    }
+}
+
+/// The levels for the model the next turn goes to.
+fn thinking(profiles: &[Profile], current: Option<&Current>, switch: Option<&str>) -> Choices {
+    let named = |name: &str| profiles.iter().find(|profile| profile.name == name);
+    if let Some(next) = switch.and_then(switches_to).and_then(|name| named(&name)) {
+        let think = next.think.as_deref();
+        return levels(&next.name, think, think);
+    }
+    let Some(current) = current else {
+        return levels("the model", None, None);
+    };
+    let own = current.name.as_deref().and_then(named);
+    levels(
+        &current.profile.name,
+        own.and_then(|own| own.think.as_deref()),
+        current.profile.think.as_deref(),
+    )
+}
+
+/// The profile a `//model` command switches to.
+fn switches_to(text: &str) -> Option<String> {
+    match classify_input(text) {
+        InputRoute::Control(ControlCommand::Model(args)) => match args.as_slice() {
+            [name] => Some(name.clone()),
+            [command, name] if command == "use" => Some(name.clone()),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -164,17 +199,24 @@ fn models(profiles: &[Profile], current: Option<&Current>) -> Choices {
     }
 }
 
-fn levels(current: Option<ThinkLevel>) -> Choices {
-    let mut items = Vec::new();
-    let mut sends = Vec::new();
-    if current.is_none() {
-        items.push(in_use(Item {
-            label: "default".into(),
-            detail: "as the model does on its own".into(),
-            ..Item::default()
-        }));
-        sends.push(None);
-    }
+/// The levels for the model `name`, its `default` above them: what its
+/// profile sets, or `None` where the model decides. `current` is in use.
+fn levels(name: &str, default: Option<&str>, current: Option<&str>) -> Choices {
+    let item = Item {
+        label: DEFAULT_THINK.into(),
+        bold: default.unwrap_or_default().into(),
+        detail: match default {
+            Some(_) => ", set in its profile",
+            None => "as the model does on its own",
+        }
+        .into(),
+        ..Item::default()
+    };
+    let (mut items, mut sends) = if current == default {
+        (vec![in_use(item)], vec![None])
+    } else {
+        (vec![item], vec![Some(format!("//think {DEFAULT_THINK}"))])
+    };
     for level in ThinkLevel::ALL {
         let item = Item {
             label: level.as_str().into(),
@@ -188,7 +230,7 @@ fn levels(current: Option<ThinkLevel>) -> Choices {
             .into(),
             ..Item::default()
         };
-        if current == Some(level) {
+        if current != default && current == Some(level.as_str()) {
             items.push(in_use(item));
             sends.push(None);
         } else {
@@ -200,7 +242,7 @@ fn levels(current: Option<ThinkLevel>) -> Choices {
     Choices {
         kind: Kind::Think,
         title: "thinking",
-        hint: "how hard the model thinks, from the next turn".into(),
+        hint: format!("how hard {name} thinks, from the next turn"),
         items,
         sends,
         start,
@@ -259,7 +301,7 @@ pub(crate) fn open_at(chosen: usize) {
 /// Let the person choose at the prompt. `None` when they close the list or
 /// choose what is already in use.
 pub(crate) fn pick(kind: Kind) -> Option<InputRoute> {
-    let choices = list(kind);
+    let choices = list(kind, None);
     let start = START
         .lock()
         .ok()
@@ -279,6 +321,7 @@ mod tests {
             name: name.into(),
             model: format!("{name}-model"),
             detail: detail("openai", "http://box:8000/v1"),
+            think: None,
         }
     }
 
@@ -292,7 +335,6 @@ mod tests {
         let current = Current {
             name: Some("beta".into()),
             profile: profile("beta"),
-            think: None,
         };
         let choices = models(&profiles, Some(&current));
         assert_eq!(
@@ -318,7 +360,6 @@ mod tests {
         let current = Current {
             name: None,
             profile: profile("typed"),
-            think: None,
         };
         // Even with a profile of the same name, which is another model.
         let choices = models(&[profile("typed")], Some(&current));
@@ -336,13 +377,51 @@ mod tests {
 
     #[test]
     fn the_thinking_list_starts_on_the_level_in_use() {
-        let choices = levels(Some(ThinkLevel::High));
-        assert_eq!(labels(&choices), ["off", "low", "medium", "high", "xhigh"]);
-        assert_eq!((choices.start, &choices.sends[3]), (3, &None));
-        assert_eq!(choices.sends[0].as_deref(), Some("//think off"));
+        let choices = levels("alpha", None, Some("high"));
+        assert_eq!(
+            labels(&choices),
+            ["default", "off", "low", "medium", "high", "xhigh"]
+        );
+        assert_eq!((choices.start, &choices.sends[4]), (4, &None));
+        assert_eq!(choices.items[4].state, "current");
+        // The default is still there to go back to.
+        assert_eq!(choices.items[0].state, "");
+        assert_eq!(choices.sends[0].as_deref(), Some("//think default"));
+        assert_eq!(choices.sends[1].as_deref(), Some("//think off"));
         // Nothing set: the model's default is what is in use.
-        let choices = levels(None);
-        assert_eq!((labels(&choices)[0], choices.start), ("default", 0));
+        let choices = levels("alpha", None, None);
+        assert_eq!(
+            (choices.items[0].state.as_str(), choices.start),
+            ("current", 0)
+        );
+        assert_eq!(choices.items[0].detail, "as the model does on its own");
+    }
+
+    #[test]
+    fn the_default_level_is_the_profiles_own() {
+        let mut profiles = ["alpha", "beta"].map(profile);
+        profiles[0].think = Some("low".into());
+        profiles[1].think = Some("high".into());
+        let current = Current {
+            name: Some("alpha".into()),
+            profile: Profile {
+                think: Some("medium".into()),
+                ..profile("alpha")
+            },
+        };
+        let choices = thinking(&profiles, Some(&current), None);
+        assert_eq!((choices.items[0].bold.as_str(), choices.start), ("low", 3));
+        // A model that waits brings its own, whatever is in use now.
+        for switch in ["//model beta", "//models use beta"] {
+            let choices = thinking(&profiles, Some(&current), Some(switch));
+            assert_eq!((choices.items[0].bold.as_str(), choices.start), ("high", 0));
+            assert!(choices.hint.contains("beta"), "{}", choices.hint);
+            // Only the default is marked, not the level it stands for.
+            assert_eq!(choices.sends[4].as_deref(), Some("//think high"));
+        }
+        // Adding a model says nothing of what it will be.
+        let choices = thinking(&profiles, Some(&current), Some(ADD_MODEL));
+        assert!(choices.hint.contains("alpha"), "{}", choices.hint);
     }
 
     #[test]

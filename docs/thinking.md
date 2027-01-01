@@ -13,7 +13,10 @@ Unset, nothing is sent for it and the model's default applies. Any other
 value is refused when the file is read.
 
 `//think` (also `//thinking`) lists the levels to choose from, with the one
-in use marked, and `//think LEVEL` sets one; without the chat screen `//think`
+in use marked. `default` comes first and says what it stands for: what the
+profile sets, or the model's own way where the profile sets nothing (xshell
+does not know which level that is). `//think LEVEL` sets one, and
+`//think default` goes back to the profile's; without the chat screen `//think`
 prints the level and what it is sent as. Either changes it for this session
 from the next turn, and both work while a turn runs. It rebuilds
 the adapter, as `//model` does, but keeps the conversation. In an xshelld

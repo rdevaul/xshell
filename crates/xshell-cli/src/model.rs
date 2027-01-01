@@ -10,6 +10,9 @@ use xshell_audit::AuditEvent;
 use xshell_core::{ChatMessage, ControlCommand, InputRoute, ThinkLevel};
 use xshell_execution::{AdapterConfig, build_adapter as build_execution_adapter};
 
+/// What `//think` takes to go back to the level the profile sets.
+pub(crate) const DEFAULT_THINK: &str = "default";
+
 pub(crate) fn build_adapter(
     active: &ActiveModel,
     include_credentials: bool,
@@ -40,10 +43,12 @@ it can only be used through that host"
 }
 
 /// `//think`: show how hard the model thinks, or `//think LEVEL`: change it
-/// for this session from the next turn. The adapter is rebuilt; in a daemon
+/// for this session from the next turn; `//think default` goes back to what
+/// the profile sets, if anything. The adapter is rebuilt; in a daemon
 /// session the next turn sends the session's binding with the new level.
 pub(crate) fn handle_think_command(
     args: Vec<String>,
+    config: &XshellConfig,
     active: &mut ActiveModel,
     agent: &mut Box<dyn AgentAdapter>,
     daemon_owned: bool,
@@ -53,8 +58,11 @@ pub(crate) fn handle_think_command(
             print_think(active);
             return Ok(());
         }
+        [level] if level == DEFAULT_THINK => {
+            return default_think(config, active, agent, daemon_owned);
+        }
         [level] => ThinkLevel::parse(level).map_err(anyhow::Error::msg)?,
-        _ => bail!("usage: //think [off|low|medium|high|xhigh]"),
+        _ => bail!("usage: //think [default|off|low|medium|high|xhigh]"),
     };
     let mut next = active.clone();
     next.think = Some(level);
@@ -70,8 +78,39 @@ pub(crate) fn handle_think_command(
     if let Some(effort) = dropped {
         println!("the profile's effort = {effort:?} no longer applies in this session");
     }
+    print_next_think(level.as_str(), active, daemon_owned);
+    Ok(())
+}
+
+/// `//think default`: the level and the effort are the profile's again.
+fn default_think(
+    config: &XshellConfig,
+    active: &mut ActiveModel,
+    agent: &mut Box<dyn AgentAdapter>,
+    daemon_owned: bool,
+) -> Result<()> {
+    let mut next = active.clone();
+    next.think = None;
+    if let Some(name) = active.profile_name.as_deref()
+        && let Ok(profile) = config.resolve_profile(name)
+    {
+        next.think = profile.think;
+        next.openai.effort = profile.openai.effort;
+        next.anthropic.effort = profile.anthropic.effort;
+    }
+    *agent = build_adapter(&next, !daemon_owned)?;
+    *active = next;
+    let says = match think_word(active) {
+        Some(word) => format!("{DEFAULT_THINK} ({word}, set in the profile)"),
+        None => format!("{DEFAULT_THINK} (the model decides)"),
+    };
+    print_next_think(&says, active, daemon_owned);
+    Ok(())
+}
+
+fn print_next_think(says: &str, active: &ActiveModel, daemon_owned: bool) {
     println!(
-        "think: {level} from the next turn{}",
+        "think: {says} from the next turn{}",
         if daemon_owned {
             " (the session host uses it too)"
         } else {
@@ -79,7 +118,27 @@ pub(crate) fn handle_think_command(
         }
     );
     println!("sent as: {}", think_wire(active));
-    Ok(())
+}
+
+/// How hard `active` is set to think, in a word: a level, or an effort of
+/// the profile's own. `None` where nothing is sent and the model decides.
+pub(crate) fn think_word(active: &ActiveModel) -> Option<String> {
+    let effort = match active.provider {
+        Provider::Openai => active.openai.effort.clone(),
+        Provider::Anthropic => active.anthropic.effort.clone(),
+        Provider::Ollama => None,
+    };
+    match active.think {
+        Some(ThinkLevel::Off) => Some(ThinkLevel::Off.to_string()),
+        Some(level) => Some(effort.unwrap_or_else(|| level.to_string())),
+        // Anthropic thinks only when asked to, whatever the effort.
+        None if active.provider == Provider::Anthropic
+            && active.anthropic.thinking.as_deref() != Some("adaptive") =>
+        {
+            Some(ThinkLevel::Off.to_string())
+        }
+        None => effort,
+    }
 }
 
 fn print_think(active: &ActiveModel) {
@@ -88,7 +147,9 @@ fn print_think(active: &ActiveModel) {
         None => println!("think: not set (the model's default)"),
     }
     println!("sent as: {}", think_wire(active));
-    println!("levels: off, low, medium, high, xhigh; //think LEVEL changes it for this session");
+    println!(
+        "levels: default, off, low, medium, high, xhigh; //think LEVEL changes it for this session"
+    );
 }
 
 /// What the active model's think level is sent as, for its provider.
@@ -348,23 +409,68 @@ mod tests {
         let mut model = active(Provider::Openai, "http://127.0.0.1:8000/v1");
         model.openai.effort = Some("low".into());
         let mut agent = build_adapter(&model, false).unwrap();
-        handle_think_command(vec!["high".into()], &mut model, &mut agent, false).unwrap();
+        let config = XshellConfig::default();
+        handle_think_command(vec!["high".into()], &config, &mut model, &mut agent, false).unwrap();
         assert_eq!(model.think, Some(ThinkLevel::High));
         assert_eq!(model.openai.effort, None);
         assert_eq!(
             think_wire(&model),
             "chat_template_kwargs.enable_thinking = true, reasoning_effort = \"high\""
         );
-        handle_think_command(vec!["off".into()], &mut model, &mut agent, false).unwrap();
+        handle_think_command(vec!["off".into()], &config, &mut model, &mut agent, false).unwrap();
         assert_eq!(
             think_wire(&model),
             "chat_template_kwargs.enable_thinking = false, no reasoning_effort"
         );
-        let error = handle_think_command(vec!["max".into()], &mut model, &mut agent, false)
-            .unwrap_err()
-            .to_string();
+        let error =
+            handle_think_command(vec!["max".into()], &config, &mut model, &mut agent, false)
+                .unwrap_err()
+                .to_string();
         assert!(error.contains("off, low, medium, high, xhigh"), "{error}");
         assert_eq!(model.think, Some(ThinkLevel::Off));
+    }
+
+    #[test]
+    fn think_default_goes_back_to_what_the_profile_sets() {
+        let config: XshellConfig = xshell_session::parse_config_toml(
+            r#"
+            [models.level]
+            provider = "openai"
+            model = "m"
+            think = "high"
+            [models.effort]
+            provider = "openai"
+            model = "m"
+            effort = "max"
+            [models.plain]
+            provider = "ollama"
+            model = "m"
+            [models.claude]
+            provider = "anthropic"
+            model = "m"
+            effort = "low"
+            "#,
+        )
+        .unwrap();
+        for (name, word) in [
+            ("level", Some("high")),
+            ("effort", Some("max")),
+            ("plain", None),
+            ("claude", Some("off")),
+        ] {
+            let profile = config.resolve_profile(name).unwrap();
+            assert_eq!(think_word(&profile).as_deref(), word, "{name}");
+            let mut model = profile.clone();
+            let mut agent = build_adapter(&model, false).unwrap();
+            for level in ["medium", "default"] {
+                let args = vec![level.into()];
+                handle_think_command(args, &config, &mut model, &mut agent, true).unwrap();
+                if level == "medium" {
+                    assert_eq!(think_word(&model).as_deref(), Some("medium"), "{name}");
+                }
+            }
+            assert_eq!(model, profile, "{name}");
+        }
     }
 
     #[test]

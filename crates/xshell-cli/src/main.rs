@@ -1157,6 +1157,7 @@ async fn run() -> Result<()> {
             InputRoute::Control(ControlCommand::Think(think_args)) => {
                 if let Err(error) = crate::model::handle_think_command(
                     think_args,
+                    &model_config,
                     &mut active_model,
                     &mut agent,
                     sessions.enabled(),

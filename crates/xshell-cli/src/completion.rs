@@ -204,7 +204,8 @@ impl Completer for XshellHelper {
                 return Ok(result);
             }
 
-            let levels = xshell_core::ThinkLevel::ALL.map(|level| level.as_str().to_owned());
+            let mut levels = vec![crate::model::DEFAULT_THINK.to_owned()];
+            levels.extend(xshell_core::ThinkLevel::ALL.map(|level| level.as_str().to_owned()));
             for command in ["//think", "//thinking"] {
                 if let Some(result) = complete_single_argument(line, pos, command, &levels) {
                     return Ok(result);

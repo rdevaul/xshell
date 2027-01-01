@@ -76,7 +76,8 @@ control commands:
   //model add       add a model
   //model show      show the active model's details
   //think           choose how hard the model thinks (also //thinking)
-  //think LEVEL     off, low, medium, high or xhigh, from the next turn
+  //think LEVEL     off, low, medium, high or xhigh, from the next turn;
+                    default goes back to what the profile sets
   //limits          show the turn limits that apply and the known profiles
   //limits NAME     use the named limit profile for following turns
   //attach PATH     attach an image on the session host to your next message
