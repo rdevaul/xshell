@@ -405,6 +405,23 @@ impl AgentRenderer {
             }
         }
 
+        // A border across the table: top, under the header, or bottom.
+        let border = |renderer: &Self,
+                      output: &mut W,
+                      (left, middle, right): (&str, &str, &str)|
+         -> io::Result<()> {
+            renderer.write_styled(left, Style::default().dim(), output)?;
+            for (index, width) in widths.iter().enumerate() {
+                renderer.write_styled(&"─".repeat(width + 2), Style::default().dim(), output)?;
+                renderer.write_styled(
+                    if index + 1 == columns { right } else { middle },
+                    Style::default().dim(),
+                    output,
+                )?;
+            }
+            writeln!(output)
+        };
+        border(self, output, ("┌", "┬", "┐"))?;
         for (row_index, row) in rows.iter().enumerate() {
             let wrapped = widths
                 .iter()
@@ -436,18 +453,10 @@ impl AgentRenderer {
                 writeln!(output)?;
             }
             if row_index == 0 {
-                self.write_styled("├", Style::default().dim(), output)?;
-                for (index, width) in widths.iter().enumerate() {
-                    self.write_styled(&"─".repeat(width + 2), Style::default().dim(), output)?;
-                    self.write_styled(
-                        if index + 1 == columns { "┤" } else { "┼" },
-                        Style::default().dim(),
-                        output,
-                    )?;
-                }
-                writeln!(output)?;
+                border(self, output, ("├", "┼", "┤"))?;
             }
         }
+        border(self, output, ("└", "┴", "┘"))?;
         self.wrote_any = true;
         self.ends_with_newline = true;
         Ok(())
@@ -1398,8 +1407,10 @@ mod tests {
         renderer.finish(&mut output).unwrap();
 
         let rendered = String::from_utf8(output).unwrap();
-        assert!(rendered.starts_with("▸ 📋 Not Yet Implemented (Future Phases)\n│"));
+        assert!(rendered.starts_with("▸ 📋 Not Yet Implemented (Future Phases)\n┌"));
         assert!(rendered.contains("├"));
+        // The table is closed at the top and the bottom.
+        assert!(rendered.trim_end().ends_with('┘'), "{rendered}");
         assert!(!rendered.contains("|---|"));
         for expected in [
             "CAD/Artifact",
