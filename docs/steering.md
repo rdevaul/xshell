@@ -49,7 +49,9 @@ selects, `esc` closes the list without stopping the turn. The model at work
 is left alone. The choice shows above the input line as `next turn` and
 applies as soon as the turn ends, before any queued message; choosing again
 replaces it, and choosing the one in use takes it back. A model applies
-before its thinking level, since a profile brings its own level.
+before its thinking level, since a profile brings its own level; while a
+model waits, `//think` lists the levels for that model, its own marked
+`next turn` until another is chosen.
 `//model NAME` and `//think LEVEL` typed out do the same.
 
 Unlike a queued message, a change of model or thinking stands when the turn

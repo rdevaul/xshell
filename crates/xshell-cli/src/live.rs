@@ -316,10 +316,24 @@ impl LiveTurn {
         (self.esc_armed(), self.selector.is_some())
     }
 
-    /// Open `kind`'s list, with a change already waiting marked on it.
+    /// Open `kind`'s list, with a change already waiting marked on it. The
+    /// thinking levels are those of a model that waits, when one does.
     fn open(&mut self, kind: Kind) {
-        let mut choices = choices::list(kind);
+        let switch = match kind {
+            Kind::Model => None,
+            Kind::Think => self.waiting(Kind::Model),
+        }
+        .map(|model| self.pending[model].text.as_str());
+        let mut choices = choices::list(kind, switch);
         let mut chosen = choices.start;
+        if let Some(switch) = switch {
+            // Its own level comes with it, unless another is chosen.
+            let item = &mut choices.items[chosen];
+            (item.state, item.tone) = match self.waiting(kind) {
+                Some(_) => (String::new(), Tone::Grey),
+                None => (waits_until(switch).into(), Tone::Gold),
+            };
+        }
         if let Some(waiting) = self.waiting(kind)
             && let Some(index) = choices.sends.iter().position(|send| {
                 send.as_deref()
@@ -1123,6 +1137,25 @@ mod tests {
         turn.finish(false, "model-first");
         assert_eq!(take_next("model-first", true).unwrap(), "//model beta");
         assert_eq!(take_next("model-first", true).unwrap(), "//think high");
+        let _ = take_sent();
+    }
+
+    #[test]
+    fn a_waiting_model_brings_its_own_level_to_the_list() {
+        let mut turn = LiveTurn::default();
+        dispatch(&mut turn, "//model beta".into(), |_| panic!("it steered"));
+        turn.feed(b"//think\r");
+        let (choices, chosen) = turn.view().selector.unwrap();
+        assert_eq!((chosen, choices.items[0].state.as_str()), (0, "next turn"));
+        // Another level chosen for it: that one is marked instead.
+        turn.feed(b"jj\r//think\r");
+        let (choices, chosen) = turn.view().selector.unwrap();
+        assert_eq!((chosen, choices.items[2].state.as_str()), (2, "next turn"));
+        assert_eq!(choices.items[0].state, "");
+        // Back on its own level, only the model waits.
+        turn.feed(b"kk\r");
+        assert_eq!(turn.pending.len(), 1);
+        assert_eq!(turn.pending[0].text, "//model beta");
         let _ = take_sent();
     }
 
