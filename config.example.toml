@@ -305,8 +305,7 @@ pty_escape = "ctrl-]"
 # them in xshelld (docs/fabric-executor-design.md). Off by default. When on,
 # xshelld uses an xshell-executor that already answers on the socket, and
 # otherwise starts one itself, so nothing else needs installing. For now
-# this covers the agent's run_shell only, and whatever a command leaves
-# running is ended when the command exits.
+# this covers the agent's run_shell only.
 # [session_fabric.executor]
 # enabled = true
 # socket = "/path/to/executor.sock"    # default: executor.sock in the state directory

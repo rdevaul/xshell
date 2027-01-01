@@ -7,8 +7,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use xshell_executor::{
-    PROTOCOL_VERSION, RELAY_REFUSED, RELAY_UNREACHABLE, RelayConfig, Request, ServeConfig, Server,
-    relay, start,
+    ExitReport, Frame, PROTOCOL_VERSION, RELAY_REFUSED, RELAY_UNREACHABLE, RelayConfig, Request,
+    ServeConfig, Server, relay, start,
 };
 
 fn own_uid() -> u32 {
@@ -82,6 +82,7 @@ fn run(socket: &Path, expect_uid: u32, request: Request, stdin: &str) -> Ran {
             socket: socket.into(),
             expect_uid,
             request,
+            holder: None,
         },
         Cursor::new(stdin.as_bytes().to_vec()),
         &mut stdout,
@@ -275,6 +276,7 @@ fn closing_the_connection_ends_the_command_and_everything_it_started() {
         socket,
         expect_uid: own_uid(),
         request: request(&command, directory.path()),
+        holder: None,
     })
     .unwrap();
     wait_for("the command to record its pids", || pids.exists());
@@ -293,27 +295,123 @@ fn closing_the_connection_ends_the_command_and_everything_it_started() {
     });
 }
 
+fn recorded_pid(file: &Path) -> i32 {
+    wait_for("a pid to be recorded", || {
+        std::fs::read_to_string(file).is_ok_and(|text| text.trim().parse::<i32>().is_ok())
+    });
+    std::fs::read_to_string(file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// A process a command leaves running, holding none of its output, stays
+/// for as long as the connection does: the exit is reported as lingering,
+/// then that no more output will come, and closing the connection ends it.
 #[test]
-fn what_a_command_leaves_running_ends_with_it() {
+fn what_a_command_leaves_running_lives_until_the_connection_closes() {
     if root() {
         return;
     }
     let (directory, socket) = executor(own_uid(), 4);
     let pid_file = directory.path().join("pid");
-    // The background process holds no pipe of the command's, so the
-    // command's exit is reported at once.
     let command = format!(
-        "sleep 600 >/dev/null 2>&1 </dev/null & echo $! > {}",
+        "sleep 600 >/dev/null 2>&1 </dev/null & echo $! > {}; exit 4",
         pid_file.display()
     );
-    let ran = run(&socket, own_uid(), request(&command, directory.path()), "");
+    let stream = start(&RelayConfig {
+        socket,
+        expect_uid: own_uid(),
+        request: request(&command, directory.path()),
+        holder: None,
+    })
+    .unwrap();
+    let mut frames = Vec::new();
+    while !frames.contains(&Frame::OutputEnd) {
+        frames.push(
+            Frame::read(&stream)
+                .unwrap()
+                .expect("the connection closed early"),
+        );
+    }
+    assert!(
+        frames.contains(&Frame::Exit(ExitReport {
+            code: Some(4),
+            signal: None,
+            lingering: true,
+        })),
+        "{frames:?}"
+    );
+    let left = recorded_pid(&pid_file);
+    assert!(alive(left));
+    drop(stream);
+    wait_for("the process left running to end", || !alive(left));
+}
+
+/// When the last process a command left running exits by itself, the
+/// executor closes the connection, and output it wrote late still arrives.
+#[test]
+fn a_lingering_command_ends_when_what_it_left_running_does() {
+    if root() {
+        return;
+    }
+    let (directory, socket) = executor(own_uid(), 4);
+    let started = Instant::now();
+    let ran = run(
+        &socket,
+        own_uid(),
+        request("(sleep 1; echo late) & echo early", directory.path()),
+        "",
+    );
     assert_eq!(ran.status, 0, "{}", ran.stderr);
-    let left: i32 = std::fs::read_to_string(&pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    wait_for("the background process to end", || !alive(left));
+    assert_eq!(ran.stdout, "early\nlate\n");
+    assert!(started.elapsed() >= Duration::from_millis(900));
+}
+
+/// The relay program exits with the command's status at once and leaves a
+/// holder in its own process group. Ending that group, as the session host
+/// does when a turn ends, ends what the command left running.
+#[test]
+fn the_relay_hands_lingering_processes_to_a_holder_in_its_group() {
+    use std::os::unix::process::CommandExt;
+    if root() {
+        return;
+    }
+    let (directory, socket) = executor(own_uid(), 4);
+    let pid_file = directory.path().join("pid");
+    let mut relay = Command::new(env!("CARGO_BIN_EXE_xshell-executor"));
+    relay
+        .args(["relay", "--socket"])
+        .arg(&socket)
+        .args(["--expect-uid", &own_uid().to_string(), "--cwd"])
+        .arg(directory.path())
+        .arg(format!(
+            "sleep 600 >/dev/null 2>&1 </dev/null & echo $! > {}; exit 5",
+            pid_file.display()
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let relay = relay.spawn().unwrap();
+    let group = relay.id() as libc::pid_t;
+    // The relay's exit and the end of its output both arrive, although the
+    // process it started is still running.
+    let output = relay.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let left = recorded_pid(&pid_file);
+    assert!(alive(left));
+    // SAFETY: kill(2) takes no pointers; signal 0 only checks the group.
+    let held = unsafe { libc::kill(-group, 0) };
+    assert_eq!(held, 0, "no holder in the group");
+
+    // SAFETY: kill(2) takes no pointers; the group is the relay's own,
+    // which this test created and whose holder still occupies it.
+    unsafe {
+        libc::kill(-group, libc::SIGKILL);
+    }
+    wait_for("the process left running to end", || !alive(left));
 }
 
 #[test]
@@ -326,6 +424,7 @@ fn commands_over_the_limit_are_refused_until_one_ends() {
         socket: socket.clone(),
         expect_uid: own_uid(),
         request: request("sleep 600", directory.path()),
+        holder: None,
     })
     .unwrap();
     // The first command has started once its `Started` frame arrives.
@@ -485,6 +584,7 @@ fn a_stopping_executor_ends_its_commands() {
                 &format!("echo $$ > {}; exec sleep 600", pid_file.display()),
                 directory.path(),
             ),
+            holder: None,
         })
         .unwrap();
         wait_for("the command to record its pid", || {

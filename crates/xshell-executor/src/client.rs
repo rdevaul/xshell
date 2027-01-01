@@ -22,6 +22,12 @@ pub struct RelayConfig {
     /// The account that must be serving it: the session's owner.
     pub expect_uid: u32,
     pub request: Request,
+    /// The program to hand the connection to (as `PROGRAM hold`) when the
+    /// command exits leaving processes running, so that [`relay`] can
+    /// return the command's status at once while something still stands
+    /// for those processes. Without one, [`relay`] itself stays until the
+    /// last of them has gone.
+    pub holder: Option<PathBuf>,
 }
 
 /// Connect to the executor at `config.socket`, check that the expected
@@ -77,7 +83,23 @@ pub fn relay(
             Ok(Some(Frame::Error(bytes))) => {
                 let _ = stderr.write_all(&bytes).and_then(|()| stderr.flush());
             }
-            Ok(Some(Frame::Exit(report))) => return report.status(),
+            Ok(Some(Frame::Exit(report))) if !report.lingering => return report.status(),
+            Ok(Some(Frame::Exit(report))) => {
+                // The command left processes running. Its status is known
+                // now; they are held by whatever keeps this connection
+                // open, and end when it closes.
+                match &config.holder {
+                    Some(program) => {
+                        if let Err(error) = hand_over(program, &stream) {
+                            let _ = writeln!(stderr, "xshell-executor: {error:#}");
+                        }
+                    }
+                    None => {
+                        let _ = hold(&stream, &mut stdout, &mut stderr, || {});
+                    }
+                }
+                return report.status();
+            }
             Ok(Some(Frame::Refused(message))) => {
                 let _ = writeln!(stderr, "xshell-executor: refused: {message}");
                 return RELAY_REFUSED;
@@ -124,6 +146,50 @@ fn forward_input(mut stdin: impl Read, writer: &UnixStream) {
                 let _ = Frame::InputEnd.write(writer);
                 return;
             }
+        }
+    }
+}
+
+/// Start `program hold` with the connection as its standard input and this
+/// process's standard output and error, and leave it running.
+fn hand_over(program: &std::path::Path, stream: &UnixStream) -> Result<()> {
+    let connection: std::os::fd::OwnedFd = stream.try_clone()?.into();
+    std::process::Command::new(program)
+        .arg("hold")
+        .stdin(std::process::Stdio::from(connection))
+        .spawn()
+        .with_context(|| format!("cannot start {} to hold the connection", program.display()))?;
+    Ok(())
+}
+
+/// Stand for the processes a command left running: copy what they still
+/// write, call `output_ended` once nothing holds their output any longer,
+/// and return when the executor closes the connection, which it does when
+/// the last of them exits. Ending the holder closes the connection, and the
+/// executor then ends them.
+pub fn hold(
+    connection: impl Read,
+    mut stdout: impl Write,
+    mut stderr: impl Write,
+    output_ended: impl FnOnce(),
+) -> Result<()> {
+    let mut connection = connection;
+    let mut output_ended = Some(output_ended);
+    loop {
+        match Frame::read(&mut connection)? {
+            Some(Frame::Output(bytes)) => {
+                let _ = stdout.write_all(&bytes).and_then(|()| stdout.flush());
+            }
+            Some(Frame::Error(bytes)) => {
+                let _ = stderr.write_all(&bytes).and_then(|()| stderr.flush());
+            }
+            Some(Frame::OutputEnd) => {
+                if let Some(ended) = output_ended.take() {
+                    ended();
+                }
+            }
+            Some(_) => {}
+            None => return Ok(()),
         }
     }
 }
