@@ -767,6 +767,12 @@ async fn run() -> Result<()> {
                     Err(error) => eprintln!("xshell: {}", crate::util::shown(&error)),
                 }
             }
+            InputRoute::Control(ControlCommand::Name(name_args)) => {
+                if let Err(error) = sessions_ui::name_session(&mut sessions, &name_args) {
+                    eprintln!("xshell: {}", crate::util::shown(&error));
+                }
+                refresh_session_completions(&mut sessions, &mut editor);
+            }
             InputRoute::Control(ControlCommand::New(session_args)) => {
                 match create_session(
                     session_args,

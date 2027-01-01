@@ -18,6 +18,7 @@ const CONTROL_COMMANDS: &[&str] = &[
     "//history",
     "//limits",
     "//model",
+    "//name",
     "//new",
     "//quit",
     "//resume",
