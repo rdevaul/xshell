@@ -1,11 +1,11 @@
 # Per-user executors: design and staged plan
 
-**Status:** proposed. Stage E1 (the executor, its protocol and the relay) is
-implemented in `crates/xshell-executor`. Stage E2 is implemented behind
-`[session_fabric.executor] enabled = true`, off by default, for the agent's
-`run_shell` only, and with E2b a command's leftover processes behave as
-they do when the daemon starts the command itself. Nothing else is built.
-**Updated:** 31 December 2026. The decisions of that date are in §11.
+**Status:** stages E1 to E2c, A1, E4a and E4b are implemented: the
+agent's `run_shell` commands, all of its file tools, the files a person
+asks to see and the check of a session's working directory go through an
+executor, which a same-account daemon starts for itself. Everything from E3
+on is proposed and not built.
+**Updated:** 1 January 2027. The decisions of 31 December are in §11.
 
 ## 1. Summary
 
@@ -91,6 +91,13 @@ enforced, because enforcement is in the daemon.
   agent's commands are the executor's descendants, not the daemon's, so the
   descendant rule no longer covers them and the approval key carries the
   whole weight.
+- **A person who is an administrator.** If the person can become root, so
+  can a command that captures how: a changed shell start-up file, or a
+  program put ahead of `sudo` on the path. Separate accounts hold only for
+  as long as the agent never learns the person's administrator password.
+  Where that matters the person's everyday account should not be an
+  administrator at all. The profile refuses the cases it can see (§12) and
+  warns about this one.
 - A person attacking their own executor. They can replace it, and gain
   nothing: it only ever had their own access. The daemon's record of what
   was requested and approved is unaffected. The executor's own record (§8)
@@ -190,6 +197,9 @@ run once per person on a high-security host. It:
    executor's own record (§8);
 4. prints how to start their executor at login.
 
+It also says what it grants: the person's sessions use the session host's
+model credentials, which belong to the host and not to whoever set it up.
+
 It changes nothing else, and running it again for the same person is
 harmless. A matching `deluser` removes the three entries. A home-lab
 deployment does not need it.
@@ -226,6 +236,16 @@ reads from a file only that account can read. Neither survives the split.
 - A client configured this way does not run turns locally. `required = true`
   becomes the only valid setting, so a turn cannot bypass the daemon.
 
+- The daemon's own socket can no longer sit in its state directory, which
+  only the service account can enter. It moves to a directory every client
+  can reach and only the service account can write, and it is connectable
+  by anyone: who is served is decided by `client_uids` on the peer's
+  credentials, as the executor does (§5). The control token beside it goes.
+- The client's configuration is the person's own file. Setup writes the
+  socket and `service_uid` into it when it enables them. A person can edit
+  it, and gains nothing: it chooses which daemon their client talks to, not
+  what that daemon allows.
+
 This is a protocol change: session descriptors gain an owner, and listing
 becomes per owner.
 
@@ -247,15 +267,75 @@ it may lack access the user has, and it may have access the user lacks.
 | Signed skills | The daemon's own store | Unchanged: the store is the service account's, which is an improvement, since no command can alter it |
 
 For the file tools the order matters. The sensitive-path and blocked-path
-decisions are made on the path the walk actually opened. The executor must
-therefore report the resolved path before the content is released, and the
-daemon decides on that. A request that says "read this path" and returns
-content in one step would move the decision into the executor.
+decisions are made on the path the walk actually opened, and the read uses
+that same open object, so nothing can be swapped between the check and the
+read (F5).
 
-**Until E4 is done a daemon under a separate account cannot serve file
-tools**, so the high-security profile cannot be offered before then. E1 to
-E3 are usable earlier in a same-account deployment, where they change
-nothing about who can reach what and exist to be tested.
+**Reads: the executor hands over the open descriptor (E4a).** The executor
+does the confined walk and the open, as the person, and passes the daemon
+the open descriptor itself over the socket, with the path the walk took and
+the identities it passed. It sends no content and applies no rule. The
+daemon classifies and blocks from what is reported, asks for approval where
+that is needed, and then reads from the descriptor it was handed.
+
+- The check-then-read guarantee is the one the daemon has today, because
+  the descriptor it decides about is the one it reads.
+- The daemon checks what it was handed for itself: the object must be of
+  the kind it asked for, and must be the one the report names.
+- A path resolves or fails through an executor exactly as it does directly,
+  message for message; a test compares the two across the refusals.
+- With no executor answering, the read fails. Nothing else opens the file.
+
+A descriptor gives the daemon a way to read a file its own account could
+not open. That is the purpose, and it widens nothing: a daemon that can ask
+an executor to run a command could already read any file the person can.
+
+**Writes: the executor holds the write and carries it out (E4b).** A
+descriptor does not carry over for writes. Creating a file through a
+directory the executor opened would be checked against the daemon's
+account, and the file would belong to the service account. So a write is
+in two steps on one connection:
+
+1. The executor resolves where the write would land, by the same code the
+   daemon uses for itself, and reports it: the path, whether the file
+   exists, the identities on the way. It changes nothing, and holds what it
+   resolved.
+2. The daemon classifies and blocks from the report and asks for approval
+   where that is needed, for as long as that takes. Then it sends the
+   content and says to write, and the executor writes, as the person.
+
+For a change in place (`edit_file`) the executor sends the existing text,
+the daemon works out the new text, and the executor writes it over the
+file it read.
+
+- What is written is what was resolved and approved, because the executor
+  holds the resolved target across the wait: a directory moved or a file
+  created in the meantime fails the write, as it does directly (F37).
+- If the daemon decides against the write, or goes away, the connection
+  closes and nothing has changed, not even a directory.
+- A write resolves or is refused through an executor exactly as directly,
+  message for message; a test compares the two.
+- The file belongs to the person, with the mode a direct write would give.
+
+**The rest of what the daemon opened (E4b).** Three more things went
+through the daemon's own account, and now go through the executor by the
+same open-and-hand-over as the read tools:
+
+- **A session's working directory.** Checked when a session is made, moved
+  or restored, and before each agent turn. The executor resolves and opens
+  it, and the path it reports is the session's directory. With no executor
+  answering, no session is made and no agent turn starts.
+- **A file a person asks to see** (`//view`), anywhere they can read, not
+  only under the session's directory.
+- **An image a person attaches or views** by a path on the host.
+
+`~` in these is still the daemon's own home directory, which is the
+person's only while the two are one account. It becomes the owner's with
+E3, when a session has an owner.
+
+The stock daemon has no context-file provider, so there is nothing of that
+kind to move. A provider compiled into another program reads what it reads
+as that program.
 
 ## 8. Audit
 
@@ -334,6 +414,28 @@ Decided on 31 December 2026, later the same day:
    - A daemon under a separate account never does this. It cannot become
      another account, and a missing executor stays a failure there.
 
+7. **The executor is built into `xshelld`, and is the default.** A daemon
+   starts its own executor by running itself again as
+   `xshelld executor serve`; the relay and the holder are the same program
+   too. No second program has to be shipped or installed, so the release,
+   which is one signed `xshelld` per platform, and `cargo install` are
+   unchanged. The separate
+   `xshell-executor` program remains for an executor run as a service of
+   its own, and `[session_fabric.executor] program` selects it.
+
+8. **The direct path is deprecated, and kept for three cases for now.** A
+   daemon starts commands itself only when it cannot use an executor, and
+   says so prominently each time it starts:
+
+   - it runs as root, where an executor refuses to run;
+   - it was built into another program through `run_with_args`, which may
+     not pass `executor ...` through when run again, and no `program` is
+     configured;
+   - `[session_fabric.executor] enabled = false`.
+
+   E9 removes the direct path. A daemon in one of these cases will then
+   refuse to start, which is what the message says.
+
 **A home lab needs no root.** The daemon and the executor are ordinary user
 services, or a foreground process each, and the socket lives in the
 daemon's own state directory. The one step that can need an administrator
@@ -347,6 +449,11 @@ Still open:
 - **Starting an executor for someone who is not logged in** (decision 3):
   lingering on Linux, and whatever macOS allows outside a login session.
   The privileged tier in §10 is the other answer.
+- **One name for the other profile.** This document says home lab; the
+  onboarding design says Standard.
+- **Existing sessions at the switch to high security.** Proposed in the
+  onboarding design: start empty and leave the old sessions in the person's
+  account.
 
 ## 12. The high-security profile
 
@@ -361,15 +468,35 @@ it starts and refuses to start if any fails, naming each one:
 - Auditing is enabled and required, and the account serving the audit
   socket is neither the service account nor any client account.
 - The approval ceiling is not `auto-sensitive`, and `auto` is accepted only
-  with the always-ask rules in place (a separate change to the approval
-  policy).
+  with the always-ask rules in place (stage A1).
 - No model profile reads a credential that a client account could read.
+- **Nothing the daemon runs can be replaced by a client.** Its own program,
+  every directory above it, its configuration file, its service definition
+  and the program of each `api_key_command` are owned by neither a client
+  account nor a group a client is in, and are not writable by others. A
+  client that could replace any of them would have the credentials at the
+  next restart.
+- **No client is in a group equivalent to root.** The list is fixed per
+  platform, such as `docker`, `lxd` and `disk` on Linux. Group membership
+  is readable by anyone, so the daemon can check it.
 
 At run time, a turn whose owner has no executor is refused; it is never run
-by the daemon instead.
+by the daemon instead. So is a `$` command or an interactive program, until
+those run through the executor (E5): the daemon starting one would start it
+as the service account.
+
+**What only setup can check.** Whether a client can use `sudo` without a
+password is not readable by the service account, so the daemon cannot check
+it. Setup, which runs as an administrator, refuses to continue when a
+client can, and `--check` repeats the test. It can change afterwards
+without the daemon noticing, and the documentation has to say so.
+
+**Upgrades.** Once the programs belong to an administrator, so does every
+upgrade of them. Setup is also the upgrade path.
 
 The setup wizard writes this profile or a home-lab one. The checks do not
-depend on the wizard having run.
+depend on the wizard having run. What a person sees when they turn the
+profile on is a separate design (rdevaul/xshell#238).
 
 ## 13. Stages
 
@@ -378,14 +505,16 @@ depend on the wizard having run.
 | E1 | `xshell-executor`: `serve` and `relay`, the request and stream protocol, peer checks both ways, process-group supervision, tests | — |
 | E2 | Executor runner behind `ShellRunner`; `[session_fabric.executor]`; `run_shell` through it; the daemon starting its own executor in a same-account deployment | E1 |
 | E2b | Processes a command leaves running behave as on the direct path: ended after the grace if they hold its output, otherwise jobs | E2 |
-| E2c | Ship `xshell-executor` in the release; decide what a root daemon does; on by default for home lab | E2b |
+| E2c | The executor built into `xshelld`; on by default; the direct path deprecated and kept only for root, embedding programs and `enabled = false` | E2b |
 | E3 | Clients from other accounts: `client_uids`, `owner_uid` on sessions, per-owner listing, `service_uid` on the client, protocol version | — |
-| E4 | File tools, working directory and context files through the executor, with the decision kept in the daemon | E1 |
+| E4a | The read-only file tools through the executor: it opens and hands over the descriptor, the daemon decides and reads | E1 |
+| E4b | Writes through the executor: it resolves and holds the write, the daemon decides, the executor writes. Also a session's working directory, and the files and images a person asks to see | E4a |
 | E5 | `$` commands, interactive programs and completion through the executor | E1 |
 | E6 | The executor's own audit record | E1 |
-| E7 | The high-security profile's start-up checks | E3, E4, E6 |
+| A1 | Always-ask rules in the approval policy: calls that prompt even in `auto`. Implemented as the `always_ask` list ([approval policy](session-fabric.md#approval-policy)); the baseline list the profile requires comes with E7 | — |
+| E7 | The high-security profile's start-up checks; `$` commands and interactive programs refused unless E5 is in | E3, E4b, E6, A1 |
 | E8 | Setup: accounts, services, the rendezvous directory, profiles, and enabling a person (`adduser`) | E7 |
-| E9 | Remove the daemon's direct spawning, once every deployment uses an executor | E2, E4, E5 |
+| E9 | Remove the daemon's direct spawning; a daemon that cannot use an executor refuses to start | E2c, E4b, E5 |
 
 **Trying E1 by hand.** As the person, with `SERVICE_UID` the account the
 relay will run under:
@@ -404,15 +533,29 @@ xshell-executor relay --socket /tmp/xshell-exec/OWNER_UID.sock \
 The command prints the person's uid, not the service account's, and runs in
 a directory the service account may be unable to enter.
 
-**What E2 does and does not cover.** With
-`[session_fabric.executor] enabled = true`, the agent's `run_shell` commands
-go through an executor, which the daemon starts for itself when none
-answers (§11, decision 6). Not yet through it: `$` commands a person types,
-interactive programs, and the file tools (E4, E5). With E2b, what a command
-leaves running behaves as on the direct path (§4).
+**When a daemon is killed.** It cannot end its executor, which notices a
+moment later and exits; until then it still answers. The daemon started
+next in that state directory would take it for an executor someone runs for
+it, and be left with none. So a daemon records the pid of the executor it
+starts, and the next one tells that process to go, if it is the one
+answering, before starting its own. An executor a person runs themselves is
+not recorded and is left alone.
 
-The setting is still off by default. Two things stand between it and being
-on for home lab: the release has to ship `xshell-executor` beside
-`xshelld`, and a daemon that runs as root, as in some containers, cannot
-use an executor and needs a decision: keep the direct path for it, or
-refuse. E9 removes the direct path once that is settled (§11, decision 4).
+**What runs through an executor so far.** The agent's `run_shell` commands
+and its file tools, the check of a session's working directory, and the
+files and images a person asks to see, go through an executor, which the
+daemon starts for itself when none answers (§11, decision 6). Not yet
+through it: `$` commands a person types, interactive programs and shell
+completion (E5).
+
+**When an executor ends.** A daemon checks several times a second that the
+executor it started is still there, and starts it again if it has ended,
+saying so. In between, a command, a read or a write fails, no agent turn
+starts and no session is made, each saying no executor answers. An executor that ends five times without getting going is
+not started again, and the daemon says that commands and reads will fail
+until it is restarted. An executor the daemon found already running is not
+the daemon's to restart: whatever started it is expected to, and until then
+commands and reads fail.
+
+With E2c an executor is the default and needs nothing installed (§11,
+decisions 7 and 8).

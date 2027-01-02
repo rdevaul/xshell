@@ -42,6 +42,7 @@ pub use engine::{
     SharedApprover, SubagentModel, SubagentModels, TurnObserver, TurnPolicy, build_adapter,
     captured_cd_destination, run_agent_turn, run_agent_turn_with_budget, run_direct_shell,
     run_direct_shell_streaming, run_direct_shell_streaming_cancellable, validate_working_directory,
+    validate_working_directory_through,
 };
 pub use environment::{AGENT_ENVIRONMENT_ALLOWLIST, protect_credential_variable};
 pub use images::{
@@ -57,6 +58,10 @@ pub use outcome::ToolOutcome;
 pub use policy::{
     ApprovalRules, CallFacts, DecisionBasis, Policy, PolicyConfig, PolicyDecision, PolicyLayer,
     PolicyList, RuledDecision, default_decision, policy_identity,
+};
+pub use prepared::{
+    DirectOpener, FileOpener, MAX_EDIT_BYTES, ObjectKind, Opened, WriteReport, WriteSession,
+    inspect_descriptor, open_confined, prepare_write_session,
 };
 pub use provider::{
     MAX_PROVIDED_TOOLS, ProvidedTool, RegisteredTool, ToolAccess, ToolApproval, ToolContext,

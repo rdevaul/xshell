@@ -47,9 +47,18 @@ impl ImageResource {
 /// file of at most [`crate::MAX_UPLOAD_IMAGE_BYTES`] whose header is a PNG,
 /// JPEG, GIF or WebP.
 pub fn load_image_file(requested: &Path, cwd: &Path) -> Result<ImageFile> {
+    load_image_file_through(&xshell_execution::DirectOpener, requested, cwd)
+}
+
+/// As [`load_image_file`], with the file opened by `files`: an executor,
+/// for a file the person can read and this process perhaps cannot.
+pub fn load_image_file_through(
+    files: &dyn xshell_execution::FileOpener,
+    requested: &Path,
+    cwd: &Path,
+) -> Result<ImageFile> {
     let limit = crate::MAX_UPLOAD_IMAGE_BYTES;
-    let resolved = resolve_path(requested, cwd)?;
-    let (mut file, _) = open_regular_file(&resolved, "image")?;
+    let (mut file, _, resolved) = open_requested(files, requested, cwd, "image")?;
     let mut bytes = Vec::new();
     file.by_ref()
         .take(limit + 1)
@@ -110,8 +119,18 @@ fn open_regular_file(path: &Path, what: &str) -> Result<(File, std::fs::Metadata
 }
 
 pub fn load_view_resource(requested: &Path, cwd: &Path) -> Result<ViewResource> {
-    let resolved = resolve_path(requested, cwd)?;
-    let (mut file, metadata) = open_regular_file(&resolved, "view resource")?;
+    load_view_resource_through(&xshell_execution::DirectOpener, requested, cwd)
+}
+
+/// As [`load_view_resource`], with the file opened by `files`: an
+/// executor, for a file the person can read and this process perhaps
+/// cannot.
+pub fn load_view_resource_through(
+    files: &dyn xshell_execution::FileOpener,
+    requested: &Path,
+    cwd: &Path,
+) -> Result<ViewResource> {
+    let (mut file, metadata, resolved) = open_requested(files, requested, cwd, "view resource")?;
     if metadata.len() > MAX_VIEW_BYTES as u64 {
         bail!(
             "view resource exceeds the {} byte text-view limit",
@@ -147,11 +166,50 @@ pub fn load_view_resource(requested: &Path, cwd: &Path) -> Result<ViewResource> 
     })
 }
 
-fn resolve_path(requested: &Path, cwd: &Path) -> Result<PathBuf> {
+/// Open the file a person named, as a regular file, and say where it is.
+/// This process opens it itself when `files` is direct. Otherwise `files`
+/// does, from the top of the file system, since a person may name any file
+/// they can read; nothing here decides whether they may.
+fn open_requested(
+    files: &dyn xshell_execution::FileOpener,
+    requested: &Path,
+    cwd: &Path,
+    what: &str,
+) -> Result<(File, std::fs::Metadata, PathBuf)> {
+    let expanded = expand_path(requested, cwd)?;
+    if files.is_direct() {
+        let resolved = expanded
+            .canonicalize()
+            .with_context(|| format!("cannot resolve view resource {}", expanded.display()))?;
+        let (file, metadata) = open_regular_file(&resolved, what)?;
+        return Ok((file, metadata, resolved));
+    }
+    let named = expanded
+        .to_str()
+        .filter(|_| expanded.is_absolute())
+        .with_context(|| {
+            format!(
+                "{what} {} is not an absolute UTF-8 path",
+                expanded.display()
+            )
+        })?;
+    let opened = files
+        .open(Path::new("/"), named, xshell_execution::ObjectKind::File)
+        .with_context(|| format!("cannot open {what} {}", expanded.display()))?;
+    let file = File::from(opened.descriptor);
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("cannot inspect {what} {}", opened.path.display()))?;
+    Ok((file, metadata, opened.path))
+}
+
+/// `requested` as a path from the top: `~` is the home directory, and a
+/// relative path is taken from `cwd`.
+fn expand_path(requested: &Path, cwd: &Path) -> Result<PathBuf> {
     if requested.as_os_str().is_empty() {
         bail!("view resource path is empty");
     }
-    let expanded = if requested == Path::new("~") {
+    Ok(if requested == Path::new("~") {
         home_dir()?
     } else if let Ok(rest) = requested.strip_prefix("~/") {
         home_dir()?.join(rest)
@@ -159,10 +217,7 @@ fn resolve_path(requested: &Path, cwd: &Path) -> Result<PathBuf> {
         requested.to_owned()
     } else {
         cwd.join(requested)
-    };
-    expanded
-        .canonicalize()
-        .with_context(|| format!("cannot resolve view resource {}", expanded.display()))
+    })
 }
 
 fn home_dir() -> Result<PathBuf> {

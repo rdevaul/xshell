@@ -301,10 +301,14 @@ pty_escape = "ctrl-]"
 # `always_allowed` or `allowed` is denied, read tools included, so add
 # `read_file` and `list_directory` to `always_allowed` if the agent should
 # still read. Shell denials are matched against the programs a command runs.
+# `always_ask` entries are matched the same way, and put a call to a person
+# even in `auto`: the way to let the agent work unattended and still be asked
+# about pushes, deployments or privilege escalation.
 # [session_fabric.approval_policy]
 # always_allowed = ["run_shell: git status"]
 # allowed = ["run_shell: yapcad *", "run_shell: make *"]
-# denied = ["run_shell: rm *", "run_shell: git push *"]
+# denied = ["run_shell: rm *", "run_shell: git push --force *"]
+# always_ask = ["run_shell: git push *", "run_shell: sudo *"]
 
 # What sessions may ask for when they contain their shell commands to chosen
 # directories (docs/shell-sandbox.md). A session gets the most restrictive
@@ -319,15 +323,15 @@ pty_escape = "ctrl-]"
 
 # Signed skills (docs/signed-skills.md): off until you name who may sign them
 # and install each one with `xshell skills install DIR`.
-# Run the agent's shell commands through an executor instead of starting
-# them in xshelld (docs/fabric-executor-design.md). Off by default. When on,
-# xshelld uses an xshell-executor that already answers on the socket, and
-# otherwise starts one itself, so nothing else needs installing. For now
-# this covers the agent's run_shell only.
+# The agent's shell commands run through an executor, which xshelld starts
+# for itself (docs/fabric-executor-design.md). Nothing needs configuring.
+# xshelld starts commands directly only when it runs as root or when this is
+# turned off; that path is deprecated, is announced at startup, and will be
+# removed.
 # [session_fabric.executor]
-# enabled = true
+# enabled = false                      # deprecated: start commands directly
 # socket = "/path/to/executor.sock"    # default: executor.sock in the state directory
-# program = "/path/to/xshell-executor" # default: beside xshelld
+# program = "/path/to/xshell-executor" # default: xshelld itself, as `xshelld executor`
 
 # [session_fabric.skills]
 # enabled = true

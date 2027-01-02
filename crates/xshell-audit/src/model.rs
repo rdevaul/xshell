@@ -167,7 +167,8 @@ impl Default for AuditConfig {
 pub struct AuditPolicy {
     /// SHA-256 of the policy's canonical JSON encoding, lowercase hex.
     pub sha256: String,
-    /// The policy as configured: `always_allowed`, `allowed`, `denied`.
+    /// The policy as configured: `always_allowed`, `allowed`, `denied`,
+    /// `always_ask`.
     pub policy: Value,
 }
 
@@ -218,7 +219,8 @@ pub struct AuditDecisionBasis {
     /// `base` or `overlay`, for a decision a policy made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
-    /// `denied`, `always_allowed`, or `allowed`, for a matched entry.
+    /// `denied`, `always_allowed`, `allowed`, or `always_ask`, for a matched
+    /// entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list: Option<String>,
     /// The matched entry as written.

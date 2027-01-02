@@ -36,10 +36,10 @@ pub use credentials::{
     parse_config_toml,
 };
 pub use execution::{ContextSource, DaemonPolicy, ExecutionCoordinator};
-pub use executor::{ExecutorConfig, ExecutorRunner, ManagedExecutor};
+pub use executor::{ExecutorConfig, ExecutorFiles, ExecutorRunner, ManagedExecutor};
 pub use model::{
-    AccessMode, AgentTurnPhase, ApprovalReply, ApprovalUnauthorized, AttachmentRole,
-    CapacityExhausted, DAEMON_PROBE_SCHEMA_VERSION, DEFAULT_MAX_CONCURRENT_TURNS,
+    ALWAYS_ASK_PROTOCOL_VERSION, AccessMode, AgentTurnPhase, ApprovalReply, ApprovalUnauthorized,
+    AttachmentRole, CapacityExhausted, DAEMON_PROBE_SCHEMA_VERSION, DEFAULT_MAX_CONCURRENT_TURNS,
     DEFAULT_MAX_SESSIONS, DaemonProbeReport, DaemonProbeStatus, EventBatch, ImageResource,
     MIN_SESSION_PROTOCOL_VERSION, ModelBinding, OPENAI_SETTINGS_PROTOCOL_VERSION, PersistenceMode,
     PtySize, PtyTicket, RENAME_PROTOCOL_VERSION, SESSION_PROTOCOL_VERSION, SKILLS_PROTOCOL_VERSION,
@@ -61,4 +61,7 @@ pub use skills::{DaemonSkills, LoadedTrust, SkillsConfig};
 pub use turns::{
     MAX_RECORDED_ANSWER_BYTES, MAX_TURN_RECORDS, TurnLocation, TurnOutcome, TurnRecord, TurnStore,
 };
-pub use view::{ImageFile, load_image_file, load_view_resource};
+pub use view::{
+    ImageFile, load_image_file, load_image_file_through, load_view_resource,
+    load_view_resource_through,
+};

@@ -8,9 +8,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
-use xshell_execution::{ImageStore, ImageStoreLimits, validate_working_directory};
+use xshell_execution::{ImageStore, ImageStoreLimits, validate_working_directory_through};
 
 #[derive(Debug, Clone)]
 struct SessionRecord {
@@ -29,6 +30,9 @@ pub struct SessionRegistry {
     image_limits: ImageStoreLimits,
     /// Most sessions kept at once; creating another is refused.
     max_sessions: usize,
+    /// Who resolves a session's working directory: this process, or an
+    /// executor that can reach what the person can.
+    files: Arc<dyn xshell_execution::FileOpener>,
     /// Tests: make the next `persist` fail at this step.
     #[cfg(test)]
     fail_next_persist: std::cell::Cell<Option<PersistStep>>,
@@ -83,6 +87,24 @@ impl SessionRegistry {
         host_alias: String,
         user: String,
     ) -> Result<Self> {
+        Self::load_with(
+            state_directory,
+            host_id,
+            host_alias,
+            user,
+            Arc::new(xshell_execution::DirectOpener),
+        )
+    }
+
+    /// As [`Self::load`], resolving sessions' working directories through
+    /// `files`.
+    pub fn load_with(
+        state_directory: PathBuf,
+        host_id: String,
+        host_alias: String,
+        user: String,
+        files: Arc<dyn xshell_execution::FileOpener>,
+    ) -> Result<Self> {
         ensure_state_directory(&state_directory)?;
         let state_path = state_directory.join("sessions.json");
         let mut sessions = HashMap::new();
@@ -107,7 +129,7 @@ impl SessionRegistry {
                 // would widen what its agent can reach, and for good (F33).
                 // Agent turns are refused until the directory is back or a
                 // client sets another one.
-                match validate_working_directory(&snapshot.descriptor.cwd) {
+                match validate_working_directory_through(files.as_ref(), &snapshot.descriptor.cwd) {
                     Ok(cwd) => snapshot.descriptor.cwd = cwd,
                     Err(error) => eprintln!(
                         "xshelld warning: durable session {:?}: its working directory {} is \
@@ -183,6 +205,7 @@ longer exists",
             in_flight: HashMap::new(),
             image_limits: ImageStoreLimits::default(),
             max_sessions: crate::DEFAULT_MAX_SESSIONS,
+            files,
             #[cfg(test)]
             fail_next_persist: std::cell::Cell::new(None),
         };
@@ -243,7 +266,7 @@ longer exists",
         skills: Vec<crate::SessionSkill>,
     ) -> Result<SessionSnapshot> {
         validate_name(&creation.name)?;
-        creation.cwd = validate_working_directory(&creation.cwd)?;
+        creation.cwd = validate_working_directory_through(self.files.as_ref(), &creation.cwd)?;
         if self.sessions.len() >= self.max_sessions {
             return Err(crate::CapacityExhausted {
                 message: format!(
@@ -361,7 +384,7 @@ close one to create another",
         cwd: PathBuf,
         history: Vec<xshell_core::ChatMessage>,
     ) -> Result<SessionDescriptor> {
-        let cwd = validate_working_directory(&cwd)?;
+        let cwd = validate_working_directory_through(self.files.as_ref(), &cwd)?;
         let record = self
             .sessions
             .get(session_id)
@@ -457,7 +480,7 @@ close one to create another",
         // history or leave its in-flight marker behind (F33). The session
         // keeps the directory as named; its next agent turn is refused
         // until the directory is back or another is set.
-        let cwd = validate_working_directory(&cwd).unwrap_or(cwd);
+        let cwd = validate_working_directory_through(self.files.as_ref(), &cwd).unwrap_or(cwd);
         if !self.sessions.contains_key(session_id) {
             // The session was closed while the turn ran. Its in-flight
             // marker goes with it, so no stale marker is persisted (F21).

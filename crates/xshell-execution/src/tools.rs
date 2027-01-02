@@ -3,7 +3,7 @@ use crate::engine::CancellationFlag;
 use crate::environment::apply_agent_environment;
 use crate::jobs::{ShellJobs, group_alive, status_text};
 use crate::outcome::{ToolOutcome, ToolOutput, ended};
-use crate::prepared::{self, ObjectKind, PreparedObject, WriteTarget};
+use crate::prepared::{self, ObjectKind, PreparedObject, PreparedWrite};
 use crate::process::{
     LINGER_GRACE, ShellEnd, Stream, configure_process_group, restrict_inherited_descriptors,
     supervise_shell,
@@ -561,8 +561,8 @@ pub fn requires_approval(
             Err(error) => Preparation::Failed(format!("tool error: {error:#}")),
         },
         (_, Some(Ok((path, must_exist)))) => {
-            match prepared::prepare_write(root, &path, sensitive, must_exist) {
-                Ok(target) => Preparation::Write(target),
+            match prepared::prepare_write_session(root, &path, must_exist) {
+                Ok(session) => Preparation::Write(PreparedWrite::classify(session, sensitive)),
                 Err(error) => Preparation::Failed(format!("tool error: {error:#}")),
             }
         }
@@ -574,13 +574,18 @@ pub fn requires_approval(
     gate(call, &preparation)
 }
 
+/// The opener for calls made outside a turn's policy: this process.
+fn direct() -> Arc<dyn crate::FileOpener> {
+    Arc::new(crate::DirectOpener)
+}
+
 /// A tool call made ready to run: for the read-only tools, the object they
 /// will read, opened and classified; for every other tool, nothing.
 #[derive(Debug)]
 pub(crate) enum Preparation {
     Read(PreparedObject),
     /// Where a write tool will write, resolved but not yet created.
-    Write(WriteTarget),
+    Write(PreparedWrite),
     /// The read could not be prepared; this is the tool's result.
     Failed(String),
     /// The read would open a path the session host blocks. Refused before
@@ -597,6 +602,7 @@ pub(crate) async fn prepare_call(
     root: &Path,
     sensitive: &SensitivePaths,
     blocked: &SensitivePaths,
+    files: &Arc<dyn crate::FileOpener>,
 ) -> Preparation {
     if let Some(request) = write_request(call) {
         let (path, must_exist) = match request {
@@ -605,8 +611,13 @@ pub(crate) async fn prepare_call(
         };
         let root = root.to_owned();
         let sensitive = sensitive.clone();
+        let files = Arc::clone(files);
+        // Whoever will carry the write out resolves it and holds it; it is
+        // classified here, from the path that was resolved.
         return match run_blocking(move || {
-            prepared::prepare_write(&root, &path, &sensitive, must_exist)
+            files
+                .prepare_write(&root, &path, must_exist)
+                .map(|session| PreparedWrite::classify(session, &sensitive))
         })
         .await
         {
@@ -629,7 +640,16 @@ pub(crate) async fn prepare_call(
     };
     let root = root.to_owned();
     let sensitive = sensitive.clone();
-    match run_blocking(move || prepared::prepare(&root, &path, kind, &sensitive)).await {
+    let files = Arc::clone(files);
+    // Whoever opens it, the object is classified here, from the path and
+    // identities the walk reports, and read from the descriptor it holds.
+    match run_blocking(move || {
+        files
+            .open(&root, &path, kind)
+            .map(|opened| PreparedObject::classify(opened, &sensitive))
+    })
+    .await
+    {
         // A blocked path is never read, whatever the approval policy says.
         Ok(object) if blocked.matches(object.path()) || blocked.protects(object.identities()) => {
             Preparation::Blocked(format!(
@@ -836,8 +856,14 @@ pub(crate) async fn execute_tool_cancellable(
     root: &Path,
     cancellation: CancellationFlag,
 ) -> String {
-    let preparation =
-        prepare_call(call, root, &SensitivePaths::none(), &SensitivePaths::none()).await;
+    let preparation = prepare_call(
+        call,
+        root,
+        &SensitivePaths::none(),
+        &SensitivePaths::none(),
+        &direct(),
+    )
+    .await;
     let jobs = ShellJobs::new();
     let output = execute_prepared(
         call,
@@ -1052,7 +1078,7 @@ fn image_kind(bytes: &[u8]) -> Option<&'static str> {
     .map(|(_, kind)| kind)
 }
 
-async fn write_file(target: WriteTarget, arguments: &Value) -> Result<String> {
+async fn write_file(target: PreparedWrite, arguments: &Value) -> Result<String> {
     let content = required_string(arguments, "content")?.to_owned();
     if content.len() > prepared::MAX_EDIT_BYTES {
         bail!(
@@ -1064,12 +1090,13 @@ async fn write_file(target: WriteTarget, arguments: &Value) -> Result<String> {
     // does not spell out where the session's directory is.
     let path = required_string(arguments, "path")?.to_owned();
     let bytes = content.len();
-    let created = run_blocking(move || target.write(content.as_bytes())).await?;
+    let session = target.into_session();
+    let created = run_blocking(move || session.write(content.as_bytes())).await?;
     let verb = if created { "created" } else { "replaced" };
     Ok(format!("{verb} {path} ({bytes} bytes)"))
 }
 
-async fn edit_file(target: WriteTarget, arguments: &Value) -> Result<String> {
+async fn edit_file(target: PreparedWrite, arguments: &Value) -> Result<String> {
     let old = required_string(arguments, "old_string")?.to_owned();
     let new = required_string(arguments, "new_string")?.to_owned();
     let replace_all = arguments
@@ -1084,34 +1111,35 @@ async fn edit_file(target: WriteTarget, arguments: &Value) -> Result<String> {
     }
     let path = required_string(arguments, "path")?.to_owned();
     let shown = path.clone();
+    let mut session = target.into_session();
     let count = run_blocking(move || {
-        target.edit(|text| {
-            let count = text.matches(old.as_str()).count();
-            if count == 0 {
-                bail!(
-                    "old_string was not found in {shown}; it must match exactly, including \
+        let text = session.read_existing()?;
+        let count = text.matches(old.as_str()).count();
+        if count == 0 {
+            bail!(
+                "old_string was not found in {shown}; it must match exactly, including \
 whitespace and indentation"
-                );
-            }
-            if count > 1 && !replace_all {
-                bail!(
-                    "old_string occurs {count} times in {shown}; include more surrounding text to \
+            );
+        }
+        if count > 1 && !replace_all {
+            bail!(
+                "old_string occurs {count} times in {shown}; include more surrounding text to \
 make it unique, or set replace_all"
-                );
-            }
-            // Bound the result before building it: a short old_string with
-            // many matches and a long new_string could otherwise ask for more
-            // memory than the host has.
-            let size = (text.len() as u128 + count as u128 * new.len() as u128)
-                - count as u128 * old.len() as u128;
-            if size > prepared::MAX_EDIT_BYTES as u128 {
-                bail!(
-                    "the edit would make {shown} {size} bytes, over the {}-byte limit",
-                    prepared::MAX_EDIT_BYTES
-                );
-            }
-            Ok((text.replace(old.as_str(), &new), count))
-        })
+            );
+        }
+        // Bound the result before building it: a short old_string with many
+        // matches and a long new_string could otherwise ask for more memory
+        // than the host has.
+        let size = (text.len() as u128 + count as u128 * new.len() as u128)
+            - count as u128 * old.len() as u128;
+        if size > prepared::MAX_EDIT_BYTES as u128 {
+            bail!(
+                "the edit would make {shown} {size} bytes, over the {}-byte limit",
+                prepared::MAX_EDIT_BYTES
+            );
+        }
+        session.replace_existing(&text.replace(old.as_str(), &new))?;
+        Ok(count)
     })
     .await?;
     let noun = if count == 1 {
@@ -1581,6 +1609,129 @@ mod tests {
         }
     }
 
+    /// An opener that counts what it is asked for, and can refuse.
+    #[derive(Debug, Default)]
+    struct CountingOpener {
+        opened: std::sync::Mutex<Vec<(String, crate::ObjectKind)>>,
+        refuse: bool,
+    }
+
+    impl crate::FileOpener for CountingOpener {
+        fn open(
+            &self,
+            root: &Path,
+            requested: &str,
+            kind: crate::ObjectKind,
+        ) -> Result<crate::Opened> {
+            self.opened
+                .lock()
+                .unwrap()
+                .push((requested.to_owned(), kind));
+            if self.refuse {
+                anyhow::bail!("no executor answers");
+            }
+            crate::open_confined(root, requested, kind)
+        }
+
+        fn prepare_write(
+            &self,
+            root: &Path,
+            requested: &str,
+            must_exist: bool,
+        ) -> Result<Box<dyn crate::WriteSession>> {
+            self.opened
+                .lock()
+                .unwrap()
+                .push((format!("write {requested}"), crate::ObjectKind::File));
+            if self.refuse {
+                anyhow::bail!("no executor answers");
+            }
+            crate::prepare_write_session(root, requested, must_exist)
+        }
+    }
+
+    /// The read-only tools open through the policy's opener and nothing
+    /// else; what it opens is classified and blocked here, by this process;
+    /// and when it cannot open, the call fails rather than being opened
+    /// some other way.
+    #[tokio::test]
+    async fn read_only_tools_open_through_the_policys_opener() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("notes.txt"), "hello").unwrap();
+        std::fs::write(root.join(".env"), "TOKEN=1").unwrap();
+        std::fs::create_dir(root.join("state")).unwrap();
+        std::fs::write(root.join("state/own"), "daemon").unwrap();
+        let sensitive = SensitivePaths::default();
+        let blocked = SensitivePaths::none().with_protected([root.join("state")]);
+        let call = |tool_name: &str, path: &str| tool(tool_name, json!({"path": path}));
+
+        let counting = Arc::new(CountingOpener::default());
+        let files: Arc<dyn crate::FileOpener> = counting.clone();
+        let plain = prepare_call(
+            &call("read_file", "notes.txt"),
+            &root,
+            &sensitive,
+            &blocked,
+            &files,
+        )
+        .await;
+        assert!(matches!(&plain, Preparation::Read(object) if !object.sensitive()));
+        let secret = prepare_call(
+            &call("read_file", ".env"),
+            &root,
+            &sensitive,
+            &blocked,
+            &files,
+        )
+        .await;
+        assert!(matches!(&secret, Preparation::Read(object) if object.sensitive()));
+        let own = prepare_call(
+            &call("read_file", "state/own"),
+            &root,
+            &sensitive,
+            &blocked,
+            &files,
+        )
+        .await;
+        assert!(matches!(own, Preparation::Blocked(_)));
+        let listed = prepare_call(
+            &call("list_directory", "."),
+            &root,
+            &sensitive,
+            &blocked,
+            &files,
+        )
+        .await;
+        assert!(matches!(listed, Preparation::Read(_)));
+        assert_eq!(
+            *counting.opened.lock().unwrap(),
+            [
+                ("notes.txt".to_owned(), crate::ObjectKind::File),
+                (".env".to_owned(), crate::ObjectKind::File),
+                ("state/own".to_owned(), crate::ObjectKind::File),
+                (".".to_owned(), crate::ObjectKind::Directory),
+            ]
+        );
+
+        let refusing: Arc<dyn crate::FileOpener> = Arc::new(CountingOpener {
+            refuse: true,
+            ..Default::default()
+        });
+        let failed = prepare_call(
+            &call("read_file", "notes.txt"),
+            &root,
+            &sensitive,
+            &blocked,
+            &refusing,
+        )
+        .await;
+        assert!(
+            matches!(&failed, Preparation::Failed(message) if message.contains("no executor answers")),
+            "{failed:?}"
+        );
+    }
+
     #[tokio::test]
     async fn blocks_paths_outside_root() {
         let root = &manifest_dir();
@@ -2027,7 +2178,7 @@ print $f $$; close $f; sleep 1000000' & sleep 1000000",
             SensitivePaths::none().with_protected([state.clone(), root.join("config.toml")]);
         let read = |path: &str| tool("read_file", json!({"path": path}));
         let blocked_at = async |call: ToolCall, root: &Path| {
-            let preparation = prepare_call(&call, root, &sensitive, &blocked).await;
+            let preparation = prepare_call(&call, root, &sensitive, &blocked, &direct()).await;
             matches!(preparation, Preparation::Blocked(_))
         };
         for path in [
@@ -2103,7 +2254,8 @@ print $f $$; close $f; sleep 1000000' & sleep 1000000",
             ".SSH/ID_ED25519",
             ".ssh/ID_ed25519",
         ] {
-            let preparation = prepare_call(&read(path), &root, &sensitive, &blocked).await;
+            let preparation =
+                prepare_call(&read(path), &root, &sensitive, &blocked, &direct()).await;
             assert!(
                 matches!(preparation, Preparation::Blocked(_)),
                 "f13: {path} must be blocked, got {preparation:?}"
@@ -2126,8 +2278,14 @@ print $f $$; close $f; sleep 1000000' & sleep 1000000",
             overlay: None,
         };
         for path in ["secrets/token", "SECRETS/token", "Secrets/TOKEN"] {
-            let preparation =
-                prepare_call(&read(path), &root, &sensitive, &SensitivePaths::none()).await;
+            let preparation = prepare_call(
+                &read(path),
+                &root,
+                &sensitive,
+                &SensitivePaths::none(),
+                &direct(),
+            )
+            .await;
             let facts = CallFacts {
                 tool: "read_file",
                 command: None,
@@ -2206,8 +2364,14 @@ print $f $$; close $f; sleep 1000000' & sleep 1000000",
 
     /// Run `call` the way the engine does, with `jobs` shared across calls.
     async fn run_with(call: &ToolCall, root: &Path, jobs: &Arc<ShellJobs>) -> String {
-        let preparation =
-            prepare_call(call, root, &SensitivePaths::none(), &SensitivePaths::none()).await;
+        let preparation = prepare_call(
+            call,
+            root,
+            &SensitivePaths::none(),
+            &SensitivePaths::none(),
+            &direct(),
+        )
+        .await;
         execute_prepared(
             call,
             preparation,

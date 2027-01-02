@@ -292,6 +292,9 @@ struct Received {
     /// Output items from the final event, for a server that sends them only
     /// there.
     final_output: Vec<Value>,
+    /// The reasoning tokens the final event reported: what the response's
+    /// encrypted reasoning costs when it is sent back.
+    reasoning_tokens: Option<u64>,
 }
 
 impl Received {
@@ -394,6 +397,8 @@ impl Received {
         if let Some(output) = response["output"].as_array() {
             self.final_output = output.clone();
         }
+        self.reasoning_tokens =
+            response["usage"]["output_tokens_details"]["reasoning_tokens"].as_u64();
         self.terminal = Some(terminal);
     }
 
@@ -525,6 +530,9 @@ impl Received {
             provider: PROVIDER.to_owned(),
             model: model.to_owned(),
             blocks: Value::Array(stored),
+            // History budgets weigh the encrypted reasoning by these tokens,
+            // not by the size of its base64.
+            encrypted_tokens: self.reasoning_tokens,
         });
 
         Ok(AssistantResponse {
@@ -877,6 +885,8 @@ mod tests {
         let stored = response.provider_blocks.unwrap();
         assert_eq!(stored.provider, "openai-responses");
         assert_eq!(stored.model, "gpt-test");
+        // The reasoning's token cost is kept for history budgets.
+        assert_eq!(stored.encrypted_tokens, Some(20));
         assert_eq!(
             stored.blocks,
             json!([reasoning_item(), message_item("Looking now."), call_item()])
@@ -911,7 +921,8 @@ mod tests {
         })]);
         let response = run(body).await.0.unwrap();
         assert_eq!(response.tool_calls[0].name, "read_file");
-        assert!(response.provider_blocks.is_some());
+        // No usage reported: the budget falls back to the blob's own bytes.
+        assert_eq!(response.provider_blocks.unwrap().encrypted_tokens, None);
     }
 
     /// The assistant message `response` becomes in the history.
@@ -929,6 +940,7 @@ mod tests {
             provider: provider.into(),
             model: model.into(),
             blocks,
+            encrypted_tokens: None,
         })
     }
 

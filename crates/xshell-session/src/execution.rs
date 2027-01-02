@@ -82,6 +82,9 @@ pub struct DaemonPolicy {
     /// How sessions' shell commands are started: by the daemon itself, or
     /// through an executor (docs/fabric-executor-design.md).
     pub runner: Arc<dyn xshell_execution::ShellRunner>,
+    /// Who opens what sessions' read-only tools read: the daemon itself, or
+    /// an executor.
+    pub files: Arc<dyn xshell_execution::FileOpener>,
 }
 
 /// A compiled-in [`ContextProvider`], as the daemon's policy holds it.
@@ -118,6 +121,7 @@ impl Default for DaemonPolicy {
             protected_paths: Vec::new(),
             skills: None,
             runner: Arc::new(xshell_execution::AmbientRunner),
+            files: Arc::new(xshell_execution::DirectOpener),
         }
     }
 }
@@ -212,6 +216,12 @@ impl ExecutionCoordinator {
                 policy,
             }),
         }
+    }
+
+    /// Who opens the files of this daemon's sessions: the daemon itself, or
+    /// an executor.
+    pub fn files(&self) -> Arc<dyn xshell_execution::FileOpener> {
+        Arc::clone(&self.inner.policy.files)
     }
 
     pub fn max_approval(&self) -> ApprovalPolicy {
@@ -567,8 +577,10 @@ on its model profile to attach images"
         // An agent runs only in a directory that is there (F33). A shell
         // command is still accepted, so `cd` can move the session.
         if matches!(input, TurnInput::Agent { .. })
-            && let Err(error) =
-                xshell_execution::validate_working_directory(&snapshot.descriptor.cwd)
+            && let Err(error) = xshell_execution::validate_working_directory_through(
+                self.inner.policy.files.as_ref(),
+                &snapshot.descriptor.cwd,
+            )
         {
             execution.finish(&turn_id);
             return Err(error.context(
@@ -1068,6 +1080,7 @@ with `cd`",
                                 .reserving(context_bytes),
                         )
                         .with_message_images(images);
+                    policy = policy.with_files(Arc::clone(&self.inner.policy.files));
                     let runner = Arc::clone(&self.inner.policy.runner);
                     policy = policy.with_shell(match &self.inner.policy.skills {
                         // A command that names a skill's directory runs only

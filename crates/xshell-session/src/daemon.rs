@@ -11,8 +11,8 @@ use crate::{
     DAEMON_PROBE_SCHEMA_VERSION, DaemonAudit, DaemonPolicy, DaemonProbeReport, DaemonProbeStatus,
     ExecutionCoordinator, PersistenceMode, PtyAudit, PtyClaim, PtyCoordinator,
     SESSION_PROTOCOL_VERSION, ServerPtyFrame, ServerResponse, SessionActivity, SessionConfig,
-    SessionHandshake, SessionRegistry, complete_shell, load_view_resource, read_client_frame,
-    tokens_match, write_server_frame,
+    SessionHandshake, SessionRegistry, complete_shell, read_client_frame, tokens_match,
+    write_server_frame,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -97,6 +97,11 @@ enum DaemonCommand {
     /// Manage this user's xshelld service (launchd or systemd --user).
     #[command(subcommand)]
     Service(ServiceCommand),
+    /// The executor built into this program: what `xshell-executor` does,
+    /// so a session host can start its own without a second program
+    /// (docs/fabric-executor-design.md).
+    #[command(subcommand, hide = true)]
+    Executor(xshell_executor::cli::Mode),
 }
 
 #[derive(Debug, Subcommand)]
@@ -170,7 +175,9 @@ impl Daemon {
     /// Parse the process's command line and run, exactly as `xshelld` does.
     /// `--help` and argument errors exit the process, as for any CLI.
     pub fn main(self) -> Result<()> {
-        run(Args::parse(), self.tools, self.context)
+        // This process's own command line is the daemon's, so running this
+        // program again with `executor ...` reaches the built-in executor.
+        run(Args::parse(), self.tools, self.context, true)
     }
 
     /// Run with an explicit command line (`args[0]` is the program name), for
@@ -181,11 +188,28 @@ impl Daemon {
         I: IntoIterator<Item = T>,
         T: Into<std::ffi::OsString> + Clone,
     {
-        run(Args::parse_from(args), self.tools, self.context)
+        // The program chose its own arguments, so it may not pass
+        // `executor ...` through to here when run again.
+        run(Args::parse_from(args), self.tools, self.context, false)
     }
 }
 
-fn run(args: Args, tools: Arc<ToolRegistry>, context: Option<ContextSource>) -> Result<()> {
+fn run(
+    mut args: Args,
+    tools: Arc<ToolRegistry>,
+    context: Option<ContextSource>,
+    reenterable: bool,
+) -> Result<()> {
+    // The built-in executor reads no configuration and touches no state.
+    if let Some(DaemonCommand::Executor(mode)) = args
+        .command
+        .take_if(|command| matches!(command, DaemonCommand::Executor(_)))
+    {
+        let own = std::env::current_exe()
+            .map(|program| vec![program.into_os_string(), "executor".into()])
+            .unwrap_or_default();
+        std::process::exit(xshell_executor::cli::run(mode, own)?);
+    }
     let config_path = if args.no_user_config {
         None
     } else {
@@ -238,7 +262,33 @@ fn run(args: Args, tools: Arc<ToolRegistry>, context: Option<ContextSource>) -> 
     let skills = crate::DaemonSkills::open(&config.skills, &state_directory)?;
     // One daemon per state directory: held until the process exits (F21).
     let _state_lock = lock_state_directory(&state_directory)?;
-    let mut registry = SessionRegistry::load(state_directory.clone(), host_id, host_alias, user)?;
+    let executor = crate::executor::prepare(&config.executor, &state_directory, reenterable)?;
+    if let Some(executor) = &executor {
+        println!(
+            "executor: agent shell commands and file reads go through an executor ({})",
+            if executor.managed.is_some() {
+                "started by this daemon"
+            } else {
+                "already running"
+            }
+        );
+    }
+    let runner = executor
+        .as_ref()
+        .map(|executor| Arc::clone(&executor.runner));
+    let files = executor
+        .as_ref()
+        .map(|executor| Arc::clone(&executor.files));
+    let session_files: Arc<dyn xshell_execution::FileOpener> = files
+        .clone()
+        .unwrap_or_else(|| Arc::new(xshell_execution::DirectOpener));
+    let mut registry = SessionRegistry::load_with(
+        state_directory.clone(),
+        host_id,
+        host_alias,
+        user,
+        Arc::clone(&session_files),
+    )?;
     registry.set_max_sessions(config.max_sessions);
     let registry = Arc::new(Mutex::new(registry));
     // `skill_read` is the daemon's own tool, offered only to sessions that
@@ -256,20 +306,6 @@ fn run(args: Args, tools: Arc<ToolRegistry>, context: Option<ContextSource>) -> 
     // With executors on, agent shell commands are handed to one. The daemon
     // uses an executor that already answers, and otherwise starts its own,
     // which lives until this function returns.
-    let executor = crate::executor::prepare(&config.executor, &state_directory)?;
-    if let Some(executor) = &executor {
-        println!(
-            "executor: agent shell commands run through xshell-executor ({})",
-            if executor.managed.is_some() {
-                "started by this daemon"
-            } else {
-                "already running"
-            }
-        );
-    }
-    let runner = executor
-        .as_ref()
-        .map(|executor| Arc::clone(&executor.runner));
     let (rules, warnings) = config.approval_policy()?;
     for warning in warnings {
         eprintln!("xshelld: approval policy: {warning}");
@@ -292,6 +328,7 @@ fn run(args: Args, tools: Arc<ToolRegistry>, context: Option<ContextSource>) -> 
             .collect(),
             skills: skills.clone(),
             runner: runner.unwrap_or_else(|| Arc::new(xshell_execution::AmbientRunner)),
+            files: files.unwrap_or_else(|| Arc::new(xshell_execution::DirectOpener)),
             ..daemon_policy(
                 &config,
                 rules,
@@ -514,6 +551,7 @@ fn daemon_policy(
         skills: None,
         // Set by the caller when executors are on.
         runner: Arc::new(xshell_execution::AmbientRunner),
+        files: Arc::new(xshell_execution::DirectOpener),
     })
 }
 
@@ -1346,7 +1384,10 @@ fn process_request(
             // Resolved against the canonical working directory, and stored
             // resolved: what the session shows and audits is what is
             // enforced.
-            creation.cwd = xshell_execution::validate_working_directory(&creation.cwd)?;
+            creation.cwd = xshell_execution::validate_working_directory_through(
+                execution.files().as_ref(),
+                &creation.cwd,
+            )?;
             creation.shell = execution.resolve_shell(&creation.shell, &creation.cwd)?;
             execution.check_model_binding(&creation.model)?;
             let skills = execution.resolve_skills(&creation)?;
@@ -1411,7 +1452,10 @@ fn process_request(
                 execution.check_model_binding(&model)?;
             }
             if ptys.has_session(&session_id) {
-                let cwd = xshell_execution::validate_working_directory(&cwd)?;
+                let cwd = xshell_execution::validate_working_directory_through(
+                    execution.files().as_ref(),
+                    &cwd,
+                )?;
                 let snapshot = registry.lock_recover().snapshot(&session_id)?;
                 if snapshot.descriptor.model == model
                     && snapshot.descriptor.cwd == cwd
@@ -1522,7 +1566,7 @@ fn process_request(
                 .descriptor
                 .cwd;
             Ok(ServerResponse::ViewSource {
-                resource: load_view_resource_bounded(path, cwd)?,
+                resource: load_view_resource_bounded(execution.files(), path, cwd)?,
             })
         }
         ClientRequest::UploadImage {
@@ -1568,7 +1612,7 @@ on its model profile to attach images"
 on its model profile to attach images"
                 );
             }
-            let file = load_image_file_bounded(path, descriptor.cwd)?;
+            let file = load_image_file_bounded(execution.files(), path, descriptor.cwd)?;
             let label = file.path.file_name().map_or_else(
                 || file.path.display().to_string(),
                 |name| name.to_string_lossy().into_owned(),
@@ -1585,7 +1629,7 @@ on its model profile to attach images"
                 .descriptor
                 .cwd;
             Ok(ServerResponse::ViewImage {
-                resource: load_image_file_bounded(path, cwd)?.into(),
+                resource: load_image_file_bounded(execution.files(), path, cwd)?.into(),
             })
         }
         ClientRequest::PtyStart {
@@ -1690,12 +1734,20 @@ fn complete_shell_bounded(
         .context("shell completion timed out")?
 }
 
-fn load_view_resource_bounded(path: PathBuf, cwd: PathBuf) -> Result<crate::ViewResource> {
+fn load_view_resource_bounded(
+    files: Arc<dyn xshell_execution::FileOpener>,
+    path: PathBuf,
+    cwd: PathBuf,
+) -> Result<crate::ViewResource> {
     let (sender, receiver) = mpsc::sync_channel(1);
     thread::Builder::new()
         .name("xshelld-view-source".into())
         .spawn(move || {
-            let _ = sender.send(load_view_resource(&path, &cwd));
+            let _ = sender.send(crate::load_view_resource_through(
+                files.as_ref(),
+                &path,
+                &cwd,
+            ));
         })
         .context("cannot start view-source worker")?;
     receiver
@@ -1704,12 +1756,16 @@ fn load_view_resource_bounded(path: PathBuf, cwd: PathBuf) -> Result<crate::View
 }
 
 /// Read an image file under the same deadline as a view resource.
-fn load_image_file_bounded(path: PathBuf, cwd: PathBuf) -> Result<crate::ImageFile> {
+fn load_image_file_bounded(
+    files: Arc<dyn xshell_execution::FileOpener>,
+    path: PathBuf,
+    cwd: PathBuf,
+) -> Result<crate::ImageFile> {
     let (sender, receiver) = mpsc::sync_channel(1);
     thread::Builder::new()
         .name("xshelld-view-image".into())
         .spawn(move || {
-            let _ = sender.send(crate::load_image_file(&path, &cwd));
+            let _ = sender.send(crate::load_image_file_through(files.as_ref(), &path, &cwd));
         })
         .context("cannot start image worker")?;
     receiver

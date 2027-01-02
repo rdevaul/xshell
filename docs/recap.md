@@ -58,7 +58,7 @@ removed. If the model calls a tool instead of answering, it is asked once
 more with no tools. A recap that fails is tried again only after another
 wait.
 
-The recap travels on `SessionDescriptor.recap` (session protocol 45). An
+The recap travels on `SessionDescriptor.recap` (session protocol 46). An
 older client ignores it; an older daemon sends none. The chat follows its
 own session's recap over a short second connection to the local daemon
 every few seconds, and only for a session on this machine.

@@ -82,6 +82,6 @@ run local models, which do better at high.
 
 ## Protocol
 
-The level travels on `ModelBinding.think`, added in session protocol 48. A
+The level travels on `ModelBinding.think`, added in session protocol 49. A
 client does not send a binding that sets it to an older daemon, which would
 ignore it.

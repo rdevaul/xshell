@@ -265,7 +265,7 @@ run, and a run's subagents run at the same time:
   `auto_continued`, `history_compacted` and `credential_refreshed` records
   carry an `agent` field (audit format 18, audit protocol 19). The explorer
   places each record by the child it names. `max_parallel_subagents` is
-  session protocol 46; an older daemon ignores it and runs children one at a
+  session protocol 48; an older daemon ignores it and runs children one at a
   time.
 
 ### Subagent models

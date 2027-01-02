@@ -72,7 +72,7 @@ when:
   only appended, so an append-only history with signed reasoning stays valid.
   An adapter whose provider requires the assistant to speak next after a tool
   result would return false;
-- the session host is older than session protocol 46, which added steering;
+- the session host is older than session protocol 47, which added steering;
 - the client did not start the turn (a turn reattached to from another
   xshell): steering takes the turn's approval key, as approving a call does;
 - the turn ended before the message arrived. Such a message is sent as the
@@ -119,6 +119,6 @@ find the draft again on return.
   runs and lets go of it while an approval prompt reads a line.
 - With xshelld, `follow_daemon_turn` feeds the keys it already reads to the
   input line, and sends a message with `ClientRequest::Steer { session_id,
-  turn_id, message, approval_key }` (protocol 46). The daemon holds it on the
+  turn_id, message, approval_key }` (protocol 47). The daemon holds it on the
   active turn until the engine takes it; it refuses one for a turn that is not
   active, a wrong key, or a model that does not take steering.
