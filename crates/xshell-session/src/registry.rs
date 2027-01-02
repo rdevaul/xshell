@@ -353,6 +353,7 @@ close one to create another",
             tools: creation.tools,
             shell: creation.shell,
             skills,
+            recap: None,
         };
         // A new session's store is empty, so history from the client may not
         // reference any image yet.
@@ -487,10 +488,13 @@ close one to create another",
         operation_id: &str,
         route: &str,
     ) -> Result<()> {
+        // Work starting is activity: the session is not idle (docs/recap.md).
+        let now = timestamp_ms()?;
         let record = self
             .sessions
-            .get(session_id)
+            .get_mut(session_id)
             .with_context(|| format!("unknown session {session_id:?}"))?;
+        record.snapshot.descriptor.last_active_at_unix_ms = now;
         if record.snapshot.descriptor.persistence != PersistenceMode::Durable {
             return Ok(());
         }
@@ -593,6 +597,37 @@ close one to create another",
                 .expect("checked above");
             record.snapshot.descriptor.name = name;
             Ok(descriptor_with_status(record))
+        })
+    }
+
+    /// Every session, for the recap worker to judge: its id, model,
+    /// history, last activity and last recap.
+    pub fn recap_candidates(&self) -> Vec<crate::recap::Candidate> {
+        self.sessions
+            .iter()
+            .map(|(id, record)| crate::recap::Candidate {
+                session_id: id.clone(),
+                model: record.snapshot.descriptor.model.clone(),
+                history: record.snapshot.history.clone(),
+                last_active_ms: record.snapshot.descriptor.last_active_at_unix_ms,
+                recap: record.snapshot.descriptor.recap.clone(),
+                descriptor: record.snapshot.descriptor.clone(),
+            })
+            .collect()
+    }
+
+    /// Keep `recap` with the session. Not activity: the idle time stands.
+    pub fn set_recap(&mut self, session_id: &str, recap: crate::SessionRecap) -> Result<()> {
+        if !self.sessions.contains_key(session_id) {
+            bail!("unknown session {session_id:?}");
+        }
+        self.commit(session_id, |registry| {
+            let record = registry
+                .sessions
+                .get_mut(session_id)
+                .expect("checked above");
+            record.snapshot.descriptor.recap = Some(recap);
+            Ok(())
         })
     }
 
@@ -991,6 +1026,7 @@ mod tests {
             max_images: None,
             anthropic: Default::default(),
             openai: Default::default(),
+            think: None,
             subagents: None,
         }
     }

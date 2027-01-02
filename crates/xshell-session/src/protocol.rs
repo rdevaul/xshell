@@ -78,6 +78,19 @@ pub enum ClientRequest {
         session_id: String,
         turn_id: String,
     },
+    /// Hand `message` to the running turn: the engine adds it as a user
+    /// message before its next step (docs/steering.md). Takes the turn's
+    /// approval key, like approving a call: only the client that submitted
+    /// the turn may steer it. Refused when the turn is not active or its
+    /// model does not take messages mid-turn; the client then queues the
+    /// message for the next turn.
+    Steer {
+        session_id: String,
+        turn_id: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_key: Option<String>,
+    },
     /// Where a turn is: the session running it, and its durable record once
     /// it has finished. Served to local clients only.
     LocateTurn {
@@ -195,6 +208,7 @@ impl ClientRequest {
             | Self::Events { session_id, .. }
             | Self::Approve { session_id, .. }
             | Self::Cancel { session_id, .. }
+            | Self::Steer { session_id, .. }
             | Self::CompleteShell { session_id, .. }
             | Self::ViewSource { session_id, .. }
             | Self::PtyStart { session_id, .. }
@@ -272,6 +286,7 @@ impl ClientRequest {
             | Self::SkillVerify { .. }
             | Self::SkillRemove { .. } => crate::SKILLS_PROTOCOL_VERSION,
             Self::Rename { .. } => crate::RENAME_PROTOCOL_VERSION,
+            Self::Steer { .. } => crate::STEER_PROTOCOL_VERSION,
             // An older daemon rejects a policy with a list it does not
             // know, which is the right answer but not a clear one.
             Self::Submit {
@@ -341,6 +356,9 @@ pub enum ServerResponse {
     },
     ApprovalAccepted,
     CancellationAccepted,
+    /// The message was handed to the running turn. The turn reports it with
+    /// `ExecutionEvent::Steered` once the engine has taken it.
+    SteeringAccepted,
     TurnLocated {
         location: crate::TurnLocation,
     },
@@ -412,6 +430,7 @@ mod tests {
             max_images: None,
             anthropic: Default::default(),
             openai: Default::default(),
+            think: None,
             subagents,
         };
         let update = |subagents| ClientRequest::Update {
@@ -466,6 +485,34 @@ mod tests {
             with_openai(delegating).since_protocol(),
             crate::OPENAI_SETTINGS_PROTOCOL_VERSION
         );
+        // So does a binding with a think level, which an older daemon
+        // would ignore; the newest field sets the version.
+        let mut thinking = model(None);
+        thinking.think = Some(xshell_core::ThinkLevel::Off);
+        assert_eq!(
+            with_openai(thinking.clone()).since_protocol(),
+            crate::THINK_PROTOCOL_VERSION
+        );
+        assert!(
+            crate::client::check_request_protocol(
+                with_openai(thinking.clone()).since_protocol(),
+                crate::THINK_PROTOCOL_VERSION - 1,
+                "old-host"
+            )
+            .is_err()
+        );
+        thinking.openai.api = Some("responses".into());
+        assert_eq!(
+            create(Some(Box::new(crate::SubagentBindings {
+                default: Some(thinking),
+                inherit: None,
+            })))
+            .since_protocol(),
+            crate::THINK_PROTOCOL_VERSION
+        );
+        // Unset, it is not sent at all.
+        let json = serde_json::to_value(model(None)).unwrap();
+        assert!(json.get("think").is_none(), "{json}");
         // The minimum has since passed this version (F27 raised it to 40),
         // so every peer now reads the field and the gate no longer refuses
         // anything.

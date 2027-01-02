@@ -18,20 +18,24 @@ const CONTROL_COMMANDS: &[&str] = &[
     "//history",
     "//limits",
     "//model",
+    "//models",
     "//name",
     "//new",
     "//quit",
     "//resume",
+    "//session",
     "//sessions",
     "//status",
     "//stop",
     "//switch",
+    "//think",
+    "//thinking",
     "//tools",
     "//view",
 ];
 
 /// Sub-commands recognised after `//model`.
-const MODEL_SUBCOMMANDS: &[&str] = &["list", "show", "use"];
+const MODEL_SUBCOMMANDS: &[&str] = &["add", "list", "show", "use"];
 const VIEWERS: &[&str] = &["markdown", "rst"];
 const VIEW_OPTIONS: &[&str] = &["--paginate", "--no-paginate"];
 
@@ -74,7 +78,6 @@ impl XshellHelper {
         });
     }
 
-    #[allow(dead_code)]
     pub fn set_model_profiles(&mut self, profiles: Vec<String>) {
         self.model_profiles = profiles;
     }
@@ -145,7 +148,34 @@ impl Helper for XshellHelper {}
 impl Hinter for XshellHelper {
     type Hint = String;
 }
-impl Highlighter for XshellHelper {}
+impl Highlighter for XshellHelper {
+    fn highlight<'l>(&self, line: &'l str, pos: usize) -> std::borrow::Cow<'l, str> {
+        crate::resize::typed(line, pos);
+        crate::chat::highlight_input(line)
+            .map_or(std::borrow::Cow::Borrowed(line), std::borrow::Cow::Owned)
+    }
+
+    /// Redraw on every change while the chat frame is drawn, so a leading
+    /// `$` turns gold as it is typed.
+    fn highlight_char(&self, line: &str, pos: usize, kind: rustyline::highlight::CmdKind) -> bool {
+        let _ = (line, pos, kind);
+        crate::chat::active()
+    }
+
+    fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
+        &'s self,
+        prompt: &'p str,
+        default: bool,
+    ) -> std::borrow::Cow<'b, str> {
+        let _ = default;
+        let lead = crate::resize::prompted(prompt);
+        match crate::chat::highlight_prompt(prompt) {
+            Some(painted) => std::borrow::Cow::Owned(lead + &painted),
+            None if lead.is_empty() => std::borrow::Cow::Borrowed(prompt),
+            None => std::borrow::Cow::Owned(lead + prompt),
+        }
+    }
+}
 impl Validator for XshellHelper {}
 
 impl Completer for XshellHelper {
@@ -172,6 +202,14 @@ impl Completer for XshellHelper {
             // Model profile completion: "//model <prefix>" or "//model use <prefix>"
             if let Some(result) = complete_model(line, pos, &self.model_profiles) {
                 return Ok(result);
+            }
+
+            let mut levels = vec![crate::model::DEFAULT_THINK.to_owned()];
+            levels.extend(xshell_core::ThinkLevel::ALL.map(|level| level.as_str().to_owned()));
+            for command in ["//think", "//thinking"] {
+                if let Some(result) = complete_single_argument(line, pos, command, &levels) {
+                    return Ok(result);
+                }
             }
 
             if let Some(result) =
@@ -391,19 +429,20 @@ fn value_candidates(prefix: &str, values: &[String], replacement_prefix: &str) -
         .collect()
 }
 
-/// Attempt model-profile completion for lines that begin with `//model`.
-/// Returns `Some((start, candidates))` when the line matches the pattern,
+/// Attempt model-profile completion for lines that begin with `//model`
+/// (or `//models`, the same command). Returns `Some((start, candidates))` when the line matches the pattern,
 /// otherwise `None` so the caller can fall through to generic control
 /// command completion.
 fn complete_model(line: &str, pos: usize, profiles: &[String]) -> Option<(usize, Vec<Pair>)> {
     let prefix = &line[..pos];
-    const COMMAND: &str = "//model";
-    let rest = prefix.strip_prefix(COMMAND)?;
+    let rest = prefix
+        .strip_prefix("//models")
+        .or_else(|| prefix.strip_prefix("//model"))?;
 
     // With no separator yet, preserve the command and insert one as part of
     // every replacement. This makes `//model<Tab>` produce a valid command.
     if rest.is_empty() {
-        return Some((COMMAND.len(), model_root_candidates("", profiles, " ")));
+        return Some((pos, model_root_candidates("", profiles, " ")));
     }
     if !rest.chars().next().is_some_and(char::is_whitespace) {
         return None;
@@ -418,7 +457,7 @@ fn complete_model(line: &str, pos: usize, profiles: &[String]) -> Option<(usize,
 
     let Some(first_separator) = arguments.find(char::is_whitespace) else {
         return match arguments {
-            "list" | "show" => Some((pos, Vec::new())),
+            "add" | "list" | "show" => Some((pos, Vec::new())),
             "use" => Some((pos, profile_candidates("", profiles, " "))),
             partial => Some((
                 arguments_start,
@@ -482,6 +521,56 @@ fn profile_candidates(prefix: &str, profiles: &[String], replacement_prefix: &st
             replacement: format!("{replacement_prefix}{profile}"),
         })
         .collect()
+}
+
+/// Set when Ctrl-D is pressed with text on the line.
+static QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether Ctrl-D asked to leave; clears the request.
+pub(crate) fn take_quit() -> bool {
+    QUIT.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Ctrl-D: on an empty line the editor ends input as always; with text on
+/// the line it would delete a character, so instead it asks to leave.
+struct QuitKey;
+
+impl rustyline::ConditionalEventHandler for QuitKey {
+    fn handle(
+        &self,
+        _event: &rustyline::Event,
+        _count: rustyline::RepeatCount,
+        _positive: bool,
+        context: &rustyline::EventContext,
+    ) -> Option<rustyline::Cmd> {
+        if context.line().is_empty() {
+            return None;
+        }
+        QUIT.store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(rustyline::Cmd::Interrupt)
+    }
+}
+
+pub(crate) fn bind_quit_key(
+    editor: &mut rustyline::Editor<XshellHelper, rustyline::history::DefaultHistory>,
+) {
+    editor.bind_sequence(
+        rustyline::KeyEvent::ctrl('D'),
+        rustyline::EventHandler::Conditional(Box::new(QuitKey)),
+    );
+    // A new paragraph in the message: Shift+Enter in a terminal that sends
+    // it as Esc then Enter (Ghostty: `keybind = shift+enter=text:\x1b\r`),
+    // or Alt/Option+Enter. Enter alone sends.
+    for key in [
+        rustyline::KeyEvent(rustyline::KeyCode::Enter, rustyline::Modifiers::ALT),
+        rustyline::KeyEvent::alt('\r'),
+        rustyline::KeyEvent::alt('\n'),
+    ] {
+        editor.bind_sequence(
+            key,
+            rustyline::EventHandler::Simple(rustyline::Cmd::Newline),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -617,6 +706,25 @@ mod tests {
         assert!(displays.contains(&"local-qwen"));
         assert!(displays.contains(&"openrouter-free"));
         assert!(displays.contains(&"openai"));
+        // //models takes the same arguments.
+        let (start, matches) = helper.complete("//models lo", 11, &context).unwrap();
+        assert_eq!((start, matches[0].display.as_str()), (9, "local-qwen"));
+    }
+
+    #[test]
+    fn completes_think_levels() {
+        let helper = helper_with_profiles();
+        let history = DefaultHistory::new();
+        let context = Context::new(&history);
+        let (_, matches) = helper.complete("//thi", 5, &context).unwrap();
+        let names: Vec<_> = matches.iter().map(|p| p.replacement.as_str()).collect();
+        assert_eq!(names, vec!["//think", "//thinking"]);
+        let (_, matches) = helper.complete("//thinking h", 12, &context).unwrap();
+        let names: Vec<_> = matches.iter().map(|p| p.replacement.as_str()).collect();
+        assert_eq!(names, vec!["high"]);
+        let (_, matches) = helper.complete("//think h", 9, &context).unwrap();
+        let names: Vec<_> = matches.iter().map(|p| p.replacement.as_str()).collect();
+        assert_eq!(names, vec!["high"]);
     }
 
     #[test]

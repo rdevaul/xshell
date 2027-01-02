@@ -771,6 +771,24 @@ impl SessionClient {
         }
     }
 
+    /// Hand `message` to the running turn `turn_id` (docs/steering.md). Sends
+    /// the turn's approval key, which only the client that submitted it
+    /// holds. Fails, and nothing reaches the turn, when the daemon is too
+    /// old, the turn has ended, or its model does not take messages mid-turn.
+    pub fn steer(&mut self, session_id: String, turn_id: String, message: String) -> Result<()> {
+        let approval_key = self.approval_key(&turn_id).map(str::to_owned);
+        self.send(&ClientRequest::Steer {
+            session_id,
+            turn_id,
+            message,
+            approval_key,
+        })?;
+        match self.receive()? {
+            ServerResponse::SteeringAccepted => Ok(()),
+            response => response_error("steering", response),
+        }
+    }
+
     pub fn cancel(&mut self, session_id: String, turn_id: String) -> Result<()> {
         self.send(&ClientRequest::Cancel {
             session_id,
@@ -1020,7 +1038,7 @@ fn check_label(what: &str, value: &str) -> Result<()> {
 /// Refuse a request that needs session protocol `needed` when the daemon
 /// agreed to `agreed`. Sending it would get an error at best; at worst an
 /// older daemon would read the part it knows and ignore the rest.
-fn check_request_protocol(needed: u32, agreed: u32, host_alias: &str) -> Result<()> {
+pub(crate) fn check_request_protocol(needed: u32, agreed: u32, host_alias: &str) -> Result<()> {
     if needed > agreed {
         bail!(
             "this needs session protocol {needed}, but xshelld on {host_alias} speaks {agreed}; \
@@ -1421,6 +1439,20 @@ mod tests {
         assert_eq!(rename.since_protocol(), crate::RENAME_PROTOCOL_VERSION);
         assert!(check_request_protocol(rename.since_protocol(), 43, "old-host").is_err());
         assert!(check_request_protocol(rename.since_protocol(), 44, "new-host").is_ok());
+        // Steering too: an older daemon gets no such request, and the
+        // client queues the message instead.
+        let steer = ClientRequest::Steer {
+            session_id: "s".into(),
+            turn_id: "t".into(),
+            message: "m".into(),
+            approval_key: None,
+        };
+        assert_eq!(steer.since_protocol(), crate::STEER_PROTOCOL_VERSION);
+        assert!(check_request_protocol(steer.since_protocol(), 46, "old-host").is_err());
+        assert!(
+            check_request_protocol(steer.since_protocol(), crate::STEER_PROTOCOL_VERSION, "new")
+                .is_ok()
+        );
         // A policy with an `always_ask` list is sent only to a daemon that
         // knows the list; one without goes to any.
         let submit = |policy: xshell_execution::PolicyConfig| ClientRequest::Submit {

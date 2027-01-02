@@ -83,6 +83,13 @@ pub struct TurnLimits {
     /// and the turn's wall time still ends it.
     #[serde(default = "default_provider_retries")]
     pub provider_retries: usize,
+    /// How many `delegate_task` subagents from one response may run at the
+    /// same time. The `delegate_task` calls of a response that come one
+    /// after another start together, up to this many at once; 1 runs them
+    /// one after another. Every subagent draws from this one budget either
+    /// way.
+    #[serde(default = "default_max_parallel_subagents")]
+    pub max_parallel_subagents: usize,
 }
 
 /// The default for [`TurnLimits::provider_retries`]: with the waits below,
@@ -91,6 +98,13 @@ pub const DEFAULT_PROVIDER_RETRIES: usize = 6;
 
 fn default_provider_retries() -> usize {
     DEFAULT_PROVIDER_RETRIES
+}
+
+/// The default for [`TurnLimits::max_parallel_subagents`].
+pub const DEFAULT_MAX_PARALLEL_SUBAGENTS: usize = 4;
+
+fn default_max_parallel_subagents() -> usize {
+    DEFAULT_MAX_PARALLEL_SUBAGENTS
 }
 
 /// The wait before retry number `retry` (from zero) of a provider request:
@@ -117,6 +131,7 @@ impl Default for TurnLimits {
             tool_output_bytes: 8 * MIB,
             tokens: None,
             provider_retries: DEFAULT_PROVIDER_RETRIES,
+            max_parallel_subagents: DEFAULT_MAX_PARALLEL_SUBAGENTS,
         }
     }
 }
@@ -137,6 +152,7 @@ impl TurnLimits {
             tokens: None,
             // About an hour and a half of outage, for unattended runs.
             provider_retries: 24,
+            max_parallel_subagents: DEFAULT_MAX_PARALLEL_SUBAGENTS,
         }
     }
 
@@ -169,6 +185,9 @@ impl TurnLimits {
                 (tokens, ceiling) => tokens.or(ceiling),
             },
             provider_retries: self.provider_retries.min(ceiling.provider_retries),
+            max_parallel_subagents: self
+                .max_parallel_subagents
+                .min(ceiling.max_parallel_subagents),
         };
         (clamped, clamped != self)
     }
@@ -182,6 +201,7 @@ impl TurnLimits {
             ("tool_calls", self.tool_calls),
             ("tool_calls_per_response", self.tool_calls_per_response),
             ("tool_output_bytes", self.tool_output_bytes),
+            ("max_parallel_subagents", self.max_parallel_subagents),
         ] {
             if value == 0 {
                 bail!("{name} must be at least 1");
@@ -213,7 +233,7 @@ impl TurnLimits {
         format!(
             "{} provider requests, {} tool calls ({} per response), {} wall time, \
 {} shell timeout, {} automatic continuations, {} of tool output, {tokens}, \
-{} provider retries",
+{} provider retries, {} subagents at once",
             self.provider_requests,
             self.tool_calls,
             self.tool_calls_per_response,
@@ -222,6 +242,7 @@ impl TurnLimits {
             self.auto_continues,
             format_bytes(self.tool_output_bytes),
             self.provider_retries,
+            self.max_parallel_subagents,
         )
     }
 }
@@ -260,6 +281,8 @@ pub struct LimitSettings {
     pub tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_retries: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_parallel_subagents: Option<usize>,
 }
 
 impl LimitSettings {
@@ -278,6 +301,9 @@ impl LimitSettings {
             tool_output_bytes: self.tool_output_bytes.unwrap_or(base.tool_output_bytes),
             tokens: self.tokens.or(base.tokens),
             provider_retries: self.provider_retries.unwrap_or(base.provider_retries),
+            max_parallel_subagents: self
+                .max_parallel_subagents
+                .unwrap_or(base.max_parallel_subagents),
         };
         limits.validate()?;
         Ok(limits)
@@ -1036,7 +1062,7 @@ mod tests {
         assert!(
             TurnLimits::default()
                 .summary()
-                .ends_with(", 6 provider retries")
+                .contains(", 6 provider retries")
         );
         // Limits written before the field existed get the default.
         let mut json = serde_json::to_value(TurnLimits::relaxed()).unwrap();
@@ -1050,6 +1076,32 @@ mod tests {
         assert_eq!(limits.provider_retries, 0);
         let (clamped, lowered) = TurnLimits::relaxed().clamp_to(limits);
         assert_eq!((clamped.provider_retries, lowered), (0, true));
+    }
+
+    #[test]
+    fn parallel_subagents_have_a_default_a_minimum_and_a_ceiling() {
+        assert_eq!(TurnLimits::default().max_parallel_subagents, 4);
+        assert!(
+            TurnLimits::default()
+                .summary()
+                .ends_with(", 4 subagents at once")
+        );
+        // Limits written before the field existed get the default.
+        let mut json = serde_json::to_value(TurnLimits::default()).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .remove("max_parallel_subagents");
+        let old: TurnLimits = serde_json::from_value(json).unwrap();
+        assert_eq!(old.max_parallel_subagents, DEFAULT_MAX_PARALLEL_SUBAGENTS);
+
+        // One runs them one after another; zero would run none.
+        let one: LimitSettings = serde_json::from_str(r#"{"max_parallel_subagents": 1}"#).unwrap();
+        let limits = one.apply_to(TurnLimits::default()).unwrap();
+        assert_eq!(limits.max_parallel_subagents, 1);
+        let zero: LimitSettings = serde_json::from_str(r#"{"max_parallel_subagents": 0}"#).unwrap();
+        assert!(zero.apply_to(TurnLimits::default()).is_err());
+        let (clamped, lowered) = TurnLimits::default().clamp_to(limits);
+        assert_eq!((clamped.max_parallel_subagents, lowered), (1, true));
     }
 
     #[test]

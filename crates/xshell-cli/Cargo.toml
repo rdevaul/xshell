@@ -16,6 +16,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 clap.workspace = true
 libc.workspace = true
+reqwest.workspace = true
 rustyline = "19.0"
 serde.workspace = true
 serde_json.workspace = true
@@ -23,6 +24,7 @@ shell-words = "1.1"
 tempfile = "3.21"
 toml = "1.1"
 tokio.workspace = true
+unicode-width = "0.2"
 xshell-adapters = { path = "../xshell-adapters" }
 xshell-audit = { path = "../xshell-audit" }
 xshell-core = { path = "../xshell-core" }

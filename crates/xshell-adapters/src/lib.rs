@@ -85,7 +85,7 @@ loopback address",
 
 /// Whether `base_url` is OpenAI's own API, as opposed to another server
 /// that speaks the same protocol.
-pub(crate) fn is_openai_host(base_url: &str) -> bool {
+pub fn is_openai_host(base_url: &str) -> bool {
     reqwest::Url::parse(base_url)
         .ok()
         .and_then(|url| {
@@ -207,6 +207,24 @@ pub trait AgentAdapter: Send {
     /// shrinking the history and retrying.
     fn append_only_history(&self) -> bool {
         false
+    }
+
+    /// Whether a user message may be added in the middle of a turn: after a
+    /// response's tool results, or after an answer, before the next request
+    /// (docs/steering.md). xshell then hands a message the person sends
+    /// while the turn runs to the model at its next step; without it, the
+    /// message waits for the next turn.
+    ///
+    /// True for every built-in provider. Each request carries the whole
+    /// history (none keeps state on the server), a user message after tool
+    /// results is a valid request for each of them (Anthropic's adapter
+    /// merges it into the message holding the results, after them, as its
+    /// API requires), and the message is only appended, so an append-only
+    /// history with signed reasoning stays valid. An adapter whose provider
+    /// requires the next message after a tool result to be the assistant's
+    /// returns false.
+    fn supports_steering(&self) -> bool {
+        true
     }
 
     /// The credential refreshes since the last call: each time this

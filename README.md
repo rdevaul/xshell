@@ -114,12 +114,52 @@ and its [review record](docs/futureshell-fs0-review.md).
 
 ## Build and run
 
-xshell targets macOS and Linux and requires Rust 1.95 or newer. With Ollama
-serving `qwen3:8b` on its default local endpoint:
+xshell targets macOS and Linux and requires Rust 1.95 or newer.
+
+### Before the first build: install Rust
+
+Skip this if `cargo --version` already prints 1.95 or newer.
+
+On macOS, install Apple's command-line tools (the compiler and linker), then
+Rust:
+
+```sh
+xcode-select --install
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+On Ubuntu or Debian:
+
+```sh
+sudo apt update && sudo apt install -y build-essential curl git
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+Accept the default install, then open a new terminal so `cargo` is on your
+`PATH`. The repository's `rust-toolchain.toml` picks the right toolchain on the
+first build.
+
+### Install
 
 ```sh
 git clone https://github.com/rdevaul/xshell.git
 cd xshell
+./scripts/install.sh
+```
+
+The script builds xshell and its session service, installs them to
+`~/.cargo/bin/xshell` and `~/.cargo/bin/xshelld`, and ends with
+a line confirming the install. If `~/.cargo/bin` is not on your `PATH` yet, it
+prints the line to add to your shell's start-up file.
+
+Then run `xshell`. The first time, it opens a welcome screen that finds your
+model server and saves a profile for you, then asks two questions (auto
+mode, sessions) and starts `xshelld` if you want sessions (see
+[the welcome screen](docs/welcome-screen.md)); `xshell setup` opens it again
+later. How xshell looks is set out in the
+[design guidelines](docs/design-guidelines.md). To run from the checkout without installing:
+
+```sh
 cargo run -p xshell-cli
 ```
 
@@ -152,7 +192,13 @@ cargo run -p xshell-cli -- --approval auto # unattended; trusted workspaces only
 
 ## Models and providers
 
-Copy the example configuration and edit the named profiles:
+The welcome screen is the quickest way to add a model: type the server's
+address (`localhost`, a LAN or Tailscale address, or a URL), choose the model,
+and press ⏎. It reads the model's context window, reply limit and capabilities
+from the server and saves a profile with comments saying where each value came
+from ([model discovery](docs/model-discovery.md)).
+
+To write profiles by hand, copy the example configuration and edit them:
 
 ```sh
 mkdir -p ~/.config/xshell
@@ -247,8 +293,10 @@ api_key_ttl = "5m"                            # the default
   name the profile, and `xshelld` runs the command its own configuration gives
   that profile, for that profile's provider and `base_url` only.
 
-Within xshell, `//model list` shows configured profiles and `//model NAME`
-switches the active session to a fresh conversation. Clearing history on a
+Within xshell, `//model` (also `//models`) lists the configured profiles to
+choose from, with *+ add a model* above them, and `//model NAME` switches the
+active session to a fresh conversation. Both work while a turn runs, for the
+next one. Clearing history on a
 model switch prevents context supplied to one provider from silently crossing
 into another. In daemon-backed sessions, the credential variable is resolved
 in the `xshelld` environment on the machine doing the work, and that daemon

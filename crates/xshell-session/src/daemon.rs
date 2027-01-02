@@ -129,6 +129,9 @@ struct ConfigFile {
     /// The model profiles, read only for the credential routes they declare.
     #[serde(default)]
     models: std::collections::BTreeMap<String, ConfiguredModel>,
+    /// The recap settings; the rest of `[agent]` is the client's.
+    #[serde(default)]
+    agent: crate::recap::RecapConfig,
 }
 
 /// The session daemon, configured by its command line and configuration file
@@ -216,9 +219,12 @@ fn run(
         session_fabric: config,
         audit: audit_config,
         models,
+        agent: recap_config,
     } = load_config(config_path.as_deref())?;
+    let recap_settings = recap_config.settings()?;
     let credential_routes = CredentialRoutes::from_profiles(&models)
         .context("invalid model profile in the session host's configuration")?;
+    let recap_routes = credential_routes.clone();
     // Service management must stay usable on a host whose state directory does
     // not exist yet — installing the service is what creates it — so this runs
     // before the directory is required, with a best-effort socket path used
@@ -344,6 +350,29 @@ fn run(
         },
     );
     let ptys = PtyCoordinator::with_registry(Arc::clone(&registry));
+    {
+        // A session with a turn or a program running is not idle.
+        let execution = execution.clone();
+        let ptys = ptys.clone();
+        let progress = execution.clone();
+        let tools = execution.clone();
+        crate::recap::start(
+            Arc::clone(&registry),
+            recap_routes,
+            models.clone(),
+            recap_settings.clone(),
+            crate::recap::Probes {
+                busy: Box::new(move |session_id| {
+                    !matches!(
+                        session_activity(&execution, &ptys, session_id),
+                        SessionActivity::Idle
+                    )
+                }),
+                progress: Box::new(move |session_id| progress.turn_progress(session_id)),
+                tools: Box::new(move |descriptor| tools.session_tool_definitions(descriptor)),
+            },
+        );
+    }
 
     // Orphaned descendants are re-parented to the daemon, so a child that
     // double-forks is still recognised as one (F27). The daemon then owes
@@ -1527,6 +1556,16 @@ fn process_request(
             require_current(attached_session, &session_id)?;
             execution.cancel(&session_id, &turn_id)?;
             Ok(ServerResponse::CancellationAccepted)
+        }
+        ClientRequest::Steer {
+            session_id,
+            turn_id,
+            message,
+            approval_key,
+        } => {
+            require_current(attached_session, &session_id)?;
+            execution.steer(&session_id, &turn_id, message, approval_key.as_deref())?;
+            Ok(ServerResponse::SteeringAccepted)
         }
         ClientRequest::LocateTurn { turn_id } => {
             let location = execution.locate_turn(&turn_id)?;

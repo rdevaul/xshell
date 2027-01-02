@@ -2,8 +2,10 @@
 
 Status: steps 1–3 **implemented** — per-agent toolsets and scoped tool-call
 identities (#83), the shared whole-turn budget (#84), and the blocking
-`delegate_task` tool (#86). Step 4, child sessions, is design only and waits
-on protocol version negotiation and the M2 authorization contract.
+`delegate_task` tool (#86) — and [parallel subagents](#parallel-subagents):
+the `delegate_task` calls of one response run at the same time. Step 4, child
+sessions, is design only and waits on protocol version negotiation and the M2
+authorization contract.
 
 This document assesses what the xshell harness needs in order to create and
 manage subagents — agents started by another agent to do a bounded piece of
@@ -74,7 +76,11 @@ Non-goals for this plan:
    made that 64 × 64. *Addressed by step 2.*
 6. **Sequential tool execution.** Parallel children need concurrent dispatch
    of calls within one response and an approval queue in the CLI that names
-   the requesting agent. *Open.*
+   the requesting agent. *Addressed* for `delegate_task`: consecutive
+   delegations in one response run together, and their prompts are put one at
+   a time, each naming its subagent (see
+   [Parallel subagents](#parallel-subagents)). Other tools still run one after
+   another.
 7. **Recovery is per session.** If the daemon dies mid-turn, the in-flight
    marker names only the parent operation; recovery text must say a child
    was running and what it was allowed to do. *Open:* a subagent runs inside
@@ -205,8 +211,62 @@ audit protocol 6); every record between them belongs to the child, and its
 tool-call ids carry the scope. The session protocol was version 14 at
 step 3.
 
-**Deferred.** Parallel children need concurrent dispatch within one
-response.
+**Parallel children.** Several delegations in one response run at the same
+time; see [Parallel subagents](#parallel-subagents).
+
+### Parallel subagents
+
+The `delegate_task` calls of one response that come one after another form a
+run, and a run's subagents run at the same time:
+
+- **Order.** Every call of the response is still evaluated in order: counted
+  against the budget, checked against the toolset and the policy, and decided.
+  An approved delegation in a run of two or more is then deferred, with a
+  placeholder holding its place in the history. When the run ends (at the next
+  other call, or at the end of the response), its subagents start together,
+  and their results replace the placeholders, so the history is the one
+  running them one after another would have left. Their `tool_result` events
+  follow, in call order, once the whole run is done. Other calls keep their
+  order and semantics; a delegation alone in its run runs as before.
+- **The cap.** At most `max_parallel_subagents` run at once (a turn limit,
+  default 4, in every limit profile and clamped by the daemon's
+  `max_limits`); the rest start as others finish. At 1, delegations run one
+  after another, exactly as before parallel subagents existed.
+- **Models.** A subagent with a model of its own from the session's subagent
+  models already has an adapter of its own. One that would reuse its parent's
+  adapter cannot share it with the others, so it gets another adapter for the
+  parent's model from `TurnPolicy::model_factory` (both execution paths build
+  it from the same configuration as the parent's). A subagent whose adapter
+  cannot be built runs after the others, alone, on the parent's adapter.
+- **Events.** Each subagent's events reach the parent observer as they happen,
+  wrapped in `Subagent { agent, .. }` and bracketed by its own
+  `SubagentStarted` and `SubagentFinished`; the brackets of a run interleave.
+- **Approvals.** Children put their prompts through the observer's
+  `SharedApprover`, which answers without borrowing the observer, so the
+  others' events keep flowing while a prompt waits. Prompts are serialised:
+  a child's `ApprovalRequested` is held until no other prompt is open, then
+  emitted, then put. A client therefore sees one prompt at a time, each under
+  its child's scoped call id. An observer without a `SharedApprover` gets its
+  delegations run one after another.
+- **Abort.** `q` at one child's prompt aborts that child, stops the others
+  (they end `cancelled`, and those not started yet never start), and aborts
+  the parent's turn, with the response's remaining calls skipped.
+- **Budget.** Every child draws from the root turn's one budget, whose
+  counters are shared atomically. When one exhausts it, each of the others
+  stops at its next provider request or tool call and reports
+  `budget_exhausted`; a request already in flight is not cut short.
+- **Cancellation.** The turn's cancellation reaches every running child. An
+  observer that cancels the turn while recording an event (the daemon does
+  when an audit record fails) stops the child that emitted it before it acts,
+  as in a sequential turn.
+- **Audit.** Records of different children interleave, so a record no longer
+  belongs to a child because it falls between that child's start and finish.
+  Tool records name their child by their scoped call id; `agent_response`,
+  `auto_continued`, `history_compacted` and `credential_refreshed` records
+  carry an `agent` field (audit format 18, audit protocol 19). The explorer
+  places each record by the child it names. `max_parallel_subagents` is
+  session protocol 48; an older daemon ignores it and runs children one at a
+  time.
 
 ### Subagent models
 
@@ -302,9 +362,11 @@ As implemented in step 3:
 - Both CLI paths, and the session redraw on switch (`backlog.rs`), tag
   subagent output with `[delegate-<n>]` and leave the subagent's streamed text
   to arrive as the tool result.
-- `AuditEvent` gained `SubagentStarted` and `SubagentFinished`. Turns run
-  sequentially, so every record between them belongs to the subagent, and
-  its tool-call ids also carry the scope.
+- `AuditEvent` gained `SubagentStarted` and `SubagentFinished`. At step 3
+  subagents ran one at a time, so every record between them belonged to the
+  subagent; its tool-call ids also carry the scope. Since subagents can run
+  at the same time, records are tagged by agent scope instead (see
+  [Parallel subagents](#parallel-subagents)).
 - Versions at step 3: session protocol 14, audit protocol 6, audit format 5.
 
 Protocol version-range negotiation, which the review asked for before step 4,

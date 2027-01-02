@@ -326,8 +326,13 @@ credentials), user input, cwd and model changes, model responses, model errors,
 tool calls, approval decisions, tool results, direct shell completion, and
 session closure. A `delegate_task` subagent's activity is recorded between
 `subagent_started` (its name, task, and tools) and `subagent_finished` (its
-outcome); turns run sequentially, so every record in between belongs to the
-subagent, and its tool-call ids carry its scope (`delegate-1/...`). View operations record the requested or resolved path,
+outcome). Subagents of one response can run at the same time, so their
+records interleave, and each record is tagged by the subagent's scope: its
+tool-call ids carry the scope (`delegate-1/...`), and its `agent_response`,
+`auto_continued`, `history_compacted` and `credential_refreshed` records name
+it in an `agent` field (format 18 on). In logs before format 18 subagents ran
+one at a time, and every record between a subagent's start and finish
+belongs to it. View operations record the requested or resolved path,
 content hash and size when acquisition succeeded, media type, selected viewer,
 and outcome; file contents are not duplicated into the audit log.
 

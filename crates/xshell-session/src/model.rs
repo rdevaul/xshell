@@ -70,7 +70,27 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 // stays: a client does not send such a policy to an older daemon, which
 // would reject it, and an older client is sent a decision made by the list
 // without its basis (see `EventBatch::for_protocol`).
-pub const SESSION_PROTOCOL_VERSION: u32 = 45;
+//
+// Version 46 adds `recap` on `SessionDescriptor`. The minimum stays: an
+// older client ignores the field, and an older daemon sends none.
+//
+// Version 47 adds `ClientRequest::Steer` and `ExecutionEvent::Steered`
+// (docs/steering.md). The minimum stays: a client does not send the request
+// to an older daemon, and queues the message for the next turn instead; an
+// older client is not sent the event.
+//
+// Version 48 adds `max_parallel_subagents` on `TurnLimits`. The minimum
+// stays: an older daemon ignores the limit and runs a response's subagents
+// one after another, which no limit forbids.
+//
+// Version 49 adds `think` on `ModelBinding` (docs/thinking.md). The minimum
+// stays: a client does not send a binding with a think level to an older
+// daemon, which would run the model at its default thinking.
+pub const SESSION_PROTOCOL_VERSION: u32 = 49;
+/// The session protocol that added [`ModelBinding::think`].
+pub const THINK_PROTOCOL_VERSION: u32 = 49;
+/// The protocol that added steering a running turn.
+pub const STEER_PROTOCOL_VERSION: u32 = 47;
 /// The protocol that added renaming a session.
 pub const RENAME_PROTOCOL_VERSION: u32 = 44;
 /// The protocol that added the `always_ask` list of an approval policy.
@@ -630,6 +650,10 @@ pub struct ModelBinding {
         skip_serializing_if = "xshell_core::OpenAiSettings::is_default"
     )]
     pub openai: xshell_core::OpenAiSettings,
+    /// How hard the model thinks, from the profile's `think` or `//think`.
+    /// Absent: nothing is sent for it, and the model's default applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub think: Option<xshell_core::ThinkLevel>,
     /// The models the session's `delegate_task` subagents run on. Absent,
     /// they run on this model. The daemon checks each binding's credential
     /// route as it does this one's, so a subagent's model is chosen by the
@@ -677,7 +701,8 @@ impl ModelBinding {
     /// its subagents' bindings included, or `None` when every protocol this
     /// build speaks carries all of it.
     pub fn since_protocol(&self) -> Option<u32> {
-        let own = (!self.openai.is_default()).then_some(OPENAI_SETTINGS_PROTOCOL_VERSION);
+        let openai = (!self.openai.is_default()).then_some(OPENAI_SETTINGS_PROTOCOL_VERSION);
+        let own = openai.max(self.think.map(|_| THINK_PROTOCOL_VERSION));
         let subagents = self.subagents.as_ref().map(|subagents| {
             subagents
                 .bindings()
@@ -729,6 +754,24 @@ pub struct SessionDescriptor {
     /// session's life; none when omitted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<SessionSkill>,
+    /// What the session is about, written by the daemon once it has been
+    /// idle a while (docs/recap.md). None until the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recap: Option<SessionRecap>,
+}
+
+/// A session's recap: a few words, then a sentence.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionRecap {
+    /// Up to five words: what the session is doing.
+    pub title: String,
+    /// One sentence saying more.
+    pub summary: String,
+    pub made_at_unix_ms: u64,
+    /// How many messages the history held when it was made: a recap is
+    /// made again only once there are more.
+    #[serde(default)]
+    pub messages: usize,
 }
 
 /// A skill a session was given, pinned to one version
@@ -910,6 +953,9 @@ impl SessionEventKind {
                 // A client that never sees it sees a pause and then the
                 // response, as before retries existed.
                 ExecutionEvent::ProviderRetry { .. } => 38,
+                // Only a client that steers needs it; one that cannot never
+                // sends a message to steer with.
+                ExecutionEvent::Steered { .. } => STEER_PROTOCOL_VERSION,
             },
             Self::TurnStarted { .. }
             | Self::ShellOutput { .. }
@@ -1081,6 +1127,7 @@ mod tests {
             max_images: None,
             anthropic: Default::default(),
             openai: Default::default(),
+            think: None,
             subagents: None,
         }
     }

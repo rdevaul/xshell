@@ -5,8 +5,8 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use xshell_core::{
-    AdapterError, AgentDescriptor, AgentEvent, AssistantResponse, ChatRequest, ToolCall,
-    ToolDefinition,
+    AdapterError, AgentDescriptor, AgentEvent, AssistantResponse, ChatRequest, ThinkLevel,
+    ToolCall, ToolDefinition,
 };
 
 pub struct OllamaAdapter {
@@ -19,6 +19,9 @@ pub struct OllamaAdapter {
     /// Without it Ollama uses its own default (often 4K tokens) and cuts
     /// longer prompts without saying so.
     context_tokens: Option<usize>,
+    /// Whether the model thinks, sent as `think`: false for off, true for
+    /// any level. `None` sends nothing, and the model's default applies.
+    think: Option<ThinkLevel>,
     /// Set when the last response failed after it began. Ollama reports
     /// token counts only on its final chunk, so this only says that a
     /// response went uncounted.
@@ -34,6 +37,7 @@ impl OllamaAdapter {
             vision: false,
             max_images: None,
             context_tokens: None,
+            think: None,
             failed: None,
         }
     }
@@ -59,6 +63,17 @@ impl OllamaAdapter {
         self
     }
 
+    /// Ask the model to think or not (`think`). `None` leaves it to the
+    /// model.
+    pub fn with_think(mut self, think: Option<ThinkLevel>) -> Self {
+        self.think = think;
+        self
+    }
+
+    fn think(&self) -> Option<bool> {
+        self.think.map(ThinkLevel::is_on)
+    }
+
     fn options(&self) -> Option<OllamaOptions> {
         self.context_tokens.map(|num_ctx| OllamaOptions { num_ctx })
     }
@@ -72,6 +87,8 @@ struct OllamaRequest<'a> {
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     options: Option<OllamaOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    think: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -237,6 +254,7 @@ impl AgentAdapter for OllamaAdapter {
                 tools,
                 stream: true,
                 options: self.options(),
+                think: self.think(),
             });
         let response = crate::send_with_retry(request).await?;
 
@@ -359,6 +377,7 @@ mod tests {
                 tools: Vec::new(),
                 stream: true,
                 options: adapter.options(),
+                think: adapter.think(),
             })
             .unwrap()
         };
@@ -368,6 +387,26 @@ mod tests {
         assert!(request(&unset).get("options").is_none());
         let zero = OllamaAdapter::new("http://127.0.0.1:9", "m").with_context_tokens(Some(0));
         assert!(request(&zero).get("options").is_none());
+    }
+
+    #[test]
+    fn a_think_level_is_sent_as_think() {
+        let request = |think: Option<ThinkLevel>| {
+            let adapter = OllamaAdapter::new("http://127.0.0.1:9", "m").with_think(think);
+            serde_json::to_value(OllamaRequest {
+                model: &adapter.model,
+                messages: Vec::new(),
+                tools: Vec::new(),
+                stream: true,
+                options: adapter.options(),
+                think: adapter.think(),
+            })
+            .unwrap()
+        };
+        assert_eq!(request(Some(ThinkLevel::Off))["think"], json!(false));
+        assert_eq!(request(Some(ThinkLevel::High))["think"], json!(true));
+        assert_eq!(request(Some(ThinkLevel::Low))["think"], json!(true));
+        assert!(request(None).get("think").is_none());
     }
 
     #[test]

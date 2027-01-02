@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xshell_adapters::AnthropicOptions;
 use xshell_audit::AuditConfig;
-use xshell_core::{AnthropicSettings, OpenAiSettings};
+use xshell_core::{AnthropicSettings, OpenAiSettings, ThinkLevel};
 use xshell_execution::ApprovalPolicy;
 use xshell_execution::{
     CommandCredential, CredentialCommandSpec, LimitSettings, Policy, PolicyConfig, TurnLimits,
@@ -93,6 +93,11 @@ pub struct ModelProfile {
     /// only when set.
     #[serde(default)]
     pub effort: Option<String>,
+    /// How hard the model thinks: "off", "low", "medium", "high" or
+    /// "xhigh", mapped to each provider's own control (docs/thinking.md).
+    /// `//think` changes it for a session. Unset: the model's default.
+    #[serde(default)]
+    pub think: Option<ThinkLevel>,
     /// OpenAI only: "chat" for Chat Completions (the default) or
     /// "responses" for the Responses API, which carries a reasoning model's
     /// reasoning from one tool step to the next.
@@ -201,7 +206,11 @@ impl ModelProfile {
             bail!("api and reasoning_summary apply only to provider = \"openai\"");
         }
         if self.provider == Provider::Anthropic {
-            AnthropicOptions::from_settings(&settings).map_err(anyhow::Error::msg)?;
+            if self.think.is_some() && self.thinking.is_some() {
+                bail!("set either think or thinking, not both: think chooses the thinking");
+            }
+            AnthropicOptions::from_settings(&settings.with_think(self.think))
+                .map_err(anyhow::Error::msg)?;
         } else {
             let mut others = settings;
             if self.provider == Provider::Openai {
@@ -232,10 +241,55 @@ pub struct AgentConfig {
     pub limits: Option<String>,
     #[serde(default)]
     pub limit_profiles: BTreeMap<String, LimitSettings>,
-    /// The approval policy this client asks for when neither --approval nor
-    /// XSHELL_APPROVAL chooses one; unset means "ask". A request, not a
-    /// control: the session host lowers it to its own `max_approval`.
+    /// The approval policy when neither --approval nor XSHELL_APPROVAL
+    /// chooses one. The welcome screen's setup writes it ("auto" for auto
+    /// mode); unset means "ask". A request, not a control: the session host
+    /// lowers it to its own `max_approval`.
     pub approval: Option<ApprovalPolicy>,
+    /// Add xshell's own guide (skills/xshell/SKILL.md, built in) to the
+    /// agent's instructions. The welcome screen's setup turns it on.
+    #[serde(default)]
+    pub guide: bool,
+    /// Which model writes session recaps: "primary" (the session's own,
+    /// the default), a profile name, or "off". Read by xshelld, which
+    /// writes them (docs/recap.md).
+    #[allow(dead_code)]
+    pub recap: Option<String>,
+    /// How long a session sits idle before its recap: "5m" by default.
+    #[allow(dead_code)]
+    pub recap_after: Option<String>,
+    /// What a message sent while a turn runs does: "steer" (the default)
+    /// hands it to the running turn when its model takes that, "queue"
+    /// keeps it for the next turn (docs/steering.md).
+    #[serde(default)]
+    pub during_turn: DuringTurn,
+}
+
+/// What a message sent during a turn does (`[agent] during_turn`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuringTurn {
+    /// Hand it to the running turn at its next step; queue it when the
+    /// model does not take messages mid-turn.
+    #[default]
+    Steer,
+    /// Send it as the next turn once the running one ends.
+    Queue,
+}
+
+/// Text that marks a system prompt as carrying the guide.
+pub const GUIDE_MARK: &str = "# Working inside xshell";
+
+/// The built-in guide to xshell for the agent, without its front matter.
+pub const GUIDE: &str = include_str!("../skills/xshell/SKILL.md");
+
+/// `prompt` with the guide after it.
+pub fn with_guide(prompt: &str) -> String {
+    let body = GUIDE
+        .strip_prefix("---")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .map_or(GUIDE, |(_, body)| body);
+    format!("{prompt}\n\n{}", body.trim())
 }
 
 impl AgentConfig {
@@ -269,6 +323,19 @@ pub struct XshellConfig {
     credential_commands: BTreeMap<String, Arc<CommandCredential>>,
 }
 
+impl XshellConfig {
+    /// Take the model profiles as the file at `path` has them now. The rest
+    /// of the configuration stays as this xshell started with it.
+    pub(crate) fn reload_models(&mut self, path: &Path) -> Result<()> {
+        let (fresh, _) = Self::load(Some(path))?;
+        self.models = fresh.models;
+        for (name, command) in fresh.credential_commands {
+            self.credential_commands.entry(name).or_insert(command);
+        }
+        Ok(())
+    }
+}
+
 impl ActiveModel {
     pub fn to_session_binding(&self) -> ModelBinding {
         ModelBinding {
@@ -285,6 +352,7 @@ impl ActiveModel {
             max_images: self.max_images,
             anthropic: self.anthropic.clone(),
             openai: self.openai.clone(),
+            think: self.think,
             subagents: None,
         }
     }
@@ -316,6 +384,7 @@ impl ActiveModel {
             max_images: binding.max_images,
             anthropic: binding.anthropic,
             openai: binding.openai,
+            think: binding.think,
             origin_host_id: None,
         })
     }
@@ -352,6 +421,9 @@ pub struct ActiveModel {
     pub anthropic: AnthropicSettings,
     /// Settings for the OpenAI provider; empty for the others.
     pub openai: OpenAiSettings,
+    /// How hard the model thinks: the profile's `think`, or what `//think`
+    /// chose for this session.
+    pub think: Option<ThinkLevel>,
     /// The host whose session supplied this binding, or `None` when it came
     /// from this client's own configuration and command line. A binding a
     /// host supplied is that host's to use: it is never sent to another
@@ -476,6 +548,7 @@ impl XshellConfig {
                 .filter(|profile| profile.provider == provider)
                 .map(ModelProfile::openai_settings)
                 .unwrap_or_default(),
+            think: selected.and_then(|profile| profile.think),
             origin_host_id: None,
         })
     }
@@ -505,6 +578,7 @@ impl XshellConfig {
             max_images: profile.max_images,
             anthropic: profile.anthropic_settings(),
             openai: profile.openai_settings(),
+            think: profile.think,
             origin_host_id: None,
         })
     }
@@ -695,6 +769,17 @@ mod tests {
             agent.approval(Some(ApprovalPolicy::Off)),
             ApprovalPolicy::Off
         );
+    }
+
+    #[test]
+    fn the_guide_follows_the_prompt_without_its_front_matter() {
+        let prompt = with_guide("Be helpful.");
+        assert!(
+            prompt.starts_with("Be helpful.\n\n# Working inside xshell"),
+            "{}",
+            &prompt[..80]
+        );
+        assert!(!prompt.contains("name: xshell"));
     }
 
     /// M-14: a configuration file that does not parse is reported by line,
@@ -1123,6 +1208,67 @@ api_key_env = "OPENROUTER_API_KEY"
     }
 
     #[test]
+    fn a_profile_takes_a_think_level_that_travels_with_the_binding() {
+        let config = parse(
+            r#"
+            [models.local]
+            provider = "ollama"
+            model = "qwen3"
+            think = "high"
+            [models.claude]
+            provider = "anthropic"
+            model = "claude-opus-5-5"
+            effort = "high"
+            think = "off"
+            thinking_display = "summarized"
+            [models.plain]
+            provider = "openai"
+            model = "gpt"
+            "#,
+        );
+        for (name, profile) in &config.models {
+            profile.validate(name).unwrap();
+        }
+        let local = config.resolve_profile("local").unwrap();
+        assert_eq!(local.think, Some(ThinkLevel::High));
+        let binding = local.to_session_binding();
+        assert_eq!(binding.think, Some(ThinkLevel::High));
+        assert_eq!(
+            ActiveModel::from_session_binding(binding).unwrap().think,
+            Some(ThinkLevel::High)
+        );
+        assert_eq!(config.resolve_profile("plain").unwrap().think, None);
+        let startup = config
+            .resolve_startup(
+                Some("local"),
+                ModelOverrides {
+                    provider: None,
+                    model: None,
+                    base_url: None,
+                    api_key_env: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(startup.think, Some(ThinkLevel::High));
+
+        // An unknown level is refused when the file is read, naming the
+        // levels.
+        let error = toml::from_str::<XshellConfig>(
+            "[models.m]\nprovider = \"ollama\"\nmodel = \"x\"\nthink = \"max\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("unknown variant `max`"), "{error}");
+        assert!(error.contains("xhigh"), "{error}");
+        // On Anthropic, think chooses the thinking, so not both.
+        let both = parse(
+            "[models.m]\nprovider = \"anthropic\"\nmodel = \"x\"\nthink = \"high\"\nthinking = \"omit\"\n",
+        );
+        let error = both.models["m"].validate("m").unwrap_err().to_string();
+        assert!(error.contains("either think or thinking"), "{error}");
+    }
+
+    #[test]
     fn an_openai_profile_takes_an_output_limit() {
         let config = parse(
             r#"
@@ -1380,6 +1526,17 @@ model = "m"
     }
 
     #[test]
+    fn during_turn_steers_unless_set_to_queue() {
+        let config: XshellConfig = toml::from_str("").unwrap();
+        assert_eq!(config.agent.during_turn, DuringTurn::Steer);
+        let config: XshellConfig = toml::from_str("[agent]\nduring_turn = \"queue\"\n").unwrap();
+        assert_eq!(config.agent.during_turn, DuringTurn::Queue);
+        let config: XshellConfig = toml::from_str("[agent]\nduring_turn = \"steer\"\n").unwrap();
+        assert_eq!(config.agent.during_turn, DuringTurn::Steer);
+        assert!(toml::from_str::<XshellConfig>("[agent]\nduring_turn = \"later\"\n").is_err());
+    }
+
+    #[test]
     fn invalid_limit_configuration_is_rejected_at_load() {
         for source in [
             "[agent]\nlimits = \"missing\"\n",
@@ -1465,6 +1622,7 @@ model = "m"
             max_images: None,
             anthropic: Default::default(),
             openai: Default::default(),
+            think: None,
             origin_host_id: Some(host.into()),
         }
     }

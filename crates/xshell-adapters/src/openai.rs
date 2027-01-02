@@ -8,8 +8,8 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use xshell_core::{
-    AdapterError, AgentDescriptor, AgentEvent, AssistantResponse, ChatRequest, TokenUsage,
-    ToolCall, ToolDefinition,
+    AdapterError, AgentDescriptor, AgentEvent, AssistantResponse, ChatRequest, ThinkLevel,
+    TokenUsage, ToolCall, ToolDefinition,
 };
 
 pub struct OpenAiCompatibleAdapter {
@@ -25,6 +25,8 @@ pub struct OpenAiCompatibleAdapter {
     max_output_tokens: Option<u32>,
     /// How much the model reasons, sent as `reasoning_effort`.
     reasoning_effort: Option<String>,
+    /// How hard the model thinks (see [`Self::with_think`]).
+    think: Option<ThinkLevel>,
     /// What arrived of the last response, when it failed after it began.
     failed: Option<FailedResponse>,
 }
@@ -44,6 +46,7 @@ impl OpenAiCompatibleAdapter {
             max_images: None,
             max_output_tokens: None,
             reasoning_effort: None,
+            think: None,
             failed: None,
         }
     }
@@ -82,6 +85,33 @@ impl OpenAiCompatibleAdapter {
     pub fn with_reasoning_effort(mut self, effort: Option<String>) -> Self {
         self.reasoning_effort = effort;
         self
+    }
+
+    /// Ask the model to think this hard. A level is sent as
+    /// `reasoning_effort` unless [`Self::with_reasoning_effort`] set one,
+    /// which wins; off sends none. A server other than OpenAI's (vLLM, SGLang,
+    /// LM Studio) is also sent `chat_template_kwargs.enable_thinking`, which
+    /// is how a Qwen-style chat template turns thinking on and off. `None`
+    /// sends nothing.
+    pub fn with_think(mut self, think: Option<ThinkLevel>) -> Self {
+        self.think = think;
+        self
+    }
+
+    /// The `reasoning_effort` to send: the profile's own, else the think
+    /// level's.
+    #[cfg(test)]
+    fn effort(&self) -> Option<&str> {
+        effort(self.reasoning_effort.as_deref(), self.think)
+    }
+
+    /// The `chat_template_kwargs` to send, for a server that renders the
+    /// chat template itself.
+    fn template_kwargs(&self) -> Option<ChatTemplateKwargs> {
+        let think = self.think?;
+        (!crate::is_openai_host(&self.base_url)).then(|| ChatTemplateKwargs {
+            enable_thinking: think.is_on(),
+        })
     }
 
     /// Which field carries the output limit. OpenAI's reasoning models
@@ -128,6 +158,20 @@ struct OpenAiRequest<'a> {
     output_limit: OutputLimit,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_template_kwargs: Option<ChatTemplateKwargs>,
+}
+
+/// The `reasoning_effort` to send: `explicit` (the profile's own), else
+/// the think level's; none for off.
+fn effort(explicit: Option<&str>, think: Option<ThinkLevel>) -> Option<&str> {
+    explicit.or_else(|| think.and_then(ThinkLevel::effort))
+}
+
+/// Arguments for the server's chat template (vLLM, SGLang).
+#[derive(Serialize)]
+struct ChatTemplateKwargs {
+    enable_thinking: bool,
 }
 
 /// The output limit, in whichever of the two fields the endpoint reads.
@@ -357,7 +401,8 @@ impl AgentAdapter for OpenAiCompatibleAdapter {
                 include_usage: true,
             },
             output_limit: self.output_limit(),
-            reasoning_effort: self.reasoning_effort.as_deref(),
+            reasoning_effort: effort(self.reasoning_effort.as_deref(), self.think),
+            chat_template_kwargs: self.template_kwargs(),
         };
         if self.credentials.is_some() {
             crate::check_credential_endpoint(&self.base_url)?;
@@ -706,6 +751,71 @@ mod tests {
             "{request}"
         );
         assert!(!request.contains("\"max_tokens\""), "{request}");
+    }
+
+    #[test]
+    fn a_think_level_is_sent_as_effort_and_as_the_template_switch() {
+        let fields = |base_url: &str, effort: Option<&str>, think: Option<ThinkLevel>| {
+            let adapter = OpenAiCompatibleAdapter::new(base_url, "m", None)
+                .with_reasoning_effort(effort.map(str::to_owned))
+                .with_think(think);
+            json!({
+                "reasoning_effort": adapter.effort(),
+                "chat_template_kwargs": adapter.template_kwargs(),
+            })
+        };
+        let local = "http://127.0.0.1:8000/v1";
+        assert_eq!(
+            fields(local, None, Some(ThinkLevel::High)),
+            json!({"reasoning_effort": "high", "chat_template_kwargs": {"enable_thinking": true}})
+        );
+        assert_eq!(
+            fields(local, None, Some(ThinkLevel::Off)),
+            json!({"reasoning_effort": null, "chat_template_kwargs": {"enable_thinking": false}})
+        );
+        assert_eq!(
+            fields(local, None, None),
+            json!({"reasoning_effort": null, "chat_template_kwargs": null})
+        );
+        // The profile's own effort wins.
+        assert_eq!(
+            fields(local, Some("low"), Some(ThinkLevel::Xhigh))["reasoning_effort"],
+            "low"
+        );
+        // OpenAI's API renders no template: the effort alone.
+        let openai = "https://api.openai.com/v1";
+        assert_eq!(
+            fields(openai, None, Some(ThinkLevel::High)),
+            json!({"reasoning_effort": "high", "chat_template_kwargs": null})
+        );
+        assert_eq!(
+            fields(openai, None, Some(ThinkLevel::Off)),
+            json!({"reasoning_effort": null, "chat_template_kwargs": null})
+        );
+    }
+
+    #[tokio::test]
+    async fn think_off_reaches_the_request_body() {
+        let (base_url, server) = serve_once(
+            "text/event-stream",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                .into(),
+        );
+        let mut adapter = OpenAiCompatibleAdapter::new(base_url, "test-model", None)
+            .with_think(Some(ThinkLevel::Off));
+        adapter
+            .chat_stream(
+                ChatRequest::new(vec![ChatMessage::user("hello")], Vec::new()),
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        let request = server.join().unwrap();
+        assert!(
+            request.contains("\"chat_template_kwargs\":{\"enable_thinking\":false}"),
+            "{request}"
+        );
+        assert!(!request.contains("reasoning_effort"), "{request}");
     }
 
     #[test]

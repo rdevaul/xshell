@@ -410,7 +410,8 @@ not be able to stop."
 final answer. The subagent starts with no conversation context, so `task` must contain \
 everything it needs. It works in the same directory with the same or fewer permissions and \
 cannot start subagents of its own. Use it for bounded investigation whose details you do not \
-need to keep in your own context."
+need to keep in your own context. Several delegate_task calls in one response run in parallel, \
+so put independent tasks in the same response."
                 .into(),
             parameters: json!({
                 "type": "object",
