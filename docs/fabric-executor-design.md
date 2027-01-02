@@ -503,10 +503,14 @@ answers (§11, decision 6). Not yet through it: `write_file` and
 `edit_file`, the working directory and context files (E4b), and `$`
 commands a person types and interactive programs (E5).
 
-**A known gap.** A daemon does not yet restart an executor it started. If
-that executor ends while the daemon runs, commands and reads fail, saying no
-executor answers, until the daemon is restarted. With E2b, what a command
-leaves running behaves as on the direct path (§4).
+**When an executor ends.** A daemon checks several times a second that the
+executor it started is still there, and starts it again if it has ended,
+saying so. A command or read that arrives in between fails, saying no
+executor answers. An executor that ends five times without getting going is
+not started again, and the daemon says that commands and reads will fail
+until it is restarted. An executor the daemon found already running is not
+the daemon's to restart: whatever started it is expected to, and until then
+commands and reads fail.
 
 With E2c an executor is the default and needs nothing installed (§11,
 decisions 7 and 8).
