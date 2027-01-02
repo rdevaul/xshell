@@ -27,6 +27,49 @@ pub fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// The home directory the account database gives for `uid`. Not `$HOME`,
+/// which is this process's own and says nothing of another account.
+pub fn home_of(uid: u32) -> Result<std::path::PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut buffer = vec![0u8; 4096];
+    loop {
+        // SAFETY: a zeroed passwd is a valid value for getpwuid_r to fill.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: every pointer is to a live object of the size given, and
+        // `found` is set to null or to `entry`.
+        let status = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut entry,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut found,
+            )
+        };
+        if status == libc::ERANGE && buffer.len() < (1 << 20) {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if status != 0 {
+            return Err(std::io::Error::from_raw_os_error(status))
+                .with_context(|| format!("cannot look up account {uid}"));
+        }
+        if found.is_null() || entry.pw_dir.is_null() {
+            bail!("account {uid} is not in the account database");
+        }
+        // SAFETY: on success pw_dir points at a NUL-terminated string in
+        // `buffer`, which is alive here.
+        let home = unsafe { CStr::from_ptr(entry.pw_dir) }.to_bytes().to_vec();
+        if home.is_empty() {
+            bail!("account {uid} has no home directory");
+        }
+        return Ok(std::ffi::OsString::from_vec(home).into());
+    }
+}
+
 /// Return the UID of the process on the other end of a connected Unix socket.
 #[cfg(target_os = "linux")]
 pub fn peer_uid(stream: &UnixStream) -> Result<u32> {

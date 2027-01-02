@@ -43,6 +43,11 @@ pub struct ExecutorConfig {
     /// An `xshell-executor` program to use. By default the daemon runs
     /// itself again as `xshelld executor`.
     pub program: Option<PathBuf>,
+    /// Where the executors of other accounts are found: the executor of
+    /// the account with uid `U` listens at `<rendezvous>/U/executor.sock`,
+    /// in a directory only that account can write. Needed only by a daemon
+    /// that serves accounts other than its own (`client_uids`).
+    pub rendezvous: Option<PathBuf>,
 }
 
 /// Starts a session's shell commands through an executor.
@@ -391,13 +396,155 @@ fn deprecated(reason: &str, remedy: &str) {
     );
 }
 
+/// Whose executor does what, for a daemon that serves several accounts.
+///
+/// A session's commands and files go to its owner's executor and to no
+/// other: the daemon's own for its own account, and for any other account
+/// the one that account runs at its place in the rendezvous directory,
+/// which must answer as that account. Where there is none to go to, the
+/// work is refused. Nothing is ever done for one account by another's
+/// executor, or by the daemon itself.
+#[derive(Debug, Clone)]
+pub struct Executors {
+    own_uid: u32,
+    runner: Arc<dyn ShellRunner>,
+    files: Arc<dyn xshell_execution::FileOpener>,
+    /// The relay's command line and the rendezvous directory, when other
+    /// accounts' executors can be reached at all.
+    others: Option<(Vec<OsString>, PathBuf)>,
+    /// Tests: act for every account as for this one, so that a test in one
+    /// account can stand for several.
+    everyone: bool,
+}
+
+impl Executors {
+    /// Tests: one that acts for every account itself, directly.
+    #[cfg(test)]
+    pub(crate) fn direct_for_everyone() -> Self {
+        Self {
+            everyone: true,
+            ..Self::own(
+                Arc::new(xshell_execution::AmbientRunner),
+                Arc::new(xshell_execution::DirectOpener),
+            )
+        }
+    }
+
+    /// A daemon that does everything for its own account itself, or
+    /// through `runner` and `files`, and nothing for any other.
+    pub fn own(runner: Arc<dyn ShellRunner>, files: Arc<dyn xshell_execution::FileOpener>) -> Self {
+        Self {
+            own_uid: xshell_platform::effective_uid(),
+            runner,
+            files,
+            others: None,
+            everyone: false,
+        }
+    }
+
+    /// The account this daemon runs as.
+    pub fn own_uid(&self) -> u32 {
+        self.own_uid
+    }
+
+    /// The executor socket of the account `uid`, if other accounts'
+    /// executors can be reached.
+    fn socket_of(&self, uid: u32) -> Option<(&[OsString], PathBuf)> {
+        let (program, rendezvous) = self.others.as_ref()?;
+        Some((
+            program,
+            rendezvous.join(uid.to_string()).join("executor.sock"),
+        ))
+    }
+
+    /// Who opens and writes the files of `owner`'s sessions.
+    pub fn files_for(&self, owner: u32) -> Arc<dyn xshell_execution::FileOpener> {
+        if owner == self.own_uid || self.everyone {
+            return Arc::clone(&self.files);
+        }
+        match self.socket_of(owner) {
+            Some((_, socket)) => Arc::new(ExecutorFiles {
+                socket,
+                owner_uid: owner,
+            }),
+            None => Arc::new(NoExecutor { owner }),
+        }
+    }
+
+    /// How the shell commands of `owner`'s sessions are started.
+    pub fn runner_for(&self, owner: u32) -> Arc<dyn ShellRunner> {
+        if owner == self.own_uid || self.everyone {
+            return Arc::clone(&self.runner);
+        }
+        match self.socket_of(owner) {
+            Some((program, socket)) => Arc::new(ExecutorRunner {
+                program: program.to_vec(),
+                socket,
+                owner_uid: owner,
+            }),
+            None => Arc::new(NoExecutor { owner }),
+        }
+    }
+}
+
+/// Stands where the executor of an account would be when this daemon has
+/// no way to reach one: everything is refused, saying why.
+#[derive(Debug, Clone, Copy)]
+struct NoExecutor {
+    owner: u32,
+}
+
+impl NoExecutor {
+    fn refusal(&self) -> anyhow::Error {
+        anyhow::anyhow!(
+            "this session host cannot act for account {}: it acts for another account only \
+             through that account's executor, and none is configured \
+             (session_fabric.executor.rendezvous)",
+            self.owner
+        )
+    }
+}
+
+impl ShellRunner for NoExecutor {
+    fn assurance(&self) -> ShellAssurance {
+        ShellAssurance::Ambient
+    }
+
+    fn command(
+        &self,
+        _shell: &Path,
+        _command: &str,
+        _cwd: &Path,
+    ) -> Result<tokio::process::Command> {
+        Err(self.refusal())
+    }
+}
+
+impl xshell_execution::FileOpener for NoExecutor {
+    fn open(
+        &self,
+        _root: &Path,
+        _requested: &str,
+        _kind: xshell_execution::ObjectKind,
+    ) -> Result<xshell_execution::Opened> {
+        Err(self.refusal())
+    }
+
+    fn prepare_write(
+        &self,
+        _root: &Path,
+        _requested: &str,
+        _must_exist: bool,
+    ) -> Result<Box<dyn xshell_execution::WriteSession>> {
+        Err(self.refusal())
+    }
+}
+
 /// What a daemon with executors on uses.
 #[derive(Debug)]
 pub struct Prepared {
-    /// How its sessions' shell commands are started.
-    pub runner: Arc<dyn ShellRunner>,
-    /// Who opens what its sessions' read-only tools read.
-    pub files: Arc<dyn xshell_execution::FileOpener>,
+    /// Whose executor does what: this account's, and other accounts'.
+    pub executors: Executors,
     /// The executor the daemon started, if none was already answering. It
     /// is ended when this is dropped.
     pub managed: Option<ManagedExecutor>,
@@ -465,13 +612,26 @@ pub fn prepare(
         socket: socket.clone(),
         owner_uid: own,
     });
+    // Other accounts' executors are reached only where the configuration
+    // says they are.
+    let others = config
+        .rendezvous
+        .clone()
+        .map(|rendezvous| (program.clone(), rendezvous));
+    let executors = |runner: &Arc<dyn ShellRunner>,
+                     files: &Arc<dyn xshell_execution::FileOpener>| Executors {
+        own_uid: own,
+        runner: Arc::clone(runner),
+        files: Arc::clone(files),
+        others: others.clone(),
+        everyone: false,
+    };
     let pid_file = state_directory.join(PID_FILE);
     retire_leftover(&socket, own, &pid_file);
     // An executor this account already runs is used as it is.
     if answers(&socket, own) {
         return Ok(Some(Prepared {
-            runner,
-            files,
+            executors: executors(&runner, &files),
             managed: None,
         }));
     }
@@ -483,8 +643,7 @@ pub fn prepare(
     };
     let child = launch.start()?;
     Ok(Some(Prepared {
-        runner,
-        files,
+        executors: executors(&runner, &files),
         managed: Some(ManagedExecutor::watch(child, launch)),
     }))
 }

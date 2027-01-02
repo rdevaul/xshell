@@ -266,12 +266,29 @@ stands on.
   the session is closed, the record is shown only to the account the
   daemon runs as. Records gain an owner with E3b.
 
-**Still to build (E3b):** admitting the accounts in `client_uids`, a
-session's commands and files going to its owner's executor, `~` as the
-owner's home, refusing for another account what still runs in the daemon
-(`$` commands, interactive programs, completion) until E5, the skill store
-as the operator's only, the socket's place, and `service_uid` on the
-client.
+**Built so far (E3b, first part): each owner's executor.** Still with no
+other account admitted, so nothing changes for anyone yet.
+
+- A session's commands and files go to its owner's executor and to no
+  other. For the daemon's own account that is the executor it has always
+  used. For any other account it is the one that account runs at
+  `<rendezvous>/<uid>/executor.sock`
+  (`[session_fabric.executor] rendezvous`), which must answer as that
+  account.
+- With no rendezvous configured, or with executors off, the daemon does
+  nothing for another account: no session is made and no turn runs. It
+  never does for one account by another's executor, or by itself.
+- `~` for another account is that account's home from the account
+  database, in a session's directory and in a file or image it asks to
+  see.
+- What the daemon would still carry out itself, as its own account, is
+  refused for another account until E5: `$` commands, interactive
+  programs and shell completion. The skill store is managed by the
+  daemon's own account only; other accounts may list and verify.
+
+**Still to build (E3b, second part):** admitting the accounts in
+`client_uids` by their peer credentials, the socket's place and mode, an
+owner on the record of a finished turn, and `service_uid` on the client.
 
 ## 7. Everything else the daemon does to the user's files
 

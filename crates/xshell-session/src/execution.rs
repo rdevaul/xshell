@@ -79,12 +79,11 @@ pub struct DaemonPolicy {
     /// The installed skills and who is trusted to sign them; `None` when
     /// skills are off.
     pub skills: Option<Arc<crate::DaemonSkills>>,
-    /// How sessions' shell commands are started: by the daemon itself, or
-    /// through an executor (docs/fabric-executor-design.md).
-    pub runner: Arc<dyn xshell_execution::ShellRunner>,
-    /// Who opens what sessions' read-only tools read: the daemon itself, or
-    /// an executor.
-    pub files: Arc<dyn xshell_execution::FileOpener>,
+    /// How each owner's sessions have their shell commands started and
+    /// their files opened: by that account's executor, or for the daemon's
+    /// own account by the daemon itself when it has none
+    /// (docs/fabric-executor-design.md).
+    pub executors: crate::Executors,
 }
 
 /// A compiled-in [`ContextProvider`], as the daemon's policy holds it.
@@ -120,8 +119,10 @@ impl Default for DaemonPolicy {
             shell: crate::ShellBounds::default(),
             protected_paths: Vec::new(),
             skills: None,
-            runner: Arc::new(xshell_execution::AmbientRunner),
-            files: Arc::new(xshell_execution::DirectOpener),
+            executors: crate::Executors::own(
+                Arc::new(xshell_execution::AmbientRunner),
+                Arc::new(xshell_execution::DirectOpener),
+            ),
         }
     }
 }
@@ -212,10 +213,14 @@ impl ExecutionCoordinator {
         }
     }
 
-    /// Who opens the files of this daemon's sessions: the daemon itself, or
-    /// an executor.
-    pub fn files(&self) -> Arc<dyn xshell_execution::FileOpener> {
-        Arc::clone(&self.inner.policy.files)
+    /// Whose executor does what for this daemon's sessions.
+    pub fn executors(&self) -> &crate::Executors {
+        &self.inner.policy.executors
+    }
+
+    /// Who opens the files of the account `owner`'s sessions.
+    pub fn files_for(&self, owner: u32) -> Arc<dyn xshell_execution::FileOpener> {
+        self.inner.policy.executors.files_for(owner)
     }
 
     pub fn max_approval(&self) -> ApprovalPolicy {
@@ -494,7 +499,11 @@ on its model profile to attach images"
         // command is still accepted, so `cd` can move the session.
         if matches!(input, TurnInput::Agent { .. })
             && let Err(error) = xshell_execution::validate_working_directory_through(
-                self.inner.policy.files.as_ref(),
+                self.inner
+                    .policy
+                    .executors
+                    .files_for(self.inner.registry.lock_recover().owner_of(session_id)?)
+                    .as_ref(),
                 &snapshot.descriptor.cwd,
             )
         {
@@ -953,8 +962,17 @@ with `cd`",
                                 .reserving(context_bytes),
                         )
                         .with_message_images(images);
-                    policy = policy.with_files(Arc::clone(&self.inner.policy.files));
-                    let runner = Arc::clone(&self.inner.policy.runner);
+                    // The session's owner's executor, and no other. A
+                    // session closed since the turn began has no owner: no
+                    // account has that uid, so nothing runs for it.
+                    let owner = self
+                        .inner
+                        .registry
+                        .lock_recover()
+                        .owner_of(&session_id)
+                        .unwrap_or(u32::MAX);
+                    policy = policy.with_files(self.inner.policy.executors.files_for(owner));
+                    let runner = self.inner.policy.executors.runner_for(owner);
                     policy = policy.with_shell(match &self.inner.policy.skills {
                         // A command that names a skill's directory runs only
                         // if the skill still matches what was signed.

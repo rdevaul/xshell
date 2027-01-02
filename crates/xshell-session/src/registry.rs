@@ -34,9 +34,10 @@ pub struct SessionRegistry {
     image_limits: ImageStoreLimits,
     /// Most sessions kept at once; creating another is refused.
     max_sessions: usize,
-    /// Who resolves a session's working directory: this process, or an
-    /// executor that can reach what the person can.
-    files: Arc<dyn xshell_execution::FileOpener>,
+    /// Who resolves a session's working directory: for each owner, that
+    /// account's executor, or this process for its own account when it has
+    /// none.
+    executors: crate::Executors,
     /// The account this process runs as.
     own_uid: u32,
     /// Tests: make the next `persist` fail at this step.
@@ -109,18 +110,21 @@ impl SessionRegistry {
             host_id,
             host_alias,
             user,
-            Arc::new(xshell_execution::DirectOpener),
+            crate::Executors::own(
+                Arc::new(xshell_execution::AmbientRunner),
+                Arc::new(xshell_execution::DirectOpener),
+            ),
         )
     }
 
-    /// As [`Self::load`], resolving sessions' working directories through
-    /// `files`.
+    /// As [`Self::load`], resolving each session's working directory
+    /// through its owner's executor.
     pub fn load_with(
         state_directory: PathBuf,
         host_id: String,
         host_alias: String,
         user: String,
-        files: Arc<dyn xshell_execution::FileOpener>,
+        executors: crate::Executors,
     ) -> Result<Self> {
         ensure_state_directory(&state_directory)?;
         let state_path = state_directory.join("sessions.json");
@@ -140,6 +144,11 @@ impl SessionRegistry {
             }
             for mut snapshot in state.sessions {
                 validate_name(&snapshot.descriptor.name)?;
+                let owner_uid = state
+                    .owners
+                    .get(&snapshot.descriptor.id)
+                    .copied()
+                    .unwrap_or(own_uid);
                 // A durable session whose directory has gone (a deleted
                 // project, a volume not mounted yet) must not keep the daemon
                 // from starting (F21). It keeps its directory and is not
@@ -147,7 +156,10 @@ impl SessionRegistry {
                 // would widen what its agent can reach, and for good (F33).
                 // Agent turns are refused until the directory is back or a
                 // client sets another one.
-                match validate_working_directory_through(files.as_ref(), &snapshot.descriptor.cwd) {
+                match validate_working_directory_through(
+                    executors.files_for(owner_uid).as_ref(),
+                    &snapshot.descriptor.cwd,
+                ) {
                     Ok(cwd) => snapshot.descriptor.cwd = cwd,
                     Err(error) => eprintln!(
                         "xshelld warning: durable session {:?}: its working directory {} is \
@@ -159,11 +171,6 @@ unavailable ({error:#}); agent turns are refused until it returns or another is 
                 if snapshot.descriptor.persistence != PersistenceMode::Durable {
                     bail!("non-durable session found in durable state");
                 }
-                let owner_uid = state
-                    .owners
-                    .get(&snapshot.descriptor.id)
-                    .copied()
-                    .unwrap_or(own_uid);
                 // Names are unique among one owner's sessions.
                 if !names.insert((owner_uid, snapshot.descriptor.name.clone())) {
                     bail!("duplicate session name in durable state");
@@ -230,7 +237,7 @@ longer exists",
             in_flight: HashMap::new(),
             image_limits: ImageStoreLimits::default(),
             max_sessions: crate::DEFAULT_MAX_SESSIONS,
-            files,
+            executors,
             own_uid,
             #[cfg(test)]
             fail_next_persist: std::cell::Cell::new(None),
@@ -311,7 +318,10 @@ longer exists",
         skills: Vec<crate::SessionSkill>,
     ) -> Result<SessionSnapshot> {
         validate_name(&creation.name)?;
-        creation.cwd = validate_working_directory_through(self.files.as_ref(), &creation.cwd)?;
+        creation.cwd = validate_working_directory_through(
+            self.executors.files_for(owner).as_ref(),
+            &creation.cwd,
+        )?;
         if self.sessions.len() >= self.max_sessions {
             return Err(crate::CapacityExhausted {
                 message: format!(
@@ -441,11 +451,14 @@ close one to create another",
         cwd: PathBuf,
         history: Vec<xshell_core::ChatMessage>,
     ) -> Result<SessionDescriptor> {
-        let cwd = validate_working_directory_through(self.files.as_ref(), &cwd)?;
         let record = self
             .sessions
             .get(session_id)
             .with_context(|| format!("unknown session {session_id:?}"))?;
+        let cwd = validate_working_directory_through(
+            self.executors.files_for(record.owner_uid).as_ref(),
+            &cwd,
+        )?;
         if !record.attachments.contains(client_id) {
             bail!(
                 "client is not attached to session {:?}",
@@ -534,7 +547,14 @@ close one to create another",
         // history or leave its in-flight marker behind (F33). The session
         // keeps the directory as named; its next agent turn is refused
         // until the directory is back or another is set.
-        let cwd = validate_working_directory_through(self.files.as_ref(), &cwd).unwrap_or(cwd);
+        let cwd = match self.sessions.get(session_id) {
+            Some(record) => validate_working_directory_through(
+                self.executors.files_for(record.owner_uid).as_ref(),
+                &cwd,
+            )
+            .unwrap_or(cwd),
+            None => cwd,
+        };
         if !self.sessions.contains_key(session_id) {
             // The session was closed while the turn ran. Its in-flight
             // marker goes with it, so no stale marker is persisted (F21).
@@ -1023,11 +1043,14 @@ mod tests {
     fn a_session_is_seen_and_controlled_only_by_its_owner() {
         let temp = TempDir::new().unwrap();
         let load = || {
-            SessionRegistry::load(
+            // This test's accounts are numbers, so the registry resolves
+            // their directories itself.
+            SessionRegistry::load_with(
                 temp.path().join("state"),
                 "host-id".into(),
                 "host".into(),
                 "user".into(),
+                crate::Executors::direct_for_everyone(),
             )
             .unwrap()
         };
@@ -1147,6 +1170,42 @@ mod tests {
         unknown(registry.close_as(ben, "b", anas_id).unwrap_err(), anas_id);
         assert_eq!(registry.close_as(ana, "a", anas_id).unwrap(), anas_id);
         assert_eq!(names(&registry, ana).len(), 1);
+    }
+
+    /// A daemon acts for another account only through that account's
+    /// executor. With none to go to, it makes no session for that account:
+    /// it does not look at the directory itself.
+    #[test]
+    fn no_session_is_made_for_an_account_with_no_executor() {
+        let temp = TempDir::new().unwrap();
+        let mut registry = SessionRegistry::load(
+            temp.path().join("state"),
+            "host-id".into(),
+            "host".into(),
+            "user".into(),
+        )
+        .unwrap();
+        let other = registry.own_uid() + 1000;
+        let refused = registry
+            .create_as(
+                other,
+                "client",
+                creation(
+                    "work",
+                    temp.path(),
+                    PersistenceMode::Durable,
+                    Visibility::Fabric,
+                    Vec::new(),
+                ),
+                Vec::new(),
+            )
+            .unwrap_err();
+        let text = format!("{refused:#}");
+        assert!(
+            text.contains(&format!("cannot act for account {other}")),
+            "{text}"
+        );
+        assert!(registry.list_as(other).is_empty());
     }
 
     /// A state file written before sessions had owners has none recorded,

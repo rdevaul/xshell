@@ -267,21 +267,21 @@ fn run(
             }
         );
     }
-    let runner = executor
-        .as_ref()
-        .map(|executor| Arc::clone(&executor.runner));
-    let files = executor
-        .as_ref()
-        .map(|executor| Arc::clone(&executor.files));
-    let session_files: Arc<dyn xshell_execution::FileOpener> = files
-        .clone()
-        .unwrap_or_else(|| Arc::new(xshell_execution::DirectOpener));
+    // Without an executor the daemon acts for its own account itself (the
+    // deprecated direct path), and for no other account at all.
+    let executors = match &executor {
+        Some(executor) => executor.executors.clone(),
+        None => crate::Executors::own(
+            Arc::new(xshell_execution::AmbientRunner),
+            Arc::new(xshell_execution::DirectOpener),
+        ),
+    };
     let mut registry = SessionRegistry::load_with(
         state_directory.clone(),
         host_id,
         host_alias,
         user,
-        Arc::clone(&session_files),
+        executors.clone(),
     )?;
     registry.set_max_sessions(config.max_sessions);
     let registry = Arc::new(Mutex::new(registry));
@@ -321,8 +321,7 @@ fn run(
             .chain(config.skills.protected_paths())
             .collect(),
             skills: skills.clone(),
-            runner: runner.unwrap_or_else(|| Arc::new(xshell_execution::AmbientRunner)),
-            files: files.unwrap_or_else(|| Arc::new(xshell_execution::DirectOpener)),
+            executors,
             ..daemon_policy(
                 &config,
                 rules,
@@ -532,8 +531,10 @@ fn daemon_policy(
         protected_paths: Vec::new(),
         skills: None,
         // Set by the caller when executors are on.
-        runner: Arc::new(xshell_execution::AmbientRunner),
-        files: Arc::new(xshell_execution::DirectOpener),
+        executors: crate::Executors::own(
+            Arc::new(xshell_execution::AmbientRunner),
+            Arc::new(xshell_execution::DirectOpener),
+        ),
     })
 }
 
@@ -1343,6 +1344,10 @@ fn process_request(
     if let Some(session_id) = request.session_id() {
         registry.lock_recover().require_owner(owner, session_id)?;
     }
+    let other_account = owner != execution.executors().own_uid();
+    if other_account {
+        refuse_what_the_daemon_would_do_itself(&request)?;
+    }
     match request {
         request @ (ClientRequest::SkillInspect { .. }
         | ClientRequest::SkillInstall { .. }
@@ -1367,7 +1372,11 @@ fn process_request(
         ClientRequest::Create {
             session: mut creation,
         } => {
-            if creation.cwd == Path::new("~") {
+            if other_account {
+                // The owner's home, from the account database. Its
+                // executor resolves it below, with every other directory.
+                creation.cwd = in_home_of(owner, creation.cwd)?;
+            } else if creation.cwd == Path::new("~") {
                 let home = std::env::var_os("HOME").context("HOME is not set on session host")?;
                 creation.cwd = PathBuf::from(home)
                     .canonicalize()
@@ -1378,7 +1387,7 @@ fn process_request(
             // resolved: what the session shows and audits is what is
             // enforced.
             creation.cwd = xshell_execution::validate_working_directory_through(
-                execution.files().as_ref(),
+                execution.files_for(owner).as_ref(),
                 &creation.cwd,
             )?;
             creation.shell = execution.resolve_shell(&creation.shell, &creation.cwd)?;
@@ -1450,7 +1459,7 @@ fn process_request(
             }
             if ptys.has_session(&session_id) {
                 let cwd = xshell_execution::validate_working_directory_through(
-                    execution.files().as_ref(),
+                    execution.files_for(owner).as_ref(),
                     &cwd,
                 )?;
                 let snapshot = registry.lock_recover().snapshot(&session_id)?;
@@ -1574,7 +1583,15 @@ fn process_request(
                 .descriptor
                 .cwd;
             Ok(ServerResponse::ViewSource {
-                resource: load_view_resource_bounded(execution.files(), path, cwd)?,
+                resource: load_view_resource_bounded(
+                    execution.files_for(owner),
+                    if other_account {
+                        in_home_of(owner, path)?
+                    } else {
+                        path
+                    },
+                    cwd,
+                )?,
             })
         }
         ClientRequest::UploadImage {
@@ -1620,7 +1637,15 @@ on its model profile to attach images"
 on its model profile to attach images"
                 );
             }
-            let file = load_image_file_bounded(execution.files(), path, descriptor.cwd)?;
+            let file = load_image_file_bounded(
+                execution.files_for(owner),
+                if other_account {
+                    in_home_of(owner, path)?
+                } else {
+                    path
+                },
+                descriptor.cwd,
+            )?;
             let label = file.path.file_name().map_or_else(
                 || file.path.display().to_string(),
                 |name| name.to_string_lossy().into_owned(),
@@ -1637,7 +1662,16 @@ on its model profile to attach images"
                 .descriptor
                 .cwd;
             Ok(ServerResponse::ViewImage {
-                resource: load_image_file_bounded(execution.files(), path, cwd)?.into(),
+                resource: load_image_file_bounded(
+                    execution.files_for(owner),
+                    if other_account {
+                        in_home_of(owner, path)?
+                    } else {
+                        path
+                    },
+                    cwd,
+                )?
+                .into(),
             })
         }
         ClientRequest::PtyStart {
@@ -1724,6 +1758,49 @@ on its model profile to attach images"
             Ok(ServerResponse::Updated { session })
         }
         ClientRequest::Open { .. } => bail!("connection is already open"),
+    }
+}
+
+/// Refuse, for a client of another account than the daemon's, what the
+/// daemon would carry out itself and so as its own account. Everything a
+/// session does for another account goes through that account's executor;
+/// these do not yet (stage E5 of docs/fabric-executor-design.md), and the
+/// skill store is the operator's.
+fn refuse_what_the_daemon_would_do_itself(request: &ClientRequest) -> Result<()> {
+    let what = match request {
+        ClientRequest::Submit {
+            input: crate::TurnInput::Shell { .. },
+            ..
+        } => "`$` commands",
+        ClientRequest::PtyStart { .. } => "interactive programs",
+        ClientRequest::CompleteShell { .. } => "shell completion",
+        ClientRequest::SkillInspect { .. }
+        | ClientRequest::SkillInstall { .. }
+        | ClientRequest::SkillRemove { .. } => {
+            bail!(
+                "the skill store is managed by this session host's own account, not by the \
+                 accounts it serves"
+            )
+        }
+        _ => return Ok(()),
+    };
+    bail!(
+        "{what} are not available from this account yet: this session host runs them itself, \
+         as its own account, and does nothing for another account except through that \
+         account's executor"
+    )
+}
+
+/// `path` with a leading `~` as the home directory of the account `uid`,
+/// from the account database: the daemon's own `$HOME` is not that
+/// account's.
+fn in_home_of(uid: u32, path: PathBuf) -> Result<PathBuf> {
+    if path == Path::new("~") {
+        return xshell_platform::home_of(uid);
+    }
+    match path.strip_prefix("~/") {
+        Ok(rest) => Ok(xshell_platform::home_of(uid)?.join(rest)),
+        Err(_) => Ok(path),
     }
 }
 
@@ -2193,6 +2270,96 @@ fn system_user() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// For a client of another account, the daemon refuses what it would
+    /// carry out itself, and so as its own account, and lets through what
+    /// goes to that account's executor.
+    #[test]
+    fn what_the_daemon_would_do_itself_is_refused_for_another_account() {
+        let id = || "session".to_owned();
+        let refused = |request: ClientRequest, words: &str| {
+            let error = refuse_what_the_daemon_would_do_itself(&request).unwrap_err();
+            assert!(format!("{error:#}").contains(words), "{error:#}");
+        };
+        refused(
+            ClientRequest::Submit {
+                session_id: id(),
+                input: crate::TurnInput::Shell {
+                    command: "id".into(),
+                },
+                approval: xshell_execution::ApprovalPolicy::Ask,
+                limits: None,
+                policy: None,
+            },
+            "`$` commands are not available",
+        );
+        refused(
+            ClientRequest::PtyStart {
+                session_id: id(),
+                command: "vi".into(),
+                size: crate::PtySize {
+                    rows: 24,
+                    columns: 80,
+                },
+                terminal_type: None,
+            },
+            "interactive programs are not available",
+        );
+        refused(
+            ClientRequest::CompleteShell {
+                session_id: id(),
+                line: "ls ".into(),
+                cursor: 3,
+            },
+            "shell completion",
+        );
+        refused(
+            ClientRequest::SkillRemove {
+                name: "skill".into(),
+                version: None,
+            },
+            "the skill store is managed by this session host's own account",
+        );
+        // An agent turn goes to the owner's executor, so it is let through
+        // here, and so is everything that only reads the daemon's own state.
+        for request in [
+            ClientRequest::Submit {
+                session_id: id(),
+                input: crate::TurnInput::Agent {
+                    message: "hello".into(),
+                    images: Vec::new(),
+                },
+                approval: xshell_execution::ApprovalPolicy::Ask,
+                limits: None,
+                policy: None,
+            },
+            ClientRequest::List,
+            ClientRequest::SkillList,
+            ClientRequest::Snapshot { session_id: id() },
+            ClientRequest::PtyClose { session_id: id() },
+        ] {
+            refuse_what_the_daemon_would_do_itself(&request).unwrap();
+        }
+    }
+
+    /// `~` for another account is that account's home, not the daemon's.
+    #[test]
+    fn a_tilde_is_the_owners_home() {
+        let own = xshell_platform::effective_uid();
+        let home = xshell_platform::home_of(own).unwrap();
+        assert!(home.is_absolute());
+        assert_eq!(in_home_of(own, "~".into()).unwrap(), home);
+        assert_eq!(
+            in_home_of(own, "~/notes/a.txt".into()).unwrap(),
+            home.join("notes/a.txt")
+        );
+        // Anything else is left as it is: `~user` and a `~` further in.
+        for path in ["/srv/work", "relative/~", "~other/x"] {
+            assert_eq!(in_home_of(own, path.into()).unwrap(), Path::new(path));
+        }
+        // An account that is not in the database has no home to use.
+        assert!(in_home_of(u32::MAX - 7, "~".into()).is_err());
+    }
 
     /// Read one request from `reader` with a short request clock.
     fn read_bytes(
