@@ -17,6 +17,7 @@ clap.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+xshell-execution = { path = "../xshell-execution" }
 xshell-platform = { path = "../xshell-platform" }
 
 [dev-dependencies]

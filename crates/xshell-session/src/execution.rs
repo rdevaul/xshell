@@ -82,6 +82,9 @@ pub struct DaemonPolicy {
     /// How sessions' shell commands are started: by the daemon itself, or
     /// through an executor (docs/fabric-executor-design.md).
     pub runner: Arc<dyn xshell_execution::ShellRunner>,
+    /// Who opens what sessions' read-only tools read: the daemon itself, or
+    /// an executor.
+    pub files: Arc<dyn xshell_execution::FileOpener>,
 }
 
 /// A compiled-in [`ContextProvider`], as the daemon's policy holds it.
@@ -118,6 +121,7 @@ impl Default for DaemonPolicy {
             protected_paths: Vec::new(),
             skills: None,
             runner: Arc::new(xshell_execution::AmbientRunner),
+            files: Arc::new(xshell_execution::DirectOpener),
         }
     }
 }
@@ -941,6 +945,7 @@ with `cd`",
                                 .reserving(context_bytes),
                         )
                         .with_message_images(images);
+                    policy = policy.with_files(Arc::clone(&self.inner.policy.files));
                     let runner = Arc::clone(&self.inner.policy.runner);
                     policy = policy.with_shell(match &self.inner.policy.skills {
                         // A command that names a skill's directory runs only

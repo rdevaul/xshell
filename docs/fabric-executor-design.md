@@ -1,8 +1,9 @@
 # Per-user executors: design and staged plan
 
-**Status:** stages E1 to E2c are implemented. The agent's `run_shell`
-commands run through an executor by default, which a same-account daemon
-starts for itself. Everything from E3 on is proposed and not built.
+**Status:** stages E1 to E2c are implemented, and E4a: the agent's
+`run_shell` commands and the read-only file tools go through an executor,
+which a same-account daemon starts for itself. Writes (E4b) and everything
+from E3 on are proposed and not built.
 **Updated:** 1 January 2027. The decisions of 31 December are in §11.
 
 ## 1. Summary
@@ -265,10 +266,34 @@ it may lack access the user has, and it may have access the user lacks.
 | Signed skills | The daemon's own store | Unchanged: the store is the service account's, which is an improvement, since no command can alter it |
 
 For the file tools the order matters. The sensitive-path and blocked-path
-decisions are made on the path the walk actually opened. The executor must
-therefore report the resolved path before the content is released, and the
-daemon decides on that. A request that says "read this path" and returns
-content in one step would move the decision into the executor.
+decisions are made on the path the walk actually opened, and the read uses
+that same open object, so nothing can be swapped between the check and the
+read (F5).
+
+**Reads: the executor hands over the open descriptor (E4a).** The executor
+does the confined walk and the open, as the person, and passes the daemon
+the open descriptor itself over the socket, with the path the walk took and
+the identities it passed. It sends no content and applies no rule. The
+daemon classifies and blocks from what is reported, asks for approval where
+that is needed, and then reads from the descriptor it was handed.
+
+- The check-then-read guarantee is the one the daemon has today, because
+  the descriptor it decides about is the one it reads.
+- The daemon checks what it was handed for itself: the object must be of
+  the kind it asked for, and must be the one the report names.
+- A path resolves or fails through an executor exactly as it does directly,
+  message for message; a test compares the two across the refusals.
+- With no executor answering, the read fails. Nothing else opens the file.
+
+A descriptor gives the daemon a way to read a file its own account could
+not open. That is the purpose, and it widens nothing: a daemon that can ask
+an executor to run a command could already read any file the person can.
+
+**Writes: the executor does them (E4b).** A descriptor does not carry over
+for writes. Creating a file through a directory the executor opened would be
+checked against the daemon's account, and the file would belong to the
+service account. So the executor resolves the target and reports it, the
+daemon decides, and the executor then writes. Not built.
 
 **Until E4 is done a daemon under a separate account cannot serve file
 tools**, so the high-security profile cannot be offered before then. E1 to
@@ -445,13 +470,14 @@ profile on is a separate design (rdevaul/xshell#238).
 | E2b | Processes a command leaves running behave as on the direct path: ended after the grace if they hold its output, otherwise jobs | E2 |
 | E2c | The executor built into `xshelld`; on by default; the direct path deprecated and kept only for root, embedding programs and `enabled = false` | E2b |
 | E3 | Clients from other accounts: `client_uids`, `owner_uid` on sessions, per-owner listing, `service_uid` on the client, protocol version | — |
-| E4 | File tools, working directory and context files through the executor, with the decision kept in the daemon | E1 |
+| E4a | The read-only file tools through the executor: it opens and hands over the descriptor, the daemon decides and reads | E1 |
+| E4b | Writes through the executor; the working directory and context files | E4a |
 | E5 | `$` commands, interactive programs and completion through the executor | E1 |
 | E6 | The executor's own audit record | E1 |
 | A1 | Always-ask rules in the approval policy: calls that prompt even in `auto` | — |
-| E7 | The high-security profile's start-up checks; `$` commands and interactive programs refused unless E5 is in | E3, E4, E6, A1 |
+| E7 | The high-security profile's start-up checks; `$` commands and interactive programs refused unless E5 is in | E3, E4b, E6, A1 |
 | E8 | Setup: accounts, services, the rendezvous directory, profiles, and enabling a person (`adduser`) | E7 |
-| E9 | Remove the daemon's direct spawning; a daemon that cannot use an executor refuses to start | E2c, E4, E5 |
+| E9 | Remove the daemon's direct spawning; a daemon that cannot use an executor refuses to start | E2c, E4b, E5 |
 
 **Trying E1 by hand.** As the person, with `SERVICE_UID` the account the
 relay will run under:
@@ -471,9 +497,15 @@ The command prints the person's uid, not the service account's, and runs in
 a directory the service account may be unable to enter.
 
 **What runs through an executor so far.** The agent's `run_shell` commands
+and the read-only file tools (`read_file`, `list_directory`, `view_image`)
 go through an executor, which the daemon starts for itself when none
-answers (§11, decision 6). Not yet through it: `$` commands a person types,
-interactive programs, and the file tools (E4, E5). With E2b, what a command
+answers (§11, decision 6). Not yet through it: `write_file` and
+`edit_file`, the working directory and context files (E4b), and `$`
+commands a person types and interactive programs (E5).
+
+**A known gap.** A daemon does not yet restart an executor it started. If
+that executor ends while the daemon runs, commands and reads fail, saying no
+executor answers, until the daemon is restarted. With E2b, what a command
 leaves running behaves as on the direct path (§4).
 
 With E2c an executor is the default and needs nothing installed (§11,

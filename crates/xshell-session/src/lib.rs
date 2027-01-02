@@ -35,7 +35,7 @@ pub use credentials::{
     parse_config_toml,
 };
 pub use execution::{ContextSource, DaemonPolicy, ExecutionCoordinator};
-pub use executor::{ExecutorConfig, ExecutorRunner, ManagedExecutor};
+pub use executor::{ExecutorConfig, ExecutorFiles, ExecutorRunner, ManagedExecutor};
 pub use model::{
     AccessMode, AgentTurnPhase, ApprovalReply, ApprovalUnauthorized, AttachmentRole,
     CapacityExhausted, DAEMON_PROBE_SCHEMA_VERSION, DEFAULT_MAX_CONCURRENT_TURNS,

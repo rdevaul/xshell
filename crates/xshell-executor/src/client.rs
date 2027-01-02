@@ -202,3 +202,58 @@ pub fn hold(
         }
     }
 }
+
+/// Have the executor at `socket`, which `expect_uid` must be serving, open
+/// an object for a read-only tool, and take the open descriptor it hands
+/// over. The descriptor is checked before it is returned: it must be an
+/// object of the kind asked for, and the one the executor's report names.
+/// An error's message is the tool's own when the executor could not open
+/// the path.
+pub fn open(
+    socket: &std::path::Path,
+    expect_uid: u32,
+    request: &crate::OpenRequest,
+) -> Result<xshell_execution::Opened> {
+    let stream = UnixStream::connect(socket).with_context(|| {
+        format!(
+            "no executor answers at {} (is xshell-executor running for uid {expect_uid}?)",
+            socket.display()
+        )
+    })?;
+    let peer = xshell_platform::peer_uid(&stream)
+        .with_context(|| format!("cannot identify who serves {}", socket.display()))?;
+    if peer != expect_uid {
+        bail!(
+            "{} is served by uid {peer}, not by uid {expect_uid}; nothing was sent to it",
+            socket.display()
+        );
+    }
+    Frame::Open(request.clone()).write(&stream)?;
+    // The descriptor comes with the first byte of the answer.
+    let mut first = vec![0_u8; 64 * 1024];
+    let (read, descriptor) = xshell_platform::passing::receive_with_descriptor(&stream, &mut first)
+        .context("cannot read the executor's answer")?;
+    first.truncate(read);
+    let frame = Frame::read(std::io::Cursor::new(first).chain(&stream))?
+        .context("the executor closed the connection without answering")?;
+    match frame {
+        Frame::Opened(report) => {
+            let descriptor =
+                descriptor.context("the executor reported an open object but sent none")?;
+            let (kind, identity) = xshell_execution::inspect_descriptor(&descriptor)?;
+            if kind != Some(request.kind) {
+                bail!("the executor sent an object of another kind than was asked for");
+            }
+            if !report.identities.contains(&identity) {
+                bail!("the executor sent an object its own report does not name");
+            }
+            Ok(xshell_execution::Opened {
+                descriptor,
+                path: report.path,
+                identities: report.identities,
+            })
+        }
+        Frame::Refused(message) => Err(anyhow::anyhow!(message)),
+        _ => bail!("unexpected answer from the executor"),
+    }
+}
