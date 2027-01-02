@@ -172,13 +172,14 @@ socket itself is connectable by anyone, because a person cannot grant access
 to one other account without sharing a group with it. Access is decided by
 the peer check in §3, not by the file's mode.
 
-**Home lab: one shared directory.** The executor listens on
+**Standard: one shared directory.** The executor listens on
 `<rendezvous>/<uid>.sock`. The directory is world-writable with the sticky
 bit, like `/tmp`: anyone may create their socket there and nobody may remove
 another's. Another account can create `<uid>.sock` first. The daemon then
 finds the wrong account serving it and refuses, so this can deny service to
 that person but cannot run anything or receive any request. That is accepted
-for a home lab, where the accounts on the machine are the owner's own.
+for a Standard deployment, where the accounts on the machine are the
+owner's own.
 
 **High security: one subdirectory per person.** The executor listens on
 `<rendezvous>/<uid>/executor.sock`. The rendezvous directory is not writable
@@ -201,7 +202,7 @@ It also says what it grants: the person's sessions use the session host's
 model credentials, which belong to the host and not to whoever set it up.
 
 It changes nothing else, and running it again for the same person is
-harmless. A matching `deluser` removes the three entries. A home-lab
+harmless. A matching `deluser` removes the three entries. A Standard
 deployment does not need it.
 
 **The relay.** `run_shell` today builds a command line and supervises the
@@ -392,6 +393,22 @@ protocol, so nothing above it changes. It is deliberately not first: it adds
 privileged code, and a compromised daemon could then act as any permitted
 account at any time.
 
+## 10a. Not designed: work across a link that is not there
+
+A client reaches another machine's daemon over an interactive stream, SSH
+or another program that keeps the same contract (`remote_transport`,
+docs/session-fabric.md). Where the link stores and forwards, or is there
+only some of the time, that does not work: requests wait for replies,
+approvals time out, terminals are live.
+
+Work across such a link would be a different thing, closer to messages
+passed between headless runs than to a session: a job sent out signed, run
+where it arrives under a policy in which whatever would ask is denied, and
+a signed result sent back whenever a path exists. Who signs, and what a
+host accepts from whom, replace the peer credentials everything here
+rests on. It is an aspiration, not a plan: nothing here is built for it,
+and nothing here should make it harder.
+
 ## 11. Decisions and what stays open
 
 Decided on 31 December 2026:
@@ -408,7 +425,7 @@ Decided on 31 December 2026:
 3. **No executor, no run.** A turn whose owner has no executor running
    fails with a message saying so. Nothing starts an executor on demand in
    this tier.
-4. **One code path.** A home-lab deployment uses the executor too, with the
+4. **One code path.** A Standard deployment uses the executor too, with the
    daemon and the person as the same account. Once E2 to E5 are in, the
    daemon's own direct spawning is removed rather than kept as a second
    path.
@@ -416,7 +433,7 @@ Decided on 31 December 2026:
 
 Decided on 31 December 2026, later the same day:
 
-6. **A same-account daemon starts its own executor.** An existing home-lab
+6. **A same-account daemon starts its own executor.** An existing Standard
    install has a daemon and no executor, so without this every turn would
    fail after an upgrade. When the daemon and the person are one account
    and no executor answers on the socket, `xshelld` starts
@@ -431,7 +448,7 @@ Decided on 31 December 2026, later the same day:
      a service of its own takes precedence.
    - Because the executor is the daemon's child, the agent's commands are
      still the daemon's descendants, and the rule that refuses control
-     connections from descendants (F27) keeps covering them. A home lab
+     connections from descendants (F27) keeps covering them. A Standard deployment
      therefore does not lose that protection; a separate-account deployment
      does (§3).
    - A daemon under a separate account never does this. It cannot become
@@ -459,7 +476,7 @@ Decided on 31 December 2026, later the same day:
    E9 removes the direct path. A daemon in one of these cases will then
    refuse to start, which is what the message says.
 
-**A home lab needs no root.** The daemon and the executor are ordinary user
+**A Standard deployment needs no root.** The daemon and the executor are ordinary user
 services, or a foreground process each, and the socket lives in the
 daemon's own state directory. The one step that can need an administrator
 is unrelated to executors and exists today: keeping a user service running
@@ -472,13 +489,15 @@ Still open:
 - **Starting an executor for someone who is not logged in** (decision 3):
   lingering on Linux, and whatever macOS allows outside a login session.
   The privileged tier in §10 is the other answer.
-- **One name for the other profile.** This document says home lab; the
-  onboarding design says Standard.
 - **Existing sessions at the switch to high security.** Proposed in the
   onboarding design: start empty and leave the old sessions in the person's
   account.
 
 ## 12. The high-security profile
+
+The two profiles are called **High security** and **Standard** wherever a
+person sees one. Standard is the same-account deployment this document
+earlier called a home lab.
 
 `[session_fabric] profile = "high-security"`. The daemon checks these when
 it starts and refuses to start if any fails, naming each one:
@@ -495,10 +514,19 @@ it starts and refuses to start if any fails, naming each one:
 - No model profile reads a credential that a client account could read.
 - **Nothing the daemon runs can be replaced by a client.** Its own program,
   every directory above it, its configuration file, its service definition
-  and the program of each `api_key_command` are owned by neither a client
-  account nor a group a client is in, and are not writable by others. A
-  client that could replace any of them would have the credentials at the
-  next restart.
+  and the program of each `api_key_command` are ones no client can write
+  or replace. A client that could would have the credentials at the next
+  restart. The test is whether a client can write, not who is named:
+  - the owner is not a client account;
+  - if the group may write, no client is in that group;
+  - others may not write;
+  - and an access-control list, which can grant more than those bits say
+    (macOS), is either evaluated the same way or refuses the check.
+
+  The daemon works this out from what it reads; it cannot try a write as
+  someone else. Ownership by a group a client is in is not itself a
+  failure: `/Library/Application Support` is `root:admin` on macOS and
+  the group cannot write there.
 - **No client is in a group equivalent to root.** The list is fixed per
   platform, such as `docker`, `lxd` and `disk` on Linux. Group membership
   is readable by anyone, so the daemon can check it.
@@ -517,7 +545,7 @@ without the daemon noticing, and the documentation has to say so.
 **Upgrades.** Once the programs belong to an administrator, so does every
 upgrade of them. Setup is also the upgrade path.
 
-The setup wizard writes this profile or a home-lab one. The checks do not
+The setup wizard writes this profile or a Standard one. The checks do not
 depend on the wizard having run. What a person sees when they turn the
 profile on is a separate design (rdevaul/xshell#238).
 
