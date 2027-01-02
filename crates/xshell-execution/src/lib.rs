@@ -59,7 +59,8 @@ pub use policy::{
     PolicyList, RuledDecision, default_decision, policy_identity,
 };
 pub use prepared::{
-    DirectOpener, FileOpener, ObjectKind, Opened, inspect_descriptor, open_confined,
+    DirectOpener, FileOpener, MAX_EDIT_BYTES, ObjectKind, Opened, WriteReport, WriteSession,
+    inspect_descriptor, open_confined, prepare_write_session,
 };
 pub use provider::{
     MAX_PROVIDED_TOOLS, ProvidedTool, RegisteredTool, ToolAccess, ToolApproval, ToolContext,

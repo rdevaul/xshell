@@ -82,6 +82,147 @@ pub trait FileOpener: Send + Sync + std::fmt::Debug {
     /// Open `requested` beneath `root` as an object of `kind` by the
     /// confined walk (see the module documentation).
     fn open(&self, root: &Path, requested: &str, kind: ObjectKind) -> Result<Opened>;
+
+    /// Resolve `requested` beneath `root` as a file to create or replace
+    /// (or, with `must_exist`, to change in place), and hold it until it is
+    /// written or dropped. Nothing is changed yet.
+    fn prepare_write(
+        &self,
+        root: &Path,
+        requested: &str,
+        must_exist: bool,
+    ) -> Result<Box<dyn WriteSession>>;
+}
+
+/// Where a write will land, as resolved when it was prepared. Whether it
+/// may go ahead is decided from this.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteReport {
+    /// The canonical absolute path the file will have.
+    pub path: PathBuf,
+    /// Whether the file existed when the write was prepared.
+    pub exists: bool,
+    /// Whether it was prepared for a change to an existing file.
+    pub must_exist: bool,
+    /// The existing directories on the way to the target, and the file
+    /// itself when it exists.
+    pub identities: Vec<(u64, u64)>,
+}
+
+/// A write that has been resolved and is held, by whoever will carry it
+/// out, until it is written or dropped. What is written is what was
+/// resolved: a directory moved or a file swapped in the meantime fails the
+/// write rather than redirecting it (F37).
+pub trait WriteSession: Send + std::fmt::Debug {
+    fn report(&self) -> &WriteReport;
+
+    /// Create the missing directories and write `bytes` as the file, all
+    /// at once or not at all. Returns whether the file was created.
+    fn write(self: Box<Self>, bytes: &[u8]) -> Result<bool>;
+
+    /// The existing file's text, for a change in place: at most
+    /// [`MAX_EDIT_BYTES`], and UTF-8.
+    fn read_existing(&mut self) -> Result<String>;
+
+    /// Write `text` in place of the file [`Self::read_existing`] read.
+    fn replace_existing(self: Box<Self>, text: &str) -> Result<()>;
+}
+
+/// A write this process prepared and will carry out itself.
+#[derive(Debug)]
+struct LocalWrite {
+    target: WriteTarget,
+    report: WriteReport,
+    /// The mode of the file `read_existing` read.
+    mode: Option<libc::mode_t>,
+}
+
+impl WriteSession for LocalWrite {
+    fn report(&self) -> &WriteReport {
+        &self.report
+    }
+
+    fn write(self: Box<Self>, bytes: &[u8]) -> Result<bool> {
+        self.target.write(bytes)
+    }
+
+    fn read_existing(&mut self) -> Result<String> {
+        let (text, mode) = self.target.read_existing()?;
+        self.mode = Some(mode);
+        Ok(text)
+    }
+
+    fn replace_existing(self: Box<Self>, text: &str) -> Result<()> {
+        let mode = self
+            .mode
+            .context("the file was not read before it was replaced")?;
+        self.target.replace_existing(text, mode)
+    }
+}
+
+/// Resolve `requested` beneath `root` for a write by this process, without
+/// classifying it.
+pub fn prepare_write_session(
+    root: &Path,
+    requested: &str,
+    must_exist: bool,
+) -> Result<Box<dyn WriteSession>> {
+    let target = prepare_write(root, requested, &SensitivePaths::none(), must_exist)?;
+    let report = WriteReport {
+        path: target.path.clone(),
+        exists: target.exists,
+        must_exist: target.must_exist,
+        identities: target.identities.clone(),
+    };
+    Ok(Box::new(LocalWrite {
+        target,
+        report,
+        mode: None,
+    }))
+}
+
+/// A prepared write, classified: what the approval rules decide about and
+/// what the write tools carry out.
+#[derive(Debug)]
+pub(crate) struct PreparedWrite {
+    session: Box<dyn WriteSession>,
+    sensitive: bool,
+}
+
+impl PreparedWrite {
+    /// Classify a prepared write: a sensitive path, or one of the files
+    /// that run code or change how tools behave.
+    pub(crate) fn classify(session: Box<dyn WriteSession>, sensitive: &SensitivePaths) -> Self {
+        let path = &session.report().path;
+        let sensitive = sensitive.matches(path) || write_targets().matches(path);
+        Self { session, sensitive }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.session.report().path
+    }
+
+    pub(crate) fn sensitive(&self) -> bool {
+        self.sensitive
+    }
+
+    pub(crate) fn identities(&self) -> &[(u64, u64)] {
+        &self.session.report().identities
+    }
+
+    pub(crate) fn exists(&self) -> bool {
+        self.session.report().exists
+    }
+
+    pub(crate) fn must_exist(&self) -> bool {
+        self.session.report().must_exist
+    }
+
+    /// The write itself, to carry out.
+    pub(crate) fn into_session(self) -> Box<dyn WriteSession> {
+        self.session
+    }
 }
 
 /// Opens in this process, as the account it runs under.
@@ -91,6 +232,15 @@ pub struct DirectOpener;
 impl FileOpener for DirectOpener {
     fn open(&self, root: &Path, requested: &str, kind: ObjectKind) -> Result<Opened> {
         open_confined(root, requested, kind)
+    }
+
+    fn prepare_write(
+        &self,
+        root: &Path,
+        requested: &str,
+        must_exist: bool,
+    ) -> Result<Box<dyn WriteSession>> {
+        prepare_write_session(root, requested, must_exist)
     }
 }
 
@@ -522,7 +672,7 @@ fn file_type(status: &libc::stat) -> libc::mode_t {
 }
 
 /// Largest file `edit_file` reads in order to change it.
-pub(crate) const MAX_EDIT_BYTES: usize = 8 << 20;
+pub const MAX_EDIT_BYTES: usize = 8 << 20;
 
 /// Where a write tool will write, resolved for authorization before anything
 /// is created (the write counterpart of [`PreparedObject`]).
@@ -545,6 +695,9 @@ pub(crate) struct WriteTarget {
     missing: Vec<OsString>,
     name: OsString,
     path: PathBuf,
+    /// Only for a target prepared with patterns to match, as tests do: a
+    /// session's write is classified by [`PreparedWrite`].
+    #[cfg_attr(not(test), allow(dead_code))]
     sensitive: bool,
     exists: bool,
     must_exist: bool,
@@ -666,6 +819,9 @@ fn is_not_found(error: &anyhow::Error) -> bool {
         .any(|cause| cause.kind() == io::ErrorKind::NotFound)
 }
 
+/// What the tests ask a target directly. Outside them a target is reached
+/// through its [`WriteSession`] and [`PreparedWrite`].
+#[cfg(test)]
 impl WriteTarget {
     /// The canonical absolute path the file will have.
     pub(crate) fn path(&self) -> &Path {
@@ -676,22 +832,12 @@ impl WriteTarget {
         self.sensitive
     }
 
-    /// Whether the file existed when the target was prepared.
-    /// As [`PreparedObject::identities`]: the existing directories on the
-    /// way to the target, and the file itself when it exists.
-    pub(crate) fn identities(&self) -> &[(u64, u64)] {
-        &self.identities
-    }
-
     pub(crate) fn exists(&self) -> bool {
         self.exists
     }
+}
 
-    /// Whether the target was prepared for an edit of an existing file.
-    pub(crate) fn must_exist(&self) -> bool {
-        self.must_exist
-    }
-
+impl WriteTarget {
     /// Create the missing directories, then write `bytes` to a new file
     /// beside the target and move it into place. Returns whether the file was
     /// created.
@@ -726,7 +872,17 @@ impl WriteTarget {
     /// Read the existing file (at most [`MAX_EDIT_BYTES`]), pass its text to
     /// `change`, and write what it returns in place of the file, as
     /// [`Self::write`] does.
+    #[cfg(test)]
     pub(crate) fn edit<T>(self, change: impl FnOnce(&str) -> Result<(String, T)>) -> Result<T> {
+        let (text, mode) = self.read_existing()?;
+        let (changed, outcome) = change(&text)?;
+        self.replace_existing(&changed, mode)?;
+        Ok(outcome)
+    }
+
+    /// The existing file's text (at most [`MAX_EDIT_BYTES`], and UTF-8) and
+    /// its mode, for a change in place.
+    fn read_existing(&self) -> Result<(String, libc::mode_t)> {
         self.check_in_place()?;
         let file = open_file_at(self.directory.as_raw_fd(), &self.name, libc::O_RDONLY)
             .map_err(|error| self.open_error(error))?;
@@ -748,11 +904,14 @@ impl WriteTarget {
         }
         let text = String::from_utf8(bytes)
             .map_err(|_| anyhow::anyhow!("{} is not UTF-8 text", self.path.display()))?;
-        let (changed, outcome) = change(&text)?;
-        drop(file);
+        Ok((text, mode))
+    }
+
+    /// Write `text` in place of the existing file, keeping `mode`.
+    fn replace_existing(self, text: &str, mode: libc::mode_t) -> Result<()> {
+        self.check_in_place()?;
         let directory = duplicate(&self.directory)?;
-        self.replace(&directory, changed.as_bytes(), Some(mode), false)?;
-        Ok(outcome)
+        self.replace(&directory, text.as_bytes(), Some(mode), false)
     }
 
     /// Write `bytes` to a temporary file in `directory`, flush it to disk,

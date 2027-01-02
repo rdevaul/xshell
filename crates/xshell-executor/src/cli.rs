@@ -73,6 +73,22 @@ pub enum Mode {
         /// The file to open.
         path: String,
     },
+    /// Have an executor write standard input as a file: what a session host
+    /// does for a write tool, for trying by hand.
+    #[command(hide = true)]
+    Write {
+        /// The executor's socket.
+        #[arg(long)]
+        socket: PathBuf,
+        /// The account that must be serving the socket.
+        #[arg(long)]
+        expect_uid: u32,
+        /// The directory the path must stay beneath.
+        #[arg(long)]
+        root: PathBuf,
+        /// The file to write.
+        path: String,
+    },
     /// Started by `relay` when a command exits leaving processes running:
     /// holds the connection given as standard input until they have gone.
     #[command(hide = true)]
@@ -119,6 +135,29 @@ pub fn run(mode: Mode, own: Vec<OsString>) -> Result<i32> {
             eprintln!("opened {}", opened.path.display());
             let mut file = std::fs::File::from(opened.descriptor);
             std::io::copy(&mut file, &mut std::io::stdout())?;
+            Ok(0)
+        }
+        Mode::Write {
+            socket,
+            expect_uid,
+            root,
+            path,
+        } => {
+            let session = crate::prepare_write(
+                &socket,
+                expect_uid,
+                &crate::WriteRequest {
+                    version: PROTOCOL_VERSION,
+                    root,
+                    path,
+                    must_exist: false,
+                },
+            )?;
+            eprintln!("would write {}", session.report().path.display());
+            let mut content = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::stdin(), &mut content)?;
+            let created = session.write(&content)?;
+            eprintln!("{}", if created { "created" } else { "replaced" });
             Ok(0)
         }
         Mode::Hold => {

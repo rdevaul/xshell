@@ -113,6 +113,24 @@ impl xshell_execution::FileOpener for ExecutorFiles {
             },
         )
     }
+
+    fn prepare_write(
+        &self,
+        root: &Path,
+        requested: &str,
+        must_exist: bool,
+    ) -> Result<Box<dyn xshell_execution::WriteSession>> {
+        xshell_executor::prepare_write(
+            &self.socket,
+            self.owner_uid,
+            &xshell_executor::WriteRequest {
+                version: xshell_executor::PROTOCOL_VERSION,
+                root: root.to_owned(),
+                path: requested.to_owned(),
+                must_exist,
+            },
+        )
+    }
 }
 
 /// How to start this daemon's own executor.
