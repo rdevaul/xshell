@@ -533,6 +533,14 @@ xshell-executor relay --socket /tmp/xshell-exec/OWNER_UID.sock \
 The command prints the person's uid, not the service account's, and runs in
 a directory the service account may be unable to enter.
 
+**When a daemon is killed.** It cannot end its executor, which notices a
+moment later and exits; until then it still answers. The daemon started
+next in that state directory would take it for an executor someone runs for
+it, and be left with none. So a daemon records the pid of the executor it
+starts, and the next one tells that process to go, if it is the one
+answering, before starting its own. An executor a person runs themselves is
+not recorded and is left alone.
+
 **What runs through an executor so far.** The agent's `run_shell` commands
 and its file tools, the check of a session's working directory, and the
 files and images a person asks to see, go through an executor, which the

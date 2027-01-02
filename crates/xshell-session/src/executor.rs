@@ -139,6 +139,9 @@ struct Launch {
     program: Vec<OsString>,
     socket: PathBuf,
     uid: u32,
+    /// Where the pid of the executor this daemon started is recorded, for
+    /// the daemon that follows it (see [`retire_leftover`]).
+    pid_file: PathBuf,
 }
 
 impl Launch {
@@ -178,7 +181,68 @@ impl Launch {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        // Not fatal: without the record, the next daemon falls back to
+        // waiting out an executor this one leaves behind.
+        if let Err(error) = std::fs::write(&self.pid_file, child.id().to_string()) {
+            eprintln!(
+                "xshelld warning: cannot record the executor's pid in {}: {error}",
+                self.pid_file.display()
+            );
+        }
         Ok(child)
+    }
+}
+
+/// The file, in the state directory, that names the executor its daemon
+/// started.
+const PID_FILE: &str = "executor.pid";
+
+/// How long an executor an earlier daemon left behind is given to go.
+const RETIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The pid of the executor answering at `socket` for `uid`, if one does.
+fn answering_pid(socket: &Path, uid: u32) -> Option<u32> {
+    let stream = UnixStream::connect(socket).ok()?;
+    (xshell_platform::peer_uid(&stream).ok()? == uid)
+        .then(|| xshell_platform::peer_pid(&stream).ok())
+        .flatten()
+}
+
+/// End the executor an earlier daemon in this state directory started, if
+/// it is still answering.
+///
+/// A daemon that is killed cannot end its executor, which notices a moment
+/// later and exits. Until then it answers, and a daemon started in that
+/// moment would take it for an executor someone runs for it, use it, and
+/// be left with none and nothing to start another. So it is told to go,
+/// and this daemon starts its own. Only the process the earlier daemon
+/// recorded is touched, and only while it is the one answering: an
+/// executor a person runs themselves is left alone.
+fn retire_leftover(socket: &Path, uid: u32, pid_file: &Path) {
+    let Some(recorded) = std::fs::read_to_string(pid_file)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+    else {
+        return;
+    };
+    let _ = std::fs::remove_file(pid_file);
+    let deadline = Instant::now() + RETIRE_TIMEOUT;
+    let mut told = false;
+    while answering_pid(socket, uid) == Some(recorded) {
+        if !told {
+            // SAFETY: kill(2) with a pid and a signal number; the pid is
+            // the process answering at this account's own executor socket.
+            unsafe { libc::kill(recorded as libc::pid_t, libc::SIGTERM) };
+            told = true;
+        }
+        if Instant::now() >= deadline {
+            eprintln!(
+                "xshelld warning: the executor an earlier xshelld started (pid {recorded}) is                  still answering at {}",
+                socket.display()
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -401,6 +465,8 @@ pub fn prepare(
         socket: socket.clone(),
         owner_uid: own,
     });
+    let pid_file = state_directory.join(PID_FILE);
+    retire_leftover(&socket, own, &pid_file);
     // An executor this account already runs is used as it is.
     if answers(&socket, own) {
         return Ok(Some(Prepared {
@@ -413,6 +479,7 @@ pub fn prepare(
         program,
         socket,
         uid: own,
+        pid_file,
     };
     let child = launch.start()?;
     Ok(Some(Prepared {

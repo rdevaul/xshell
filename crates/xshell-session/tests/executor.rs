@@ -347,6 +347,32 @@ fn read_only_tools_read_through_the_executor_and_fail_without_it() {
     gone(open_session(&socket, &work, &[]).map(|_| ()).unwrap_err());
 }
 
+/// A daemon that is killed leaves its executor behind for a moment, still
+/// answering. The daemon started next in the same state directory does not
+/// take that one for an executor to use: it would be gone a moment later,
+/// with nothing to start another. It starts its own.
+#[test]
+fn a_restarted_daemon_does_not_keep_the_executor_its_predecessor_left() {
+    if !runnable() {
+        return;
+    }
+    let temporary = TempDir::new().unwrap();
+    let work = temporary.path().canonicalize().unwrap();
+    let (mut first_daemon, socket) = daemon(&temporary, "");
+    let first = executor_pid(&run_shell(&socket, &work, "echo \"executor=$PPID\""));
+    // Killed, with no chance to end its executor.
+    first_daemon.kill().unwrap();
+    first_daemon.wait().unwrap();
+    let (child, socket) = daemon(&temporary, "");
+    let _second_daemon = Daemon(child);
+    // Longer than the first executor takes to notice its daemon has gone.
+    std::thread::sleep(Duration::from_secs(1));
+    let second = executor_pid(&run_shell(&socket, &work, "echo \"executor=$PPID\""));
+    assert_ne!(second, first);
+    assert!(!alive(first));
+    assert!(alive(second));
+}
+
 /// An executor the daemon started is started again if it ends, so one
 /// crash does not stop every later command and read.
 #[test]
