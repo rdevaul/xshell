@@ -1,10 +1,10 @@
 # Per-user executors: design and staged plan
 
-**Status:** stages E1 to E2c, A1, E4a and the writes of E4b are
-implemented: the agent's `run_shell` commands and all of its file tools go
-through an executor, which a same-account daemon starts for itself. The
-working directory and context files (the rest of E4b) and everything from
-E3 on are proposed and not built.
+**Status:** stages E1 to E2c, A1, E4a and E4b are implemented: the
+agent's `run_shell` commands, all of its file tools, the files a person
+asks to see and the check of a session's working directory go through an
+executor, which a same-account daemon starts for itself. Everything from E3
+on is proposed and not built.
 **Updated:** 1 January 2027. The decisions of 31 December are in §11.
 
 ## 1. Summary
@@ -317,10 +317,25 @@ file it read.
   message for message; a test compares the two.
 - The file belongs to the person, with the mode a direct write would give.
 
-**Until E4 is done a daemon under a separate account cannot serve file
-tools**, so the high-security profile cannot be offered before then. E1 to
-E3 are usable earlier in a same-account deployment, where they change
-nothing about who can reach what and exist to be tested.
+**The rest of what the daemon opened (E4b).** Three more things went
+through the daemon's own account, and now go through the executor by the
+same open-and-hand-over as the read tools:
+
+- **A session's working directory.** Checked when a session is made, moved
+  or restored, and before each agent turn. The executor resolves and opens
+  it, and the path it reports is the session's directory. With no executor
+  answering, no session is made and no agent turn starts.
+- **A file a person asks to see** (`//view`), anywhere they can read, not
+  only under the session's directory.
+- **An image a person attaches or views** by a path on the host.
+
+`~` in these is still the daemon's own home directory, which is the
+person's only while the two are one account. It becomes the owner's with
+E3, when a session has an owner.
+
+The stock daemon has no context-file provider, so there is nothing of that
+kind to move. A provider compiled into another program reads what it reads
+as that program.
 
 ## 8. Audit
 
@@ -493,7 +508,7 @@ profile on is a separate design (rdevaul/xshell#238).
 | E2c | The executor built into `xshelld`; on by default; the direct path deprecated and kept only for root, embedding programs and `enabled = false` | E2b |
 | E3 | Clients from other accounts: `client_uids`, `owner_uid` on sessions, per-owner listing, `service_uid` on the client, protocol version | — |
 | E4a | The read-only file tools through the executor: it opens and hands over the descriptor, the daemon decides and reads | E1 |
-| E4b | Writes through the executor: it resolves and holds the write, the daemon decides, the executor writes. Then the working directory and context files | E4a |
+| E4b | Writes through the executor: it resolves and holds the write, the daemon decides, the executor writes. Also a session's working directory, and the files and images a person asks to see | E4a |
 | E5 | `$` commands, interactive programs and completion through the executor | E1 |
 | E6 | The executor's own audit record | E1 |
 | A1 | Always-ask rules in the approval policy: calls that prompt even in `auto`. Implemented as the `always_ask` list ([approval policy](session-fabric.md#approval-policy)); the baseline list the profile requires comes with E7 | — |
@@ -518,17 +533,25 @@ xshell-executor relay --socket /tmp/xshell-exec/OWNER_UID.sock \
 The command prints the person's uid, not the service account's, and runs in
 a directory the service account may be unable to enter.
 
+**When a daemon is killed.** It cannot end its executor, which notices a
+moment later and exits; until then it still answers. The daemon started
+next in that state directory would take it for an executor someone runs for
+it, and be left with none. So a daemon records the pid of the executor it
+starts, and the next one tells that process to go, if it is the one
+answering, before starting its own. An executor a person runs themselves is
+not recorded and is left alone.
+
 **What runs through an executor so far.** The agent's `run_shell` commands
-and its file tools (`read_file`, `list_directory`, `view_image`,
-`write_file`, `edit_file`) go through an executor, which the daemon starts
-for itself when none answers (§11, decision 6). Not yet through it: the
-working directory and context files (the rest of E4b), and `$` commands a
-person types and interactive programs (E5).
+and its file tools, the check of a session's working directory, and the
+files and images a person asks to see, go through an executor, which the
+daemon starts for itself when none answers (§11, decision 6). Not yet
+through it: `$` commands a person types, interactive programs and shell
+completion (E5).
 
 **When an executor ends.** A daemon checks several times a second that the
 executor it started is still there, and starts it again if it has ended,
-saying so. A command or read that arrives in between fails, saying no
-executor answers. An executor that ends five times without getting going is
+saying so. In between, a command, a read or a write fails, no agent turn
+starts and no session is made, each saying no executor answers. An executor that ends five times without getting going is
 not started again, and the daemon says that commands and reads will fail
 until it is restarted. An executor the daemon found already running is not
 the daemon's to restart: whatever started it is expected to, and until then

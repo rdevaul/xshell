@@ -59,4 +59,7 @@ pub use skills::{DaemonSkills, LoadedTrust, SkillsConfig};
 pub use turns::{
     MAX_RECORDED_ANSWER_BYTES, MAX_TURN_RECORDS, TurnLocation, TurnOutcome, TurnRecord, TurnStore,
 };
-pub use view::{ImageFile, load_image_file, load_view_resource};
+pub use view::{
+    ImageFile, load_image_file, load_image_file_through, load_view_resource,
+    load_view_resource_through,
+};

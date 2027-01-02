@@ -67,67 +67,78 @@ fn daemon(temporary: &TempDir, executor: &str) -> (Child, PathBuf) {
     (child, socket)
 }
 
-/// Run `calls` (a tool name and its arguments each) as one agent turn,
-/// one response per call, and return their results in order.
-fn run_calls(socket: &Path, cwd: &Path, calls: &[(&str, serde_json::Value)]) -> Vec<String> {
-    let mut responses: Vec<String> = calls
-        .iter()
-        .enumerate()
-        .map(|(index, (tool, arguments))| {
-            sse_tool_call(&format!("call_{}", index + 1), tool, arguments.clone())
-        })
-        .collect();
-    responses.push(sse_text("done"));
-    let (base_url, model_server) = serve_sse(responses);
+/// A session in `cwd` whose model answers with `turns`: for each turn, its
+/// tool calls (a tool name and arguments each), one response per call,
+/// then a closing message.
+fn open_session(
+    socket: &Path,
+    cwd: &Path,
+    turns: &[&[(&str, serde_json::Value)]],
+) -> anyhow::Result<(xshell_session::SessionClient, String)> {
+    let mut responses = Vec::new();
+    for calls in turns {
+        for (index, (tool, arguments)) in calls.iter().enumerate() {
+            responses.push(sse_tool_call(
+                &format!("call_{}", index + 1),
+                tool,
+                arguments.clone(),
+            ));
+        }
+        responses.push(sse_text("done"));
+    }
+    let (base_url, _model_server) = serve_sse(responses);
     let mut client = connect_when_ready(socket);
-    let session = client
-        .create(SessionCreation {
-            // One name per turn: a test may run several on one daemon.
-            name: format!(
-                "executor-{}",
-                NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ),
-            model: ModelBinding {
-                profile_name: Some("fake".into()),
-                provider: "openai".into(),
-                model: "fake-model".into(),
-                base_url,
-                api_key_env: None,
-                api_key_command: false,
-                max_history_bytes: None,
-                context_tokens: None,
-                reserve_output_tokens: None,
-                vision: false,
-                max_images: None,
-                anthropic: Default::default(),
-                openai: Default::default(),
-                subagents: None,
-            },
-            cwd: cwd.into(),
-            persistence: PersistenceMode::Daemon,
-            visibility: Visibility::Fabric,
-            history: vec![ChatMessage::system("test")],
-            tools: Default::default(),
-            shell: Default::default(),
-            skills: Vec::new(),
-        })
-        .unwrap();
-    client
-        .submit(
-            session.descriptor.id.clone(),
-            TurnInput::Agent {
-                message: "run it".into(),
-                images: Vec::new(),
-            },
-            ApprovalPolicy::Auto,
-        )
-        .unwrap();
+    let session = client.create(SessionCreation {
+        // One name per session: a test may open several on one daemon.
+        name: format!(
+            "executor-{}",
+            NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ),
+        model: ModelBinding {
+            profile_name: Some("fake".into()),
+            provider: "openai".into(),
+            model: "fake-model".into(),
+            base_url,
+            api_key_env: None,
+            api_key_command: false,
+            max_history_bytes: None,
+            context_tokens: None,
+            reserve_output_tokens: None,
+            vision: false,
+            max_images: None,
+            anthropic: Default::default(),
+            openai: Default::default(),
+            subagents: None,
+        },
+        cwd: cwd.into(),
+        persistence: PersistenceMode::Daemon,
+        visibility: Visibility::Fabric,
+        history: vec![ChatMessage::system("test")],
+        tools: Default::default(),
+        shell: Default::default(),
+        skills: Vec::new(),
+    })?;
+    Ok((client, session.descriptor.id))
+}
+
+/// Run the session's next turn and return its tool results in order, or
+/// the error the daemon refused the turn with.
+fn turn(
+    client: &mut xshell_session::SessionClient,
+    session_id: &str,
+) -> anyhow::Result<Vec<String>> {
+    client.submit(
+        session_id.to_owned(),
+        TurnInput::Agent {
+            message: "run it".into(),
+            images: Vec::new(),
+        },
+        ApprovalPolicy::Auto,
+    )?;
     let mut after = 0;
     let mut results = Vec::new();
     for _ in 0..200 {
-        let batch = client
-            .events(session.descriptor.id.clone(), after, 500)
-            .unwrap();
+        let batch = client.events(session_id.to_owned(), after, 500)?;
         for record in batch.events {
             after = record.sequence;
             match record.event {
@@ -135,16 +146,21 @@ fn run_calls(socket: &Path, cwd: &Path, calls: &[(&str, serde_json::Value)]) -> 
                     event: ExecutionEvent::ToolResult { result: text, .. },
                 } => results.push(text),
                 SessionEventKind::TurnFailed { message, .. } => panic!("turn failed: {message}"),
-                SessionEventKind::TurnCompleted => {
-                    model_server.join().unwrap();
-                    assert_eq!(results.len(), calls.len(), "{results:?}");
-                    return results;
-                }
+                SessionEventKind::TurnCompleted => return Ok(results),
                 _ => {}
             }
         }
     }
     panic!("the turn did not complete");
+}
+
+/// Run `calls` (a tool name and its arguments each) as one agent turn of a
+/// new session, one response per call, and return their results in order.
+fn run_calls(socket: &Path, cwd: &Path, calls: &[(&str, serde_json::Value)]) -> Vec<String> {
+    let (mut client, session_id) = open_session(socket, cwd, &[calls]).unwrap();
+    let results = turn(&mut client, &session_id).unwrap();
+    assert_eq!(results.len(), calls.len(), "{results:?}");
+    results
 }
 
 /// Run `commands` as one agent turn's `run_shell` calls.
@@ -222,35 +238,49 @@ fn read_only_tools_read_through_the_executor_and_fail_without_it() {
     let (child, socket) = daemon(&temporary, "");
     let _daemon = Daemon(child);
 
-    let results = run_calls(
-        &socket,
-        &work,
-        &[
-            ("read_file", serde_json::json!({"path": "notes/a.txt"})),
-            ("list_directory", serde_json::json!({"path": "notes"})),
-            ("read_file", serde_json::json!({"path": "../outside"})),
-            (
-                "run_shell",
-                serde_json::json!({"command": "echo \"executor=$PPID\""}),
-            ),
-            (
-                "write_file",
-                serde_json::json!({"path": "made/new.txt", "content": "written\n"}),
-            ),
-            (
-                "edit_file",
-                serde_json::json!({
-                    "path": "notes/a.txt",
-                    "old_string": "second",
-                    "new_string": "2nd",
-                }),
-            ),
-            (
-                "write_file",
-                serde_json::json!({"path": "../outside", "content": "no"}),
-            ),
-        ],
+    std::fs::write(
+        work.join("pixel.png"),
+        b"\x89PNG\r\n\x1a\nnot really an image",
+    )
+    .unwrap();
+    let first: &[(&str, serde_json::Value)] = &[
+        ("read_file", serde_json::json!({"path": "notes/a.txt"})),
+        ("list_directory", serde_json::json!({"path": "notes"})),
+        ("read_file", serde_json::json!({"path": "../outside"})),
+        (
+            "run_shell",
+            serde_json::json!({"command": "echo \"executor=$PPID\""}),
+        ),
+        (
+            "write_file",
+            serde_json::json!({"path": "made/new.txt", "content": "written\n"}),
+        ),
+        (
+            "edit_file",
+            serde_json::json!({
+                "path": "notes/a.txt",
+                "old_string": "second",
+                "new_string": "2nd",
+            }),
+        ),
+        (
+            "write_file",
+            serde_json::json!({"path": "../outside", "content": "no"}),
+        ),
+    ];
+    let second: &[(&str, serde_json::Value)] =
+        &[("read_file", serde_json::json!({"path": "notes/a.txt"}))];
+    let (mut client, session_id) = open_session(&socket, &work, &[first, second]).unwrap();
+    let results = turn(&mut client, &session_id).unwrap();
+    assert_eq!(results.len(), first.len(), "{results:?}");
+    assert!(results[0].contains("second line"), "{results:?}");
+    assert!(results[1].contains("a.txt"), "{results:?}");
+    assert!(
+        results[2].contains("outside the current xshell working directory"),
+        "{results:?}"
     );
+    // The daemon used the executor it found.
+    assert_eq!(executor_pid(&results[3]), external.0.id() as i32);
     // The write tools write through the executor too.
     assert!(results[4].contains("created made/new.txt"), "{results:?}");
     assert_eq!(
@@ -266,37 +296,81 @@ fn read_only_tools_read_through_the_executor_and_fail_without_it() {
         results[6].contains("outside the current xshell working directory"),
         "{results:?}"
     );
-    assert!(results[0].contains("second line"), "{results:?}");
-    assert!(results[1].contains("a.txt"), "{results:?}");
+    // What the person asks to see is opened through the executor as well:
+    // a file by a relative path, an image, and a file outside the
+    // session's directory, which a person may name.
+    let viewed = client
+        .view_source(session_id.clone(), "notes/a.txt".into())
+        .unwrap();
+    assert_eq!(viewed.content, "first line\n2nd line\n");
+    assert_eq!(viewed.path, work.join("notes/a.txt"));
+    let image = client
+        .view_image(session_id.clone(), "pixel.png".into())
+        .unwrap();
+    assert_eq!(image.media_type, "image/png");
+    let elsewhere = TempDir::new().unwrap();
+    std::fs::write(elsewhere.path().join("other.txt"), "elsewhere\n").unwrap();
+    let viewed = client
+        .view_source(session_id.clone(), elsewhere.path().join("other.txt"))
+        .unwrap();
+    assert_eq!(viewed.content, "elsewhere\n");
+    let missing = client
+        .view_source(session_id.clone(), "notes/absent.txt".into())
+        .unwrap_err();
     assert!(
-        results[2].contains("outside the current xshell working directory"),
-        "{results:?}"
+        format!("{missing:#}").contains("cannot open view resource"),
+        "{missing:#}"
     );
-    // The daemon used the executor it found.
-    assert_eq!(executor_pid(&results[3]), external.0.id() as i32);
 
     external.0.kill().unwrap();
     external.0.wait().unwrap();
     // Longer than the daemon takes to notice an executor of its own gone.
     std::thread::sleep(Duration::from_secs(1));
-    let after = run_calls(
-        &socket,
-        &work,
-        &[("read_file", serde_json::json!({"path": "notes/a.txt"}))],
+    // Nothing else resolves the session's directory, so no turn starts;
+    // nothing else opens a file a person asks for; and no session can be
+    // made, since its directory cannot be resolved.
+    let gone = |error: anyhow::Error| {
+        let text = format!("{error:#}");
+        assert!(text.contains("no executor answers"), "{text}");
+    };
+    gone(turn(&mut client, &session_id).unwrap_err());
+    gone(
+        client
+            .view_source(session_id.clone(), "notes/a.txt".into())
+            .unwrap_err(),
     );
-    assert!(after[0].contains("no executor answers"), "{after:?}");
-    assert!(!after[0].contains("line"), "{after:?}");
-    // Nor does anything else write one.
-    let after = run_calls(
-        &socket,
-        &work,
-        &[(
-            "write_file",
-            serde_json::json!({"path": "late.txt", "content": "no"}),
-        )],
+    gone(
+        client
+            .view_image(session_id.clone(), "pixel.png".into())
+            .unwrap_err(),
     );
-    assert!(after[0].contains("no executor answers"), "{after:?}");
-    assert!(!work.join("late.txt").exists());
+    gone(open_session(&socket, &work, &[]).map(|_| ()).unwrap_err());
+}
+
+/// A daemon that is killed leaves its executor behind for a moment, still
+/// answering. The daemon started next in the same state directory does not
+/// take that one for an executor to use: it would be gone a moment later,
+/// with nothing to start another. It starts its own.
+#[test]
+fn a_restarted_daemon_does_not_keep_the_executor_its_predecessor_left() {
+    if !runnable() {
+        return;
+    }
+    let temporary = TempDir::new().unwrap();
+    let work = temporary.path().canonicalize().unwrap();
+    let (mut first_daemon, socket) = daemon(&temporary, "");
+    let first = executor_pid(&run_shell(&socket, &work, "echo \"executor=$PPID\""));
+    // Killed, with no chance to end its executor.
+    first_daemon.kill().unwrap();
+    first_daemon.wait().unwrap();
+    let (child, socket) = daemon(&temporary, "");
+    let _second_daemon = Daemon(child);
+    // Longer than the first executor takes to notice its daemon has gone.
+    std::thread::sleep(Duration::from_secs(1));
+    let second = executor_pid(&run_shell(&socket, &work, "echo \"executor=$PPID\""));
+    assert_ne!(second, first);
+    assert!(!alive(first));
+    assert!(alive(second));
 }
 
 /// An executor the daemon started is started again if it ends, so one
@@ -317,25 +391,29 @@ fn the_daemon_starts_its_own_executor_again_when_it_ends() {
     // executor.
     let deadline = Instant::now() + Duration::from_secs(20);
     let second = loop {
-        let results = run_calls(
-            &socket,
-            &work,
-            &[
-                (
-                    "run_shell",
-                    serde_json::json!({"command": "echo \"executor=$PPID\""}),
-                ),
-                ("read_file", serde_json::json!({"path": "a.txt"})),
-            ],
-        );
-        if results[1].contains("still readable") {
-            break executor_pid(&results[0]);
+        // In the moment before the new executor answers, nothing can be
+        // done in the session, not even making one.
+        let calls: &[(&str, serde_json::Value)] = &[
+            (
+                "run_shell",
+                serde_json::json!({"command": "echo \"executor=$PPID\""}),
+            ),
+            ("read_file", serde_json::json!({"path": "a.txt"})),
+        ];
+        let attempt = open_session(&socket, &work, &[calls])
+            .and_then(|(mut client, session_id)| turn(&mut client, &session_id));
+        match attempt {
+            Ok(results) if results.len() == 2 && results[1].contains("still readable") => {
+                break executor_pid(&results[0]);
+            }
+            other => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the executor was not started again: {other:?}"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
-        assert!(
-            Instant::now() < deadline,
-            "the executor was not started again: {results:?}"
-        );
-        std::thread::sleep(Duration::from_millis(100));
     };
     assert_ne!(second, first);
     assert!(alive(second));
