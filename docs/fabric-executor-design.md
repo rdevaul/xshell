@@ -3,8 +3,8 @@
 **Status:** stages E1 to E2c, A1, E4a and E4b are implemented: the
 agent's `run_shell` commands, all of its file tools, the files a person
 asks to see and the check of a session's working directory go through an
-executor, which a same-account daemon starts for itself. Everything from E3
-on is proposed and not built.
+executor, which a same-account daemon starts for itself. Sessions have an
+owner (E3a). Everything from E3b on is proposed and not built.
 **Updated:** 1 January 2027. The decisions of 31 December are in §11.
 
 ## 1. Summary
@@ -246,8 +246,31 @@ reads from a file only that account can read. Neither survives the split.
   it, and gains nothing: it chooses which daemon their client talks to, not
   what that daemon allows.
 
-This is a protocol change: session descriptors gain an owner, and listing
-becomes per owner.
+**Built so far (E3a): sessions have an owner.** The daemon takes each
+connection's account from its peer credentials and records it on the
+sessions that connection makes. It lists, attaches and closes among the
+owner's sessions only; a request that names another account's session by
+ID is answered exactly as for a session that does not exist; and names are
+unique among one owner's sessions, so a name in use by someone else is
+neither an obstacle nor a disclosure. Owners other than the daemon's own
+account are stored with the sessions; a stored session without one belongs
+to the account the daemon runs as. Since the daemon still admits only its
+own account, nothing changes for anyone yet: this is the rule the rest
+stands on.
+
+- The owner stays on the daemon's side. A client sees only its own
+  sessions, so there is nothing for a descriptor to tell it, and the
+  session protocol does not change for this.
+- The record of a finished turn names its session and not an owner. Once
+  the session is closed, the record is shown only to the account the
+  daemon runs as. Records gain an owner with E3b.
+
+**Still to build (E3b):** admitting the accounts in `client_uids`, a
+session's commands and files going to its owner's executor, `~` as the
+owner's home, refusing for another account what still runs in the daemon
+(`$` commands, interactive programs, completion) until E5, the skill store
+as the operator's only, the socket's place, and `service_uid` on the
+client.
 
 ## 7. Everything else the daemon does to the user's files
 
@@ -331,7 +354,7 @@ same open-and-hand-over as the read tools:
 
 `~` in these is still the daemon's own home directory, which is the
 person's only while the two are one account. It becomes the owner's with
-E3, when a session has an owner.
+E3b, when another account can own a session.
 
 The stock daemon has no context-file provider, so there is nothing of that
 kind to move. A provider compiled into another program reads what it reads
@@ -506,13 +529,14 @@ profile on is a separate design (rdevaul/xshell#238).
 | E2 | Executor runner behind `ShellRunner`; `[session_fabric.executor]`; `run_shell` through it; the daemon starting its own executor in a same-account deployment | E1 |
 | E2b | Processes a command leaves running behave as on the direct path: ended after the grace if they hold its output, otherwise jobs | E2 |
 | E2c | The executor built into `xshelld`; on by default; the direct path deprecated and kept only for root, embedding programs and `enabled = false` | E2b |
-| E3 | Clients from other accounts: `client_uids`, `owner_uid` on sessions, per-owner listing, `service_uid` on the client, protocol version | — |
+| E3a | Sessions have an owner, taken from the connection's peer credentials; listing, naming and every request are per owner | — |
+| E3b | Clients from other accounts: `client_uids`, each owner's executor, `service_uid` on the client, the socket's place | E3a |
 | E4a | The read-only file tools through the executor: it opens and hands over the descriptor, the daemon decides and reads | E1 |
 | E4b | Writes through the executor: it resolves and holds the write, the daemon decides, the executor writes. Also a session's working directory, and the files and images a person asks to see | E4a |
 | E5 | `$` commands, interactive programs and completion through the executor | E1 |
 | E6 | The executor's own audit record | E1 |
 | A1 | Always-ask rules in the approval policy: calls that prompt even in `auto`. Implemented as the `always_ask` list ([approval policy](session-fabric.md#approval-policy)); the baseline list the profile requires comes with E7 | — |
-| E7 | The high-security profile's start-up checks; `$` commands and interactive programs refused unless E5 is in | E3, E4b, E6, A1 |
+| E7 | The high-security profile's start-up checks; `$` commands and interactive programs refused unless E5 is in | E3b, E4b, E6, A1 |
 | E8 | Setup: accounts, services, the rendezvous directory, profiles, and enabling a person (`adduser`) | E7 |
 | E9 | Remove the daemon's direct spawning; a daemon that cannot use an executor refuses to start | E2c, E4b, E5 |
 
