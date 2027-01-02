@@ -146,6 +146,9 @@ restrict the daemon's.
 | `ask` (default) | Prompted: answered by the approval channel if there is one, otherwise denied |
 | `auto` | Run, if the daemon's `max_approval` allows `auto`; otherwise lowered, with a warning |
 
+A call that matches an `always_ask` entry of the policy is prompted in `auto`
+too, and so is denied in a run with no approval channel.
+
 Without `--approval` and `XSHELL_APPROVAL`, the mode is `[agent] approval` from
 the configuration, and `ask` when that is unset too. A configuration that sets
 `approval = "auto"` therefore applies to headless runs as well as interactive

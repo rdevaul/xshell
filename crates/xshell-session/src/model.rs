@@ -64,9 +64,17 @@ use xshell_execution::{ApprovalDecision, ApprovalPolicy, ExecutionEvent};
 //
 // Version 44 adds `ClientRequest::Rename`. The minimum stays: a client does
 // not send it to an older daemon, which would not know it.
-pub const SESSION_PROTOCOL_VERSION: u32 = 44;
+//
+// Version 45 adds the `always_ask` list of an approval policy: on a policy a
+// client submits, and as the list a decision's basis can name. The minimum
+// stays: a client does not send such a policy to an older daemon, which
+// would reject it, and an older client is sent a decision made by the list
+// without its basis (see `EventBatch::for_protocol`).
+pub const SESSION_PROTOCOL_VERSION: u32 = 45;
 /// The protocol that added renaming a session.
 pub const RENAME_PROTOCOL_VERSION: u32 = 44;
+/// The protocol that added the `always_ask` list of an approval policy.
+pub const ALWAYS_ASK_PROTOCOL_VERSION: u32 = 45;
 
 /// The session protocol that added the skill requests.
 pub const SKILLS_PROTOCOL_VERSION: u32 = 41;
@@ -922,7 +930,36 @@ impl EventBatch {
     pub fn for_protocol(mut self, version: u32) -> Self {
         self.events
             .retain(|event| event.event.since_protocol() <= version);
+        if version < ALWAYS_ASK_PROTOCOL_VERSION {
+            for event in &mut self.events {
+                if let SessionEventKind::Execution { event } = &mut event.event {
+                    withhold_always_ask_basis(event);
+                }
+            }
+        }
         self
+    }
+}
+
+/// Remove the basis from a decision an `always_ask` entry made, for a
+/// client that does not know the list and could not read its name. The
+/// decision itself, and the prompt that follows it, reach the client as
+/// they are.
+fn withhold_always_ask_basis(event: &mut ExecutionEvent) {
+    match event {
+        ExecutionEvent::ToolDecision { basis, .. } => {
+            if matches!(
+                basis,
+                Some(xshell_execution::DecisionBasis::Entry {
+                    list: xshell_execution::PolicyList::AlwaysAsk,
+                    ..
+                })
+            ) {
+                *basis = None;
+            }
+        }
+        ExecutionEvent::Subagent { event, .. } => withhold_always_ask_basis(event),
+        _ => {}
     }
 }
 
@@ -1153,6 +1190,73 @@ mod tests {
         for version in [MIN_SESSION_PROTOCOL_VERSION, SESSION_PROTOCOL_VERSION] {
             assert_eq!(batch.clone().for_protocol(version), batch);
         }
+        // A decision an `always_ask` entry made reaches a client older than
+        // the list without its basis, in a subagent's event as in the
+        // agent's own; any other basis is left alone.
+        let decision = |list| ExecutionEvent::ToolDecision {
+            call_id: "call_1".into(),
+            decision: xshell_execution::ApprovalDecision::Approve,
+            basis: Some(xshell_execution::DecisionBasis::Entry {
+                layer: xshell_execution::PolicyLayer::Base,
+                list,
+                entry: "run_shell: git push *".into(),
+            }),
+            approval: None,
+        };
+        let asked = EventBatch {
+            events: vec![
+                event(
+                    1,
+                    SessionEventKind::Execution {
+                        event: decision(xshell_execution::PolicyList::AlwaysAsk),
+                    },
+                ),
+                event(
+                    2,
+                    SessionEventKind::Execution {
+                        event: ExecutionEvent::Subagent {
+                            agent: "delegate-1".into(),
+                            event: Box::new(decision(xshell_execution::PolicyList::AlwaysAsk)),
+                        },
+                    },
+                ),
+                event(
+                    3,
+                    SessionEventKind::Execution {
+                        event: decision(xshell_execution::PolicyList::Denied),
+                    },
+                ),
+            ],
+            truncated_before: None,
+            next_sequence: 4,
+            active_turn_id: None,
+        };
+        assert_eq!(
+            asked.clone().for_protocol(ALWAYS_ASK_PROTOCOL_VERSION),
+            asked
+        );
+        let for_older = asked.clone().for_protocol(ALWAYS_ASK_PROTOCOL_VERSION - 1);
+        let basis = |event: &SessionEvent| match &event.event {
+            SessionEventKind::Execution {
+                event: ExecutionEvent::ToolDecision { basis, .. },
+            } => basis.clone(),
+            SessionEventKind::Execution {
+                event: ExecutionEvent::Subagent { event, .. },
+            } => match event.as_ref() {
+                ExecutionEvent::ToolDecision { basis, .. } => basis.clone(),
+                other => panic!("unexpected {other:?}"),
+            },
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(for_older.events.len(), 3);
+        assert_eq!(basis(&for_older.events[0]), None);
+        assert_eq!(basis(&for_older.events[1]), None);
+        assert!(basis(&for_older.events[2]).is_some());
+        // What is left is something the older client can read.
+        for event in &for_older.events {
+            assert!(!serde_json::to_string(event).unwrap().contains("always_ask"));
+        }
+
         // A version before an event's own does not get it, and the cursor
         // still moves past it.
         let older = batch.clone().for_protocol(MIN_SESSION_PROTOCOL_VERSION - 1);

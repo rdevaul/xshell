@@ -357,9 +357,9 @@ Each `tool_decision` record says what decided it in `basis`:
 
 | `kind` | Meaning | Other fields |
 |---|---|---|
-| `entry` | A policy entry matched; the mode still applies (an allowed call is denied in `off` and prompted in `ask`) | `policy` (`base` or `overlay`), `list` (`denied`, `always_allowed`, `allowed`), `entry` as written |
+| `entry` | A policy entry matched; the mode still applies (an allowed call is denied in `off` and prompted in `ask`) | `policy` (`base` or `overlay`), `list` (`denied`, `always_allowed`, `allowed`, `always_ask`), `entry` as written |
 | `not_listed` | The policy has an `allowed` list and the call matched none of it | `policy` |
-| `uncheckable_command` | A shell denial exists and this command could not be checked against it, so it was not run unattended | `policy` |
+| `uncheckable_command` | A shell denial or `always_ask` entry exists and this command could not be checked against it, so it was not run unattended | `policy` |
 | `mode_default` | No entry matched: the mode's behaviour without a policy | |
 | `not_in_toolset` | The tool is not one this agent may use | |
 | `turn_limit` | The turn's limits refused the call before the policy was consulted | |
