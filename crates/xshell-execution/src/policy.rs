@@ -66,11 +66,20 @@ pub struct PolicyConfig {
     pub allowed: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub denied: Vec<String>,
+    /// Calls put to a person whatever the approval mode allows, `auto`
+    /// included. Matched as `denied` entries are, so a command cannot dodge
+    /// one by how it is spelled. Last, and omitted when empty, so a policy
+    /// without it keeps the identity it had before the list existed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub always_ask: Vec<String>,
 }
 
 impl PolicyConfig {
     pub fn is_empty(&self) -> bool {
-        self.always_allowed.is_empty() && self.allowed.is_none() && self.denied.is_empty()
+        self.always_allowed.is_empty()
+            && self.allowed.is_none()
+            && self.denied.is_empty()
+            && self.always_ask.is_empty()
     }
 }
 
@@ -184,8 +193,9 @@ impl Rule {
         }
     }
 
-    /// Whether the rule denies this call. Shell patterns are also checked
-    /// against each part of a compound command.
+    /// Whether the rule denies this call, or for an `always_ask` entry puts
+    /// it to a person. Shell patterns are also checked against each part of
+    /// a compound command.
     fn denies(&self, call: &CallFacts) -> bool {
         // `edit_file` reads the file it changes, and its errors ("not found",
         // "occurs N times") tell the agent what the file holds, so a path
@@ -233,13 +243,14 @@ impl PolicyLayer {
     }
 }
 
-/// A policy's three lists.
+/// A policy's lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyList {
     Denied,
     AlwaysAllowed,
     Allowed,
+    AlwaysAsk,
 }
 
 impl PolicyList {
@@ -248,6 +259,7 @@ impl PolicyList {
             Self::Denied => "denied",
             Self::AlwaysAllowed => "always_allowed",
             Self::Allowed => "allowed",
+            Self::AlwaysAsk => "always_ask",
         }
     }
 }
@@ -261,7 +273,8 @@ impl PolicyList {
 pub enum DecisionBasis {
     /// An entry in one of a policy's lists matched, as written in the
     /// policy. The approval mode still applies: an allowed call is denied in
-    /// `off` mode and prompted in `ask` mode.
+    /// `off` mode and prompted in `ask` mode, and an `always_ask` call is
+    /// denied in `off` mode and prompted in every other.
     Entry {
         layer: PolicyLayer,
         list: PolicyList,
@@ -324,6 +337,7 @@ pub struct Policy {
     always_allowed: Vec<Rule>,
     allowed: Option<Vec<Rule>>,
     denied: Vec<Rule>,
+    always_ask: Vec<Rule>,
     /// The configuration it was parsed from, so decisions can name entries
     /// as written and the audit trail can record the policy itself.
     config: PolicyConfig,
@@ -356,6 +370,7 @@ impl Policy {
             always_allowed: parse(&config.always_allowed)?,
             allowed: config.allowed.as_deref().map(parse).transpose()?,
             denied: parse(&config.denied)?,
+            always_ask: parse(&config.always_ask)?,
             config: config.clone(),
             identity: policy_identity(config),
         };
@@ -385,6 +400,31 @@ impl Policy {
                 ));
             }
         }
+        for (entry, rule) in config.always_ask.iter().zip(&policy.always_ask) {
+            if let Some((denied, _)) = config
+                .denied
+                .iter()
+                .zip(&policy.denied)
+                .find(|(_, denial)| rule.covered_by(denial))
+            {
+                warnings.push(format!(
+                    "always_ask entry {entry:?} has no effect: denied entry {denied:?} overrides it"
+                ));
+            }
+        }
+        for (entry, rule) in config.always_allowed.iter().zip(&policy.always_allowed) {
+            if let Some((asked, _)) = config
+                .always_ask
+                .iter()
+                .zip(&policy.always_ask)
+                .find(|(_, ask)| rule.covered_by(ask))
+            {
+                warnings.push(format!(
+                    "always_allowed entry {entry:?} still asks: always_ask entry {asked:?} \
+                     overrides it"
+                ));
+            }
+        }
         Ok((policy, warnings))
     }
 
@@ -408,8 +448,24 @@ impl Policy {
         } else {
             PolicyLayer::Overlay
         };
-        let ruled = self.decide_by_rules(call, mode, layer);
-        if self.denial_is_uncheckable(call) {
+        let mut ruled = self.decide_by_rules(call, mode, layer);
+        if self.is_uncheckable(&self.always_ask, call) {
+            // An `always_ask` entry names some shell commands and this one
+            // cannot be read reliably enough to know it is not one of them.
+            // Fail closed: it is put to a person rather than run.
+            let ceiling = if mode == ApprovalPolicy::Off {
+                PolicyDecision::Deny
+            } else {
+                PolicyDecision::Prompt
+            };
+            if ceiling < ruled.decision {
+                ruled = RuledDecision {
+                    decision: ceiling,
+                    basis: DecisionBasis::UncheckableCommand { layer },
+                };
+            }
+        }
+        if self.is_uncheckable(&self.denied, call) {
             // A shell denial exists but this command cannot be read reliably
             // enough to know it does not match. Fail closed: a person may
             // still approve it, but it never runs unattended.
@@ -438,6 +494,7 @@ impl Policy {
                 .allowed
                 .as_ref()
                 .expect("an allowed rule exists"),
+            PolicyList::AlwaysAsk => &self.config.always_ask,
         };
         DecisionBasis::Entry {
             layer,
@@ -446,19 +503,17 @@ impl Policy {
         }
     }
 
-    /// Whether this policy denies some shell commands by pattern and `call`
-    /// is a shell command those patterns cannot be checked against reliably.
-    fn denial_is_uncheckable(&self, call: &CallFacts) -> bool {
+    /// Whether `rules` (the `denied` or the `always_ask` list) name some
+    /// shell commands by pattern and `call` is a shell command those
+    /// patterns cannot be checked against reliably.
+    fn is_uncheckable(&self, rules: &[Rule], call: &CallFacts) -> bool {
         call.tool == "run_shell"
-            && self
-                .denied
-                .iter()
-                .any(|rule| matches!(rule, Rule::Shell(_)))
+            && rules.iter().any(|rule| matches!(rule, Rule::Shell(_)))
             && call.command.is_none_or(|command| {
                 let lookup = lookup(call);
                 match shell_policy::analyze(command, &lookup) {
                     None => true,
-                    Some(invocations) => self.denied.iter().any(|rule| {
+                    Some(invocations) => rules.iter().any(|rule| {
                         matches!(rule, Rule::Shell(pattern)
                             if option_displaces_pattern(pattern, &invocations, &lookup))
                     }),
@@ -490,6 +545,16 @@ impl Policy {
             .and_then(|rules| rules.iter().position(|rule| rule.allows(call)));
         if self.allowed.is_some() && always.is_none() && allowed.is_none() {
             return ruled(PolicyDecision::Deny, DecisionBasis::NotListed { layer });
+        }
+        // A call the policy says to ask about is put to a person in every
+        // mode that can ask, whatever an allow entry or `auto` would do.
+        if let Some(index) = self.always_ask.iter().position(|rule| rule.denies(call)) {
+            let decision = if mode == ApprovalPolicy::Off {
+                PolicyDecision::Deny
+            } else {
+                PolicyDecision::Prompt
+            };
+            return ruled(decision, self.entry(layer, PolicyList::AlwaysAsk, index));
         }
         let matched = always
             .map(|index| (PolicyList::AlwaysAllowed, index))
@@ -844,6 +909,7 @@ mod tests {
             always_allowed: always.iter().map(|s| (*s).to_owned()).collect(),
             allowed: allowed.map(|list| list.iter().map(|s| (*s).to_owned()).collect()),
             denied: denied.iter().map(|s| (*s).to_owned()).collect(),
+            always_ask: Vec::new(),
         };
         Policy::parse(&config).unwrap().0
     }
@@ -934,6 +1000,180 @@ mod tests {
         assert_eq!(base(&open, &shell("ls")), [Deny, Prompt, Run]);
         let file = PathBuf::from("/work/notes.txt");
         assert_eq!(base(&open, &read(&file, false)), [Run, Run, Run]);
+    }
+
+    fn asking(always: &[&str], allowed: Option<&[&str]>, denied: &[&str], ask: &[&str]) -> Policy {
+        let owned = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let config = PolicyConfig {
+            always_allowed: owned(always),
+            allowed: allowed.map(owned),
+            denied: owned(denied),
+            always_ask: owned(ask),
+        };
+        Policy::parse(&config).unwrap().0
+    }
+
+    fn every_mode(policy: &Policy, call: &CallFacts) -> [PolicyDecision; 4] {
+        [Off, Ask, Auto, ApprovalPolicy::AutoSensitive]
+            .map(|mode| policy.decide(call, mode, true).decision)
+    }
+
+    #[test]
+    fn an_always_ask_call_is_put_to_a_person_in_every_mode_that_can_ask() {
+        let rules = asking(&[], None, &[], &["run_shell: git push *"]);
+        assert_eq!(
+            every_mode(&rules, &shell("git push origin main")),
+            [Deny, Prompt, Prompt, Prompt]
+        );
+        // Other commands keep the mode's own behaviour.
+        assert_eq!(
+            every_mode(&rules, &shell("git status")),
+            [Deny, Prompt, Run, Run]
+        );
+        // An allow entry does not get the call past it, in either list.
+        for rules in [
+            asking(&["run_shell"], None, &[], &["run_shell: git push *"]),
+            asking(
+                &[],
+                Some(&["run_shell: git *"]),
+                &[],
+                &["run_shell: git push *"],
+            ),
+        ] {
+            assert_eq!(
+                every_mode(&rules, &shell("git push origin main")),
+                [Deny, Prompt, Prompt, Prompt]
+            );
+        }
+        // A denial is stricter and wins, and so does not being listed.
+        let denied = asking(
+            &[],
+            None,
+            &["run_shell: git push *"],
+            &["run_shell: git push *"],
+        );
+        assert_eq!(
+            every_mode(&denied, &shell("git push origin main")),
+            [Deny, Deny, Deny, Deny]
+        );
+        let unlisted = asking(
+            &[],
+            Some(&["run_shell: ls"]),
+            &[],
+            &["run_shell: git push *"],
+        );
+        assert_eq!(
+            every_mode(&unlisted, &shell("git push origin main")),
+            [Deny, Deny, Deny, Deny]
+        );
+        // The decision names the entry.
+        let ruled = rules.decide(&shell("git push origin main"), Auto, true);
+        assert_eq!(
+            ruled.basis,
+            DecisionBasis::Entry {
+                layer: PolicyLayer::Base,
+                list: PolicyList::AlwaysAsk,
+                entry: "run_shell: git push *".into(),
+            }
+        );
+    }
+
+    /// An `always_ask` entry is matched as a denial is, so the ways round a
+    /// denial (F19, F31) do not get a command past it unasked.
+    #[test]
+    fn an_always_ask_entry_cannot_be_dodged_by_how_a_command_is_written() {
+        let rules = asking(&["run_shell"], None, &[], &["run_shell: rm *"]);
+        assert_eq!(
+            every_mode(&rules, &shell("make all")),
+            [Deny, Run, Run, Run]
+        );
+        for command in [
+            "rm -rf build",
+            "/bin/rm -rf build",
+            "command rm -rf build",
+            "RM -rf build",
+            "echo done; rm -rf build",
+            "true && rm -rf build",
+            // Not readable reliably enough to know it is not `rm`.
+            "$(echo rm) -rf build",
+            "${RM:-rm} -rf build",
+            "FOO=1 rm -rf build",
+            "r? -rf build",
+        ] {
+            assert_eq!(
+                every_mode(&rules, &shell(command)),
+                [Deny, Prompt, Prompt, Prompt],
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn always_ask_covers_tools_and_paths_and_an_overlay_may_add_it() {
+        let secrets = Path::new("/work/deploy/prod.env");
+        let rules = asking(
+            &[],
+            None,
+            &[],
+            &["write_file: /work/deploy/*", "memory_store"],
+        );
+        assert_eq!(
+            every_mode(&rules, &write("write_file", secrets)),
+            [Deny, Prompt, Prompt, Prompt]
+        );
+        assert_eq!(
+            every_mode(&rules, &provided("memory_store", false)),
+            [Deny, Prompt, Prompt, Prompt]
+        );
+        // A client's overlay can only restrict, and asking is a restriction.
+        let both = ApprovalRules {
+            base: policy(&["run_shell"], None, &[]),
+            overlay: Some(asking(&[], None, &[], &["run_shell: terraform apply *"])),
+        };
+        let ruled = both.decide_with_basis(&shell("terraform apply -auto-approve"), Auto);
+        assert_eq!(ruled.decision, Prompt);
+        assert_eq!(ruled.basis.layer(), Some(PolicyLayer::Overlay));
+        assert_eq!(both.decide(&shell("terraform plan"), Auto), Run);
+    }
+
+    #[test]
+    fn a_policy_without_always_ask_keeps_its_identity_and_overrides_are_reported() {
+        let written = PolicyConfig {
+            always_allowed: vec!["run_shell".into()],
+            allowed: None,
+            denied: vec!["run_shell: rm *".into()],
+            always_ask: Vec::new(),
+        };
+        let encoded = serde_json::to_string(&written).unwrap();
+        assert!(!encoded.contains("always_ask"), "{encoded}");
+        let with = PolicyConfig {
+            always_ask: vec!["run_shell: git push *".into()],
+            ..written.clone()
+        };
+        assert_ne!(policy_identity(&written), policy_identity(&with));
+        assert!(!with.is_empty());
+        assert!(
+            !PolicyConfig {
+                always_ask: vec!["run_shell".into()],
+                ..Default::default()
+            }
+            .is_empty()
+        );
+
+        let (_, warnings) = Policy::parse(&PolicyConfig {
+            always_allowed: vec!["run_shell: git push *".into()],
+            allowed: None,
+            denied: vec!["run_shell: rm *".into()],
+            always_ask: vec!["run_shell: git push *".into(), "run_shell: rm *".into()],
+        })
+        .unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("still asks")));
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("always_ask entry") && w.contains("no effect"))
+        );
     }
 
     #[test]
@@ -1530,6 +1770,7 @@ mod tests {
             always_allowed: vec!["run_shell: make *".into(), "read_file".into()],
             allowed: Some(vec!["run_shell: git push *".into()]),
             denied: vec!["run_shell: git push *".into(), "read_file".into()],
+            always_ask: Vec::new(),
         };
         let (_, warnings) = Policy::parse(&config).unwrap();
         assert_eq!(warnings.len(), 2, "{warnings:?}");

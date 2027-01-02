@@ -8031,6 +8031,7 @@ the agent returned an invalid response: invalid arguments for tool {F16_INJECTIO
             always_allowed: vec!["memory_get".into()],
             allowed: Some(vec!["memory_put".into()]),
             denied: vec!["memory_purge".into()],
+            always_ask: Vec::new(),
         })
         .unwrap();
         let (policy, calls) = provided_policy(ApprovalPolicy::Ask);

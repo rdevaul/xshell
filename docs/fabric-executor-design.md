@@ -448,7 +448,7 @@ profile on is a separate design (rdevaul/xshell#238).
 | E4 | File tools, working directory and context files through the executor, with the decision kept in the daemon | E1 |
 | E5 | `$` commands, interactive programs and completion through the executor | E1 |
 | E6 | The executor's own audit record | E1 |
-| A1 | Always-ask rules in the approval policy: calls that prompt even in `auto` | — |
+| A1 | Always-ask rules in the approval policy: calls that prompt even in `auto`. Implemented as the `always_ask` list ([approval policy](session-fabric.md#approval-policy)); the baseline list the profile requires comes with E7 | — |
 | E7 | The high-security profile's start-up checks; `$` commands and interactive programs refused unless E5 is in | E3, E4, E6, A1 |
 | E8 | Setup: accounts, services, the rendezvous directory, profiles, and enabling a person (`adduser`) | E7 |
 | E9 | Remove the daemon's direct spawning; a daemon that cannot use an executor refuses to start | E2c, E4, E5 |
