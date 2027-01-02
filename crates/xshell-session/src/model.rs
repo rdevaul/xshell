@@ -164,6 +164,11 @@ pub struct SessionConfig {
     pub state_directory: Option<PathBuf>,
     pub default_session: String,
     pub pty_escape: String,
+    /// The program a client starts to reach a session host on another
+    /// machine, with its arguments. The client appends the destination and
+    /// then the remote command. `ssh -T --` when unset. Read by the
+    /// client; a daemon ignores it.
+    pub remote_transport: Option<Vec<String>>,
     /// Most permissive approval policy this daemon will apply to any turn,
     /// regardless of what a client requests. Defaults to `ask`, so a client
     /// on another host cannot turn on unattended shell execution here without
@@ -392,6 +397,7 @@ impl Default for SessionConfig {
             state_directory: None,
             default_session: "default".into(),
             pty_escape: "ctrl-]".into(),
+            remote_transport: None,
             max_approval: ApprovalPolicy::Ask,
             sensitive_paths: None,
             compaction: xshell_execution::CompactionConfig::default(),

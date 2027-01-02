@@ -872,6 +872,42 @@ automatically reads `$XSHELL_CONFIG` or `~/.config/xshell/config.toml` when
 present, resolves the daemon socket, and proxies protocol requests to that
 socket. Stdout contains protocol frames only; diagnostics use stderr.
 
+### Another transport
+
+SSH is the default and not the only carrier. `[session_fabric]
+remote_transport` in the client's configuration names the program to start
+instead, with its arguments:
+
+```toml
+[session_fabric]
+remote_transport = ["ssh", "-T", "--"]   # the default
+```
+
+The client appends the destination, then the words of the command to run on
+the other machine, and starts the result. Those commands are `xshelld
+serve-stdio`, `xshelld serve-pty-stdio`, `xshelld probe`, `xshelld service
+...`, and `uname -sm`. A transport has to:
+
+- run that command on the machine the destination names, and join the
+  command's standard input and output to its own, as a byte stream, in order
+  and without loss;
+- exit when the command does, with its exit status, and end the command when
+  it is itself ended;
+- keep its own messages on standard error;
+- **authenticate whoever it carries.** The helper on the far side acts as the
+  account it is run as and asks for nothing more, exactly as after an SSH
+  login. A transport that lets anyone through lets anyone control that
+  account's sessions.
+
+A destination is one argument, never empty and never beginning with `-`.
+
+This is an interactive stream: requests wait for replies, approvals time
+out, and terminals are live. A carrier that stores and forwards with long
+delays does not fit it. Work across such a link would be a different thing,
+closer to messages passed between headless runs (a signed job out, a signed
+result back, nothing that needs an answer in between), and is not designed
+or built.
+
 `xshelld probe` is the read-only discovery boundary for bootstrap tooling. It
 emits one versioned JSON object containing the installed binary version, the
 protocol version supported by that binary, and one of these running-daemon

@@ -13,6 +13,7 @@ mod pty;
 mod pty_stream;
 mod registry;
 pub mod skills;
+mod transport;
 mod turns;
 mod view;
 
@@ -56,6 +57,9 @@ pub use pty_stream::{
 };
 pub use registry::SessionRegistry;
 pub use skills::{DaemonSkills, LoadedTrust, SkillsConfig};
+pub use transport::{
+    DEFAULT_REMOTE_TRANSPORT, remote_transport, set_remote_transport, validate_remote_transport,
+};
 pub use turns::{
     MAX_RECORDED_ANSWER_BYTES, MAX_TURN_RECORDS, TurnLocation, TurnOutcome, TurnRecord, TurnStore,
 };

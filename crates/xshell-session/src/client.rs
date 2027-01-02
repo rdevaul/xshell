@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use xshell_core::ChatMessage;
@@ -326,7 +326,6 @@ impl SessionClient {
     /// attaching to or mutating a session. A missing `xshelld` is represented
     /// as data so the caller can offer an explicit bootstrap operation.
     pub fn probe_ssh(destination: &str) -> Result<RemoteDaemonProbe> {
-        validate_ssh_destination(destination)?;
         let (status, bytes) = run_bounded_ssh(
             destination,
             &["xshelld", "probe"],
@@ -349,7 +348,6 @@ impl SessionClient {
     /// work the remote daemon owns, including sessions belonging to other
     /// controllers attached to that host.
     pub fn repair_ssh(destination: &str, repair: RemoteRepair) -> Result<String> {
-        validate_ssh_destination(destination)?;
         let (status, bytes) = run_bounded_ssh(
             destination,
             &repair.remote_command(),
@@ -374,7 +372,6 @@ impl SessionClient {
     /// Detect the release target for a remote macOS or Linux host without
     /// changing remote state or relying on shell startup files.
     pub fn detect_ssh_target(destination: &str) -> Result<RemoteTarget> {
-        validate_ssh_destination(destination)?;
         let (status, bytes) = run_bounded_ssh(
             destination,
             &["uname", "-sm"],
@@ -390,13 +387,10 @@ impl SessionClient {
     }
 
     pub fn connect_ssh(destination: &str, client_version: &str) -> Result<Self> {
-        validate_ssh_destination(destination)?;
-        let mut ssh = Command::new("ssh");
-        ssh.args(["-T", "--", destination, "xshelld", "serve-stdio"])
-            .stdin(Stdio::piped())
+        let mut ssh = crate::transport::remote_command(destination, &["xshelld", "serve-stdio"])?;
+        ssh.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        xshell_platform::descriptors::restrict_inherited_descriptors(&mut ssh);
         let mut child = ssh
             .spawn()
             .with_context(|| format!("cannot start ssh connection to {destination:?}"))?;
@@ -1030,13 +1024,6 @@ fn check_request_protocol(needed: u32, agreed: u32, host_alias: &str) -> Result<
     Ok(())
 }
 
-fn validate_ssh_destination(destination: &str) -> Result<()> {
-    if destination.trim().is_empty() || destination.starts_with('-') {
-        bail!("SSH destination must be non-empty and may not begin with '-'");
-    }
-    Ok(())
-}
-
 fn run_bounded_ssh(
     destination: &str,
     remote_command: &[&str],
@@ -1044,13 +1031,10 @@ fn run_bounded_ssh(
     timeout: Duration,
     operation: &str,
 ) -> Result<(ExitStatus, Vec<u8>)> {
-    let mut ssh = Command::new("ssh");
-    ssh.args(["-T", "--", destination])
-        .args(remote_command)
-        .stdin(Stdio::null())
+    let mut ssh = crate::transport::remote_command(destination, remote_command)?;
+    ssh.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
-    xshell_platform::descriptors::restrict_inherited_descriptors(&mut ssh);
     let mut child = ssh
         .spawn()
         .with_context(|| format!("cannot start SSH {operation} for {destination:?}"))?;

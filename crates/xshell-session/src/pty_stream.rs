@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use xshell_pty::{DuplexPtyCommand, DuplexPtyEvent, DuplexPtyOutcome};
 
 const MAX_FRAME_BYTES: usize = 256 * 1024;
@@ -90,15 +90,11 @@ impl PtyStreamClient {
     }
 
     pub fn connect_ssh(destination: &str, ticket: &str, cursor: u64) -> Result<Self> {
-        if destination.trim().is_empty() || destination.starts_with('-') {
-            bail!("SSH destination must be non-empty and may not begin with '-'");
-        }
-        let mut ssh = Command::new("ssh");
-        ssh.args(["-T", "--", destination, "xshelld", "serve-pty-stdio"])
-            .stdin(Stdio::piped())
+        let mut ssh =
+            crate::transport::remote_command(destination, &["xshelld", "serve-pty-stdio"])?;
+        ssh.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        xshell_platform::descriptors::restrict_inherited_descriptors(&mut ssh);
         let mut child = ssh
             .spawn()
             .with_context(|| format!("cannot start PTY stream to {destination:?}"))?;

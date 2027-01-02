@@ -208,6 +208,13 @@ enabled = false
 # host_alias = "rich-laptop"
 required = true
 # socket = "/custom/private/dir/xshelld.sock"
+# How this client reaches a session host on another machine: a program and
+# its arguments, to which xshell appends the destination and then the command
+# to run there (always one of xshelld's own, or `uname`). The program must
+# join that command's standard input and output to its own, and must have
+# authenticated whoever it carries: the far side trusts it as it trusts an SSH
+# login. Default: OpenSSH.
+# remote_transport = ["ssh", "-T", "--"]
 # state_directory = "/custom/private/dir"
 default_session = "default"
 # Most permissive approval policy this daemon will honour for any client,

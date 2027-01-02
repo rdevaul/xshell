@@ -388,6 +388,10 @@ impl XshellConfig {
         config
             .validate_limits()
             .with_context(|| format!("invalid configuration file {}", path.display()))?;
+        // Every command that reads the configuration reaches remote session
+        // hosts the way it says.
+        xshell_session::set_remote_transport(config.session_fabric.remote_transport.clone())
+            .with_context(|| format!("invalid configuration file {}", path.display()))?;
         for (name, profile) in &config.models {
             profile.validate(name).with_context(|| {
                 format!(
