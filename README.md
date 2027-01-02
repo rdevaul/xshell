@@ -612,6 +612,7 @@ rollback guarantees.
 - [MCP bridge (design)](docs/mcp-bridge.md)
 - [Contained shell commands (design)](docs/shell-sandbox.md)
 - [Per-user executors (design)](docs/fabric-executor-design.md)
+- [High-security onboarding (design)](docs/high-security-onboarding.md)
 - [Signed skills (design)](docs/signed-skills.md)
 - [Agentic CAD plan](docs/agentic-cad-plan.md)
 - [XSHELL.md durable handoff and goals (proposal)](docs/xshell-md-continuity.md)
