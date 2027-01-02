@@ -212,7 +212,12 @@ fn serve_connection(
             config.service_uid
         );
     }
-    stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
+    match stream.set_read_timeout(Some(REQUEST_TIMEOUT)) {
+        // macOS refuses this on a socket whose peer has hung up, as a
+        // session host does that only asks whether an executor answers.
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => return Ok(()),
+        result => result?,
+    }
     let request = match Frame::read(&stream) {
         Ok(Some(Frame::Request(request))) => request,
         Ok(Some(Frame::Open(request))) => {
@@ -684,6 +689,25 @@ mod tests {
             env: Vec::new(),
             call_id: None,
         }
+    }
+
+    /// The session host connects and hangs up to learn whether an executor
+    /// answers. macOS refuses to set a timeout on a socket whose peer has
+    /// gone, which was reported as an error at every start.
+    #[test]
+    fn a_peer_that_only_asks_whether_anyone_answers_is_not_an_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("x.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        drop(UnixStream::connect(&socket).unwrap());
+        let (stream, _) = listener.accept().unwrap();
+        let config = ServeConfig {
+            socket,
+            service_uid: xshell_platform::effective_uid(),
+            max_commands: 1,
+            exit_with_parent: None,
+        };
+        serve_connection(stream, &config, &AtomicUsize::new(0), &Running::default()).unwrap();
     }
 
     #[test]
