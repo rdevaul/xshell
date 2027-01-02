@@ -430,6 +430,16 @@ fn run(
                     eprintln!("xshelld: {error:#}");
                     continue;
                 }
+                // Who the connection is, as the kernel reports it. Sessions
+                // belong to an account, and this is the only source of
+                // which: nothing a client sends says who it is.
+                let owner = match xshell_platform::peer_uid(&stream) {
+                    Ok(owner) => owner,
+                    Err(error) => {
+                        eprintln!("xshelld: cannot identify a client's account: {error:#}");
+                        continue;
+                    }
+                };
                 // A process the daemon started (an agent `run_shell` child, a
                 // `$` command, a terminal job, or anything they spawned) may
                 // never control the daemon, whatever it presents (F27). The
@@ -459,6 +469,7 @@ fn run(
                         ptys,
                         &control_token,
                         peer_is_descendant,
+                        owner,
                     ) {
                         eprintln!("xshelld client error: {error:#}");
                     }
@@ -1070,6 +1081,7 @@ fn handle_client(
     ptys: PtyCoordinator,
     control_token: &str,
     peer_is_descendant: bool,
+    owner: u32,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
@@ -1208,6 +1220,7 @@ fn handle_client(
             &execution,
             &ptys,
             &client_id,
+            owner,
             &mut attached_session,
         );
         let sent = match response {
@@ -1319,8 +1332,17 @@ fn process_request(
     execution: &ExecutionCoordinator,
     ptys: &PtyCoordinator,
     client_id: &str,
+    owner: u32,
     attached_session: &mut Option<String>,
 ) -> Result<ServerResponse> {
+    // A session belongs to one account. A request that names a session by
+    // ID is served only for a session the connection's account owns;
+    // another account's is reported as one that does not exist. The
+    // requests that name one by selector resolve it among the owner's
+    // sessions below.
+    if let Some(session_id) = request.session_id() {
+        registry.lock_recover().require_owner(owner, session_id)?;
+    }
     match request {
         request @ (ClientRequest::SkillInspect { .. }
         | ClientRequest::SkillInstall { .. }
@@ -1336,7 +1358,7 @@ fn process_request(
             },
         }),
         ClientRequest::List => {
-            let mut sessions = registry.lock_recover().list();
+            let mut sessions = registry.lock_recover().list_as(owner);
             for session in &mut sessions {
                 session.activity = session_activity(execution, ptys, &session.id);
             }
@@ -1364,7 +1386,7 @@ fn process_request(
             let skills = execution.resolve_skills(&creation)?;
             let session = registry
                 .lock_recover()
-                .create_with_skills(client_id, creation, skills)?;
+                .create_as(owner, client_id, creation, skills)?;
             if let Some(previous) = attached_session.take() {
                 detach_session(registry, execution, ptys, client_id, &previous)?;
             }
@@ -1377,7 +1399,9 @@ fn process_request(
             if attached_session.is_some() {
                 bail!("detach the current session before attaching another one");
             }
-            let session = registry.lock_recover().attach(client_id, &selector, role)?;
+            let session = registry
+                .lock_recover()
+                .attach_as(owner, client_id, &selector, role)?;
             *attached_session = Some(session.descriptor.id.clone());
             Ok(ServerResponse::Attached {
                 session: with_activity(session, execution, ptys),
@@ -1385,7 +1409,9 @@ fn process_request(
             })
         }
         ClientRequest::Switch { selector, role } => {
-            let session = registry.lock_recover().attach(client_id, &selector, role)?;
+            let session = registry
+                .lock_recover()
+                .attach_as(owner, client_id, &selector, role)?;
             if let Some(previous) = attached_session.take()
                 && previous != session.descriptor.id
             {
@@ -1502,9 +1528,30 @@ fn process_request(
             execution.cancel(&session_id, &turn_id)?;
             Ok(ServerResponse::CancellationAccepted)
         }
-        ClientRequest::LocateTurn { turn_id } => Ok(ServerResponse::TurnLocated {
-            location: execution.locate_turn(&turn_id)?,
-        }),
+        ClientRequest::LocateTurn { turn_id } => {
+            let location = execution.locate_turn(&turn_id)?;
+            // A turn is its session's owner's. The record of a turn whose
+            // session has since been closed names no owner, so it is shown
+            // only to the account the daemon runs as, which was the only
+            // one served when such records were all there were.
+            let session_id = location.active_session_id.as_deref().or(location
+                .record
+                .as_ref()
+                .map(|record| record.session_id.as_str()));
+            let registry = registry.lock_recover();
+            let owned = match session_id.map(|id| registry.owner_of(id)) {
+                Some(Ok(session_owner)) => session_owner == owner,
+                _ => owner == registry.own_uid(),
+            };
+            drop(registry);
+            if !owned {
+                bail!(
+                    "unknown turn {turn_id:?}; its record may have been removed, or it never \
+                     ran here"
+                );
+            }
+            Ok(ServerResponse::TurnLocated { location })
+        }
         ClientRequest::CompleteShell {
             session_id,
             line,
@@ -1654,7 +1701,9 @@ on its model profile to attach images"
             let selector = selector
                 .or_else(|| attached_session.clone())
                 .context("close requires a session selector when detached")?;
-            let session_id = registry.lock_recover().close(client_id, &selector)?;
+            let session_id = registry
+                .lock_recover()
+                .close_as(owner, client_id, &selector)?;
             // Session removal performs the controller-ownership check. Do not
             // terminate work until that authorization has succeeded: another
             // client may legitimately own the requested session.
