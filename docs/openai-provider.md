@@ -56,6 +56,14 @@ xshell cannot read them, and stores them only to send them back.
   calls. That loses the reasoning and nothing else.
 - Compaction may drop stored items to make room, as it drops other reasoning.
   The message is then sent as its text and tool calls.
+- The history budget weighs a response's encrypted reasoning by the
+  reasoning tokens the provider reported for it (`output_tokens_details.
+  reasoning_tokens`), at the budget's bytes per token, and not by the size of
+  its base64, which can be tens of bytes per token it stands for. Counted as
+  text, the reasoning filled a budget derived from `context_tokens` at a
+  fraction of the window and compacted the history early and often. Items
+  stored without a reported count (older sessions, or a server that reports
+  none) are counted at their own size.
 - A response the provider did not finish (cut off by the output limit, or
   filtered) is not stored for sending back.
 

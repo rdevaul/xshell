@@ -167,12 +167,33 @@ pub struct ProviderBlocks {
     pub model: String,
     /// The message's content array.
     pub blocks: serde_json::Value,
+    /// Tokens the blocks' encrypted content costs when it is sent back, as
+    /// the provider reported it. Encrypted reasoning (OpenAI's Responses API
+    /// with `store: false`) is a base64 blob many times larger than the
+    /// reasoning tokens it stands for, so counting its bytes as prompt text
+    /// shrinks a history budget several times over. `None` when the provider
+    /// reported nothing, and in sessions written before the field existed:
+    /// the blob's bytes are then counted as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_tokens: Option<u64>,
 }
 
 impl ProviderBlocks {
-    /// Approximate size, for history budgets.
+    /// Serialized size of the blocks.
     pub fn bytes(&self) -> usize {
         self.blocks.to_string().len()
+    }
+
+    /// Bytes of encrypted content in the blocks: the `encrypted_content`
+    /// strings of the items in the content array.
+    pub fn encrypted_bytes(&self) -> usize {
+        self.blocks
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| block["encrypted_content"].as_str())
+            .map(str::len)
+            .sum()
     }
 }
 
@@ -899,6 +920,7 @@ mod tests {
             provider: "anthropic".into(),
             model: "m".into(),
             blocks: serde_json::json!([{"type": "thinking", "thinking": "", "signature": "c2ln"}]),
+            encrypted_tokens: None,
         }));
         let text = serde_json::to_string(&message).unwrap();
         assert_eq!(serde_json::from_str::<ChatMessage>(&text).unwrap(), message);
@@ -910,6 +932,33 @@ mod tests {
             !serde_json::to_string(&old)
                 .unwrap()
                 .contains("provider_blocks")
+        );
+    }
+
+    #[test]
+    fn encrypted_content_is_measured_and_its_token_count_round_trips() {
+        let blocks = ProviderBlocks {
+            provider: "openai-responses".into(),
+            model: "m".into(),
+            blocks: serde_json::json!([
+                {"type": "reasoning", "encrypted_content": "abcd"},
+                {"type": "message", "content": []},
+                {"type": "reasoning", "encrypted_content": "ef"},
+            ]),
+            encrypted_tokens: Some(7),
+        };
+        assert_eq!(blocks.encrypted_bytes(), 6);
+        let message = ChatMessage::assistant("x").with_provider_blocks(Some(blocks));
+        let text = serde_json::to_string(&message).unwrap();
+        assert_eq!(serde_json::from_str::<ChatMessage>(&text).unwrap(), message);
+        // Blocks stored before the count existed load without one.
+        let old: ProviderBlocks =
+            serde_json::from_str(r#"{"provider":"p","model":"m","blocks":[]}"#).unwrap();
+        assert_eq!(old.encrypted_tokens, None);
+        assert!(
+            !serde_json::to_string(&old)
+                .unwrap()
+                .contains("encrypted_tokens")
         );
     }
 
