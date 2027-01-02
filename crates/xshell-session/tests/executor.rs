@@ -160,11 +160,36 @@ fn run_shell(socket: &Path, cwd: &Path, command: &str) -> String {
     run_turn(socket, cwd, &[command]).remove(0)
 }
 
+fn end(pid: i32) {
+    let status = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while alive(pid) {
+        assert!(Instant::now() < deadline, "process {pid} did not end");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn executor_pid(result: &str) -> i32 {
+    result
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("executor="))
+        .expect("the command's parent pid")
+        .parse()
+        .unwrap()
+}
+
 /// The read-only tools read what an executor opened for them, and nothing
-/// else opens it: with the executor gone a read fails, where a daemon
-/// opening files itself would have gone on reading.
+/// else opens it. Here the executor is one the daemon found running, not
+/// one it started, so the daemon does not start another: with it gone a
+/// read fails, where a daemon opening files itself would have gone on
+/// reading.
 #[test]
 fn read_only_tools_read_through_the_executor_and_fail_without_it() {
+    use std::os::unix::fs::DirBuilderExt;
     if !runnable() {
         return;
     }
@@ -172,7 +197,28 @@ fn read_only_tools_read_through_the_executor_and_fail_without_it() {
     let work = temporary.path().canonicalize().unwrap();
     std::fs::create_dir(work.join("notes")).unwrap();
     std::fs::write(work.join("notes/a.txt"), "first line\nsecond line\n").unwrap();
-    std::fs::write(work.join(".env"), "TOKEN=1\n").unwrap();
+    // An executor already serving the socket the daemon will look at.
+    let state = temporary.path().join("state");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state)
+        .unwrap();
+    let external = Command::new(env!("CARGO_BIN_EXE_xshelld"))
+        .args(["executor", "serve", "--socket"])
+        .arg(state.join("executor.sock"))
+        .args([
+            "--service-uid",
+            &xshell_platform::effective_uid().to_string(),
+        ])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut external = Daemon(external);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !state.join("executor.sock").exists() {
+        assert!(Instant::now() < deadline, "the executor did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let (child, socket) = daemon(&temporary, "");
     let _daemon = Daemon(child);
 
@@ -195,24 +241,13 @@ fn read_only_tools_read_through_the_executor_and_fail_without_it() {
         results[2].contains("outside the current xshell working directory"),
         "{results:?}"
     );
-    let executor: i32 = results[3]
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("executor="))
-        .expect("the command's parent pid")
-        .parse()
-        .unwrap();
+    // The daemon used the executor it found.
+    assert_eq!(executor_pid(&results[3]), external.0.id() as i32);
 
-    // End the executor and read again.
-    let status = Command::new("kill")
-        .args(["-KILL", &executor.to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while alive(executor) {
-        assert!(Instant::now() < deadline, "the executor did not end");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    external.0.kill().unwrap();
+    external.0.wait().unwrap();
+    // Longer than the daemon takes to notice an executor of its own gone.
+    std::thread::sleep(Duration::from_secs(1));
     let after = run_calls(
         &socket,
         &work,
@@ -220,6 +255,62 @@ fn read_only_tools_read_through_the_executor_and_fail_without_it() {
     );
     assert!(after[0].contains("no executor answers"), "{after:?}");
     assert!(!after[0].contains("second line"), "{after:?}");
+}
+
+/// An executor the daemon started is started again if it ends, so one
+/// crash does not stop every later command and read.
+#[test]
+fn the_daemon_starts_its_own_executor_again_when_it_ends() {
+    if !runnable() {
+        return;
+    }
+    let temporary = TempDir::new().unwrap();
+    let work = temporary.path().canonicalize().unwrap();
+    std::fs::write(work.join("a.txt"), "still readable\n").unwrap();
+    let (mut child, socket) = daemon(&temporary, "");
+    let first = executor_pid(&run_shell(&socket, &work, "echo \"executor=$PPID\""));
+    end(first);
+
+    // Within a moment, commands run and files are read again, under a new
+    // executor.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let second = loop {
+        let results = run_calls(
+            &socket,
+            &work,
+            &[
+                (
+                    "run_shell",
+                    serde_json::json!({"command": "echo \"executor=$PPID\""}),
+                ),
+                ("read_file", serde_json::json!({"path": "a.txt"})),
+            ],
+        );
+        if results[1].contains("still readable") {
+            break executor_pid(&results[0]);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the executor was not started again: {results:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_ne!(second, first);
+    assert!(alive(second));
+
+    // The new one ends with the daemon too, and the daemon said what it did.
+    child.kill().unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("starting it again"), "{stderr}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while alive(second) {
+        assert!(
+            Instant::now() < deadline,
+            "the executor outlived its daemon"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// What a command leaves running is a job, as when the daemon starts the

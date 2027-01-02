@@ -115,22 +115,178 @@ impl xshell_execution::FileOpener for ExecutorFiles {
     }
 }
 
-/// An executor the daemon started, ended with it.
+/// How to start this daemon's own executor.
+#[derive(Debug, Clone)]
+struct Launch {
+    program: Vec<OsString>,
+    socket: PathBuf,
+    uid: u32,
+}
+
+impl Launch {
+    /// Start the executor and wait for it to answer.
+    fn start(&self) -> Result<std::process::Child> {
+        let mut serve = std::process::Command::new(&self.program[0]);
+        serve
+            .args(&self.program[1..])
+            .arg("serve")
+            .arg("--socket")
+            .arg(&self.socket)
+            .arg("--service-uid")
+            .arg(self.uid.to_string())
+            .arg("--exit-with-parent")
+            .arg(std::process::id().to_string())
+            .stdin(Stdio::null());
+        // The daemon waits for this child itself, so its orphan reaper
+        // leaves it alone.
+        let mut child =
+            xshell_platform::children::spawn_waited(|| serve.spawn(), |child| Some(child.id()))
+                .with_context(|| {
+                    format!("cannot start {}", Path::new(&self.program[0]).display())
+                })?;
+        let deadline = Instant::now() + START_TIMEOUT;
+        while !answers(&self.socket, self.uid) {
+            if let Some(status) = child.try_wait()? {
+                bail!("the executor exited as it started ({status})");
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(
+                    "the executor did not answer at {} within {} seconds",
+                    self.socket.display(),
+                    START_TIMEOUT.as_secs()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(child)
+    }
+}
+
+/// How often a daemon checks that the executor it started is still there.
+const WATCH_INTERVAL: Duration = Duration::from_millis(200);
+
+/// An executor that ends this soon after it started did not get going.
+const SETTLED: Duration = Duration::from_secs(10);
+
+/// How many times in a row an executor may fail to get going before the
+/// daemon stops starting it again.
+const MAX_FAILED_STARTS: u32 = 5;
+
+#[derive(Debug)]
+struct Watched {
+    /// The running executor. `None` once the daemon has given up on it.
+    child: Option<std::process::Child>,
+    started: Instant,
+    failed_starts: u32,
+    stopping: bool,
+}
+
+/// An executor the daemon started. It is started again if it ends while
+/// the daemon runs, and ended when this is dropped.
 #[derive(Debug)]
 pub struct ManagedExecutor {
-    child: std::process::Child,
+    watched: Arc<std::sync::Mutex<Watched>>,
+    watcher: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ManagedExecutor {
+    /// Take charge of `child`, which `launch` started.
+    fn watch(child: std::process::Child, launch: Launch) -> Self {
+        let watched = Arc::new(std::sync::Mutex::new(Watched {
+            child: Some(child),
+            started: Instant::now(),
+            failed_starts: 0,
+            stopping: false,
+        }));
+        let watcher = {
+            let watched = Arc::clone(&watched);
+            std::thread::Builder::new()
+                .name("xshelld-executor".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(WATCH_INTERVAL);
+                        let mut watched = watched
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if watched.stopping {
+                            return;
+                        }
+                        let Some(child) = watched.child.as_mut() else {
+                            return;
+                        };
+                        let status = match child.try_wait() {
+                            Ok(Some(status)) => status,
+                            Ok(None) => continue,
+                            Err(error) => {
+                                eprintln!("xshelld: cannot watch the executor: {error}");
+                                return;
+                            }
+                        };
+                        // Without an executor no command runs and no file
+                        // is read, so one that ends is started again.
+                        watched.failed_starts = if watched.started.elapsed() < SETTLED {
+                            watched.failed_starts + 1
+                        } else {
+                            0
+                        };
+                        if watched.failed_starts >= MAX_FAILED_STARTS {
+                            eprintln!(
+                                "xshelld: the executor ended ({status}) {MAX_FAILED_STARTS} \
+                                 times without getting going; it is not started again, and \
+                                 agent commands and file reads will fail until xshelld is \
+                                 restarted"
+                            );
+                            watched.child = None;
+                            return;
+                        }
+                        eprintln!("xshelld: the executor ended ({status}); starting it again");
+                        match launch.start() {
+                            Ok(child) => {
+                                watched.child = Some(child);
+                                watched.started = Instant::now();
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "xshelld: the executor could not be started again: \
+                                     {error:#}; agent commands and file reads will fail until \
+                                     xshelld is restarted"
+                                );
+                                watched.child = None;
+                                return;
+                            }
+                        }
+                    }
+                })
+                .ok()
+        };
+        Self { watched, watcher }
+    }
 }
 
 impl Drop for ManagedExecutor {
     fn drop(&mut self) {
-        // Asked to stop, an executor ends its commands and exits. It would
-        // do the same on noticing the daemon gone.
-        // SAFETY: kill(2) takes no pointers; the pid is this daemon's own
-        // child, which it has not yet waited for.
-        unsafe {
-            libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+        {
+            let mut watched = self
+                .watched
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            watched.stopping = true;
+            if let Some(mut child) = watched.child.take() {
+                // Asked to stop, an executor ends its commands and exits.
+                // It would do the same on noticing the daemon gone.
+                // SAFETY: kill(2) takes no pointers; the pid is this
+                // daemon's own child, which it has not yet waited for.
+                unsafe {
+                    libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+                }
+                let _ = child.wait();
+            }
         }
-        let _ = self.child.wait();
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
     }
 }
 
@@ -235,42 +391,16 @@ pub fn prepare(
             managed: None,
         }));
     }
-    let mut serve = std::process::Command::new(&program[0]);
-    serve
-        .args(&program[1..])
-        .arg("serve")
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--service-uid")
-        .arg(own.to_string())
-        .arg("--exit-with-parent")
-        .arg(std::process::id().to_string())
-        .stdin(Stdio::null());
-    // The daemon waits for this child itself, so its orphan reaper leaves
-    // it alone.
-    let mut child =
-        xshell_platform::children::spawn_waited(|| serve.spawn(), |child| Some(child.id()))
-            .with_context(|| format!("cannot start {}", Path::new(&program[0]).display()))?;
-    let deadline = Instant::now() + START_TIMEOUT;
-    while !answers(&socket, own) {
-        if let Some(status) = child.try_wait()? {
-            bail!("the executor exited as it started ({status})");
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!(
-                "the executor did not answer at {} within {} seconds",
-                socket.display(),
-                START_TIMEOUT.as_secs()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let launch = Launch {
+        program,
+        socket,
+        uid: own,
+    };
+    let child = launch.start()?;
     Ok(Some(Prepared {
         runner,
         files,
-        managed: Some(ManagedExecutor { child }),
+        managed: Some(ManagedExecutor::watch(child, launch)),
     }))
 }
 
