@@ -63,3 +63,6 @@ case ":$PATH:" in
     echo "  then open a new terminal and run: xshell"
     ;;
 esac
+
+echo
+echo "  If upgrading, run: xshelld service restart"
