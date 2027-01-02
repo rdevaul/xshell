@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use xshell_executor::{
     ExitReport, Frame, OpenRequest, PROTOCOL_VERSION, RELAY_REFUSED, RELAY_UNREACHABLE,
-    RelayConfig, Request, ServeConfig, Server, relay, start,
+    RelayConfig, Request, ServeConfig, Server, WriteRequest, relay, start,
 };
 
 fn own_uid() -> u32 {
@@ -755,6 +755,200 @@ fn an_executor_opens_files_only_for_the_service_account() {
     let error = xshell_executor::open(&socket, own_uid(), &other).unwrap_err();
     assert!(
         format!("{error:#}").contains("executor protocol"),
+        "{error:#}"
+    );
+}
+
+fn write_request(root: &Path, path: &str, must_exist: bool) -> WriteRequest {
+    WriteRequest {
+        version: PROTOCOL_VERSION,
+        root: root.into(),
+        path: path.into(),
+        must_exist,
+    }
+}
+
+/// An executor resolves a write, reports where it would land without
+/// changing anything, holds it, and writes only when told to. Dropped, it
+/// changes nothing.
+#[test]
+fn an_executor_holds_a_write_until_told_and_changes_nothing_if_dropped() {
+    if root() {
+        return;
+    }
+    let (directory, socket) = executor(own_uid(), 4);
+    let work = directory.path().canonicalize().unwrap();
+
+    // Prepared, with directories that do not exist yet.
+    let held = xshell_executor::prepare_write(
+        &socket,
+        own_uid(),
+        &write_request(&work, "a/b/new.txt", false),
+    )
+    .unwrap();
+    assert_eq!(held.report().path, work.join("a/b/new.txt"));
+    assert!(!held.report().exists);
+    assert!(
+        !work.join("a").exists(),
+        "preparing a write created something"
+    );
+    // The session host decided against it.
+    drop(held);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !work.join("a").exists(),
+        "a dropped write changed something"
+    );
+
+    // Prepared again, and carried out: more than one frame of content.
+    let content = "line of text\n".repeat(200_000);
+    let held = xshell_executor::prepare_write(
+        &socket,
+        own_uid(),
+        &write_request(&work, "a/b/new.txt", false),
+    )
+    .unwrap();
+    assert!(
+        held.write(content.as_bytes()).unwrap(),
+        "the file was not created"
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("a/b/new.txt")).unwrap(),
+        content
+    );
+
+    // Replacing it says so.
+    let held = xshell_executor::prepare_write(
+        &socket,
+        own_uid(),
+        &write_request(&work, "a/b/new.txt", false),
+    )
+    .unwrap();
+    assert!(held.report().exists);
+    assert!(!held.write(b"short").unwrap());
+    assert_eq!(
+        std::fs::read_to_string(work.join("a/b/new.txt")).unwrap(),
+        "short"
+    );
+}
+
+/// A change in place: the executor sends the text, and writes what comes
+/// back in place of the file, keeping its mode.
+#[test]
+fn an_executor_changes_a_file_in_place() {
+    use std::os::unix::fs::PermissionsExt;
+    if root() {
+        return;
+    }
+    let (directory, socket) = executor(own_uid(), 4);
+    let work = directory.path().canonicalize().unwrap();
+    let file = work.join("script.sh");
+    std::fs::write(&file, "echo old\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o750)).unwrap();
+
+    let mut held = xshell_executor::prepare_write(
+        &socket,
+        own_uid(),
+        &write_request(&work, "script.sh", true),
+    )
+    .unwrap();
+    assert!(held.report().exists && held.report().must_exist);
+    let text = held.read_existing().unwrap();
+    assert_eq!(text, "echo old\n");
+    held.replace_existing(&text.replace("old", "new")).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "echo new\n");
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+}
+
+/// What was resolved is what is written. A file that appears while a write
+/// to a new path is held is not replaced, and a write resolves or is
+/// refused through an executor exactly as directly.
+#[test]
+fn a_held_write_lands_where_it_was_resolved_or_not_at_all() {
+    use xshell_execution::FileOpener;
+    if root() {
+        return;
+    }
+    let (directory, socket) = executor(own_uid(), 4);
+    let work = directory.path().canonicalize().unwrap().join("work");
+    std::fs::create_dir_all(work.join("sub")).unwrap();
+    std::fs::write(work.join("sub/file"), "x").unwrap();
+    std::fs::write(work.parent().unwrap().join("outside"), "keep").unwrap();
+    std::os::unix::fs::symlink("../outside", work.join("escape")).unwrap();
+    std::os::unix::fs::symlink("sub/file", work.join("link")).unwrap();
+
+    let held =
+        xshell_executor::prepare_write(&socket, own_uid(), &write_request(&work, "fresh", false))
+            .unwrap();
+    // Something else creates the file during the wait for approval.
+    std::fs::write(work.join("fresh"), "someone else's").unwrap();
+    assert!(held.write(b"mine").is_err());
+    assert_eq!(
+        std::fs::read_to_string(work.join("fresh")).unwrap(),
+        "someone else's"
+    );
+
+    let outcome = |result: anyhow::Result<Box<dyn xshell_execution::WriteSession>>| match result {
+        Ok(session) => format!("would write {}", session.report().path.display()),
+        Err(error) => format!("error: {error:#}"),
+    };
+    for (path, must_exist) in [
+        ("sub/new", false),
+        ("sub/file", false),
+        ("sub/file", true),
+        ("deep/er/new", false),
+        // Refused, each for its own reason.
+        ("../outside", false),
+        ("escape", false),
+        ("link", false),
+        ("sub", false),
+        ("missing", true),
+        ("deep/missing", true),
+        ("/etc/xshell-test", false),
+        ("", false),
+    ] {
+        let direct = outcome(xshell_execution::DirectOpener.prepare_write(&work, path, must_exist));
+        let through = outcome(xshell_executor::prepare_write(
+            &socket,
+            own_uid(),
+            &write_request(&work, path, must_exist),
+        ));
+        assert_eq!(through, direct, "{path:?}, must exist: {must_exist}");
+    }
+    // Nothing outside the root was touched.
+    assert_eq!(
+        std::fs::read_to_string(work.parent().unwrap().join("outside")).unwrap(),
+        "keep"
+    );
+}
+
+#[test]
+fn an_executor_writes_files_only_for_the_service_account() {
+    if root() {
+        return;
+    }
+    let (directory, socket) = executor(own_uid().wrapping_add(1), 4);
+    let refused = xshell_executor::prepare_write(
+        &socket,
+        own_uid(),
+        &write_request(directory.path(), "file", false),
+    );
+    assert!(refused.is_err());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!directory.path().join("file").exists());
+
+    let (directory, socket) = executor(own_uid(), 4);
+    let error = xshell_executor::prepare_write(
+        &socket,
+        own_uid().wrapping_add(1),
+        &write_request(directory.path(), "file", false),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("nothing was sent"),
         "{error:#}"
     );
 }

@@ -1,9 +1,10 @@
 # Per-user executors: design and staged plan
 
-**Status:** stages E1 to E2c, A1 and E4a are implemented: the agent's
-`run_shell` commands and the read-only file tools go through an executor,
-which a same-account daemon starts for itself. Writes (E4b) and everything
-from E3 on are proposed and not built.
+**Status:** stages E1 to E2c, A1, E4a and the writes of E4b are
+implemented: the agent's `run_shell` commands and all of its file tools go
+through an executor, which a same-account daemon starts for itself. The
+working directory and context files (the rest of E4b) and everything from
+E3 on are proposed and not built.
 **Updated:** 1 January 2027. The decisions of 31 December are in §11.
 
 ## 1. Summary
@@ -289,11 +290,32 @@ A descriptor gives the daemon a way to read a file its own account could
 not open. That is the purpose, and it widens nothing: a daemon that can ask
 an executor to run a command could already read any file the person can.
 
-**Writes: the executor does them (E4b).** A descriptor does not carry over
-for writes. Creating a file through a directory the executor opened would be
-checked against the daemon's account, and the file would belong to the
-service account. So the executor resolves the target and reports it, the
-daemon decides, and the executor then writes. Not built.
+**Writes: the executor holds the write and carries it out (E4b).** A
+descriptor does not carry over for writes. Creating a file through a
+directory the executor opened would be checked against the daemon's
+account, and the file would belong to the service account. So a write is
+in two steps on one connection:
+
+1. The executor resolves where the write would land, by the same code the
+   daemon uses for itself, and reports it: the path, whether the file
+   exists, the identities on the way. It changes nothing, and holds what it
+   resolved.
+2. The daemon classifies and blocks from the report and asks for approval
+   where that is needed, for as long as that takes. Then it sends the
+   content and says to write, and the executor writes, as the person.
+
+For a change in place (`edit_file`) the executor sends the existing text,
+the daemon works out the new text, and the executor writes it over the
+file it read.
+
+- What is written is what was resolved and approved, because the executor
+  holds the resolved target across the wait: a directory moved or a file
+  created in the meantime fails the write, as it does directly (F37).
+- If the daemon decides against the write, or goes away, the connection
+  closes and nothing has changed, not even a directory.
+- A write resolves or is refused through an executor exactly as directly,
+  message for message; a test compares the two.
+- The file belongs to the person, with the mode a direct write would give.
 
 **Until E4 is done a daemon under a separate account cannot serve file
 tools**, so the high-security profile cannot be offered before then. E1 to
@@ -471,7 +493,7 @@ profile on is a separate design (rdevaul/xshell#238).
 | E2c | The executor built into `xshelld`; on by default; the direct path deprecated and kept only for root, embedding programs and `enabled = false` | E2b |
 | E3 | Clients from other accounts: `client_uids`, `owner_uid` on sessions, per-owner listing, `service_uid` on the client, protocol version | — |
 | E4a | The read-only file tools through the executor: it opens and hands over the descriptor, the daemon decides and reads | E1 |
-| E4b | Writes through the executor; the working directory and context files | E4a |
+| E4b | Writes through the executor: it resolves and holds the write, the daemon decides, the executor writes. Then the working directory and context files | E4a |
 | E5 | `$` commands, interactive programs and completion through the executor | E1 |
 | E6 | The executor's own audit record | E1 |
 | A1 | Always-ask rules in the approval policy: calls that prompt even in `auto`. Implemented as the `always_ask` list ([approval policy](session-fabric.md#approval-policy)); the baseline list the profile requires comes with E7 | — |
@@ -497,11 +519,11 @@ The command prints the person's uid, not the service account's, and runs in
 a directory the service account may be unable to enter.
 
 **What runs through an executor so far.** The agent's `run_shell` commands
-and the read-only file tools (`read_file`, `list_directory`, `view_image`)
-go through an executor, which the daemon starts for itself when none
-answers (§11, decision 6). Not yet through it: `write_file` and
-`edit_file`, the working directory and context files (E4b), and `$`
-commands a person types and interactive programs (E5).
+and its file tools (`read_file`, `list_directory`, `view_image`,
+`write_file`, `edit_file`) go through an executor, which the daemon starts
+for itself when none answers (§11, decision 6). Not yet through it: the
+working directory and context files (the rest of E4b), and `$` commands a
+person types and interactive programs (E5).
 
 **When an executor ends.** A daemon checks several times a second that the
 executor it started is still there, and starts it again if it has ended,

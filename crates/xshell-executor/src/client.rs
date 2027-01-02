@@ -257,3 +257,118 @@ pub fn open(
         _ => bail!("unexpected answer from the executor"),
     }
 }
+
+/// Connect to the executor at `socket`, which `expect_uid` must be serving.
+/// Nothing is sent to a socket another account serves.
+fn connect(socket: &std::path::Path, expect_uid: u32) -> Result<UnixStream> {
+    let stream = UnixStream::connect(socket).with_context(|| {
+        format!(
+            "no executor answers at {} (is xshell-executor running for uid {expect_uid}?)",
+            socket.display()
+        )
+    })?;
+    let peer = xshell_platform::peer_uid(&stream)
+        .with_context(|| format!("cannot identify who serves {}", socket.display()))?;
+    if peer != expect_uid {
+        bail!(
+            "{} is served by uid {peer}, not by uid {expect_uid}; nothing was sent to it",
+            socket.display()
+        );
+    }
+    Ok(stream)
+}
+
+/// A write an executor resolved and is holding, on this connection, until
+/// it is told to write. Dropping this closes the connection, and the
+/// executor then changes nothing.
+#[derive(Debug)]
+struct RemoteWrite {
+    stream: UnixStream,
+    report: xshell_execution::WriteReport,
+}
+
+impl RemoteWrite {
+    fn send_content(&self, bytes: &[u8]) -> Result<()> {
+        for chunk in bytes.chunks(64 * 1024) {
+            Frame::Input(chunk.to_vec()).write(&self.stream)?;
+        }
+        Ok(())
+    }
+
+    /// The executor's next answer, with a refusal as the error it names.
+    fn answer(&self) -> Result<Frame> {
+        match Frame::read(&self.stream)?
+            .context("the executor closed the connection before the write was done")?
+        {
+            Frame::Refused(message) => Err(anyhow::anyhow!(message)),
+            frame => Ok(frame),
+        }
+    }
+}
+
+impl xshell_execution::WriteSession for RemoteWrite {
+    fn report(&self) -> &xshell_execution::WriteReport {
+        &self.report
+    }
+
+    fn write(self: Box<Self>, bytes: &[u8]) -> Result<bool> {
+        self.send_content(bytes)?;
+        Frame::WriteAll.write(&self.stream)?;
+        match self.answer()? {
+            Frame::Written { created } => Ok(created),
+            _ => bail!("unexpected answer from the executor"),
+        }
+    }
+
+    fn read_existing(&mut self) -> Result<String> {
+        Frame::ReadExisting.write(&self.stream)?;
+        let mut bytes = Vec::new();
+        loop {
+            match self.answer()? {
+                Frame::Output(chunk) => {
+                    if bytes.len() + chunk.len() > xshell_execution::MAX_EDIT_BYTES {
+                        bail!("the executor sent more than a file may hold for a change");
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Frame::ExistingEnd => break,
+                _ => bail!("unexpected answer from the executor"),
+            }
+        }
+        String::from_utf8(bytes)
+            .map_err(|_| anyhow::anyhow!("the executor sent text that is not UTF-8"))
+    }
+
+    fn replace_existing(self: Box<Self>, text: &str) -> Result<()> {
+        self.send_content(text.as_bytes())?;
+        Frame::ReplaceAll.write(&self.stream)?;
+        match self.answer()? {
+            Frame::Written { .. } => Ok(()),
+            _ => bail!("unexpected answer from the executor"),
+        }
+    }
+}
+
+/// Have the executor at `socket`, which `expect_uid` must be serving,
+/// resolve where a write would land and hold it. Nothing is changed until
+/// the returned session is told to write; dropping it changes nothing. An
+/// error's message is the tool's own when the executor could not resolve
+/// the path.
+pub fn prepare_write(
+    socket: &std::path::Path,
+    expect_uid: u32,
+    request: &crate::WriteRequest,
+) -> Result<Box<dyn xshell_execution::WriteSession>> {
+    let stream = connect(socket, expect_uid)?;
+    Frame::PrepareWrite(request.clone()).write(&stream)?;
+    match Frame::read(&stream)?.context("the executor closed the connection without answering")? {
+        Frame::WritePrepared(report) => {
+            if report.must_exist != request.must_exist {
+                bail!("the executor prepared another kind of write than was asked for");
+            }
+            Ok(Box::new(RemoteWrite { stream, report }))
+        }
+        Frame::Refused(message) => Err(anyhow::anyhow!(message)),
+        _ => bail!("unexpected answer from the executor"),
+    }
+}

@@ -182,8 +182,8 @@ fn executor_pid(result: &str) -> i32 {
         .unwrap()
 }
 
-/// The read-only tools read what an executor opened for them, and nothing
-/// else opens it. Here the executor is one the daemon found running, not
+/// The file tools read what an executor opened for them and write through
+/// it, and nothing else opens or writes a file. Here the executor is one the daemon found running, not
 /// one it started, so the daemon does not start another: with it gone a
 /// read fails, where a daemon opening files itself would have gone on
 /// reading.
@@ -233,7 +233,38 @@ fn read_only_tools_read_through_the_executor_and_fail_without_it() {
                 "run_shell",
                 serde_json::json!({"command": "echo \"executor=$PPID\""}),
             ),
+            (
+                "write_file",
+                serde_json::json!({"path": "made/new.txt", "content": "written\n"}),
+            ),
+            (
+                "edit_file",
+                serde_json::json!({
+                    "path": "notes/a.txt",
+                    "old_string": "second",
+                    "new_string": "2nd",
+                }),
+            ),
+            (
+                "write_file",
+                serde_json::json!({"path": "../outside", "content": "no"}),
+            ),
         ],
+    );
+    // The write tools write through the executor too.
+    assert!(results[4].contains("created made/new.txt"), "{results:?}");
+    assert_eq!(
+        std::fs::read_to_string(work.join("made/new.txt")).unwrap(),
+        "written\n"
+    );
+    assert!(results[5].contains("replaced 1 occurrence"), "{results:?}");
+    assert_eq!(
+        std::fs::read_to_string(work.join("notes/a.txt")).unwrap(),
+        "first line\n2nd line\n"
+    );
+    assert!(
+        results[6].contains("outside the current xshell working directory"),
+        "{results:?}"
     );
     assert!(results[0].contains("second line"), "{results:?}");
     assert!(results[1].contains("a.txt"), "{results:?}");
@@ -254,7 +285,18 @@ fn read_only_tools_read_through_the_executor_and_fail_without_it() {
         &[("read_file", serde_json::json!({"path": "notes/a.txt"}))],
     );
     assert!(after[0].contains("no executor answers"), "{after:?}");
-    assert!(!after[0].contains("second line"), "{after:?}");
+    assert!(!after[0].contains("line"), "{after:?}");
+    // Nor does anything else write one.
+    let after = run_calls(
+        &socket,
+        &work,
+        &[(
+            "write_file",
+            serde_json::json!({"path": "late.txt", "content": "no"}),
+        )],
+    );
+    assert!(after[0].contains("no executor answers"), "{after:?}");
+    assert!(!work.join("late.txt").exists());
 }
 
 /// An executor the daemon started is started again if it ends, so one

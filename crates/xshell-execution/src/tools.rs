@@ -3,7 +3,7 @@ use crate::engine::CancellationFlag;
 use crate::environment::apply_agent_environment;
 use crate::jobs::{ShellJobs, group_alive, status_text};
 use crate::outcome::{ToolOutcome, ToolOutput, ended};
-use crate::prepared::{self, ObjectKind, PreparedObject, WriteTarget};
+use crate::prepared::{self, ObjectKind, PreparedObject, PreparedWrite};
 use crate::process::{
     LINGER_GRACE, ShellEnd, Stream, configure_process_group, restrict_inherited_descriptors,
     supervise_shell,
@@ -560,8 +560,8 @@ pub fn requires_approval(
             Err(error) => Preparation::Failed(format!("tool error: {error:#}")),
         },
         (_, Some(Ok((path, must_exist)))) => {
-            match prepared::prepare_write(root, &path, sensitive, must_exist) {
-                Ok(target) => Preparation::Write(target),
+            match prepared::prepare_write_session(root, &path, must_exist) {
+                Ok(session) => Preparation::Write(PreparedWrite::classify(session, sensitive)),
                 Err(error) => Preparation::Failed(format!("tool error: {error:#}")),
             }
         }
@@ -584,7 +584,7 @@ fn direct() -> Arc<dyn crate::FileOpener> {
 pub(crate) enum Preparation {
     Read(PreparedObject),
     /// Where a write tool will write, resolved but not yet created.
-    Write(WriteTarget),
+    Write(PreparedWrite),
     /// The read could not be prepared; this is the tool's result.
     Failed(String),
     /// The read would open a path the session host blocks. Refused before
@@ -610,8 +610,13 @@ pub(crate) async fn prepare_call(
         };
         let root = root.to_owned();
         let sensitive = sensitive.clone();
+        let files = Arc::clone(files);
+        // Whoever will carry the write out resolves it and holds it; it is
+        // classified here, from the path that was resolved.
         return match run_blocking(move || {
-            prepared::prepare_write(&root, &path, &sensitive, must_exist)
+            files
+                .prepare_write(&root, &path, must_exist)
+                .map(|session| PreparedWrite::classify(session, &sensitive))
         })
         .await
         {
@@ -1072,7 +1077,7 @@ fn image_kind(bytes: &[u8]) -> Option<&'static str> {
     .map(|(_, kind)| kind)
 }
 
-async fn write_file(target: WriteTarget, arguments: &Value) -> Result<String> {
+async fn write_file(target: PreparedWrite, arguments: &Value) -> Result<String> {
     let content = required_string(arguments, "content")?.to_owned();
     if content.len() > prepared::MAX_EDIT_BYTES {
         bail!(
@@ -1084,12 +1089,13 @@ async fn write_file(target: WriteTarget, arguments: &Value) -> Result<String> {
     // does not spell out where the session's directory is.
     let path = required_string(arguments, "path")?.to_owned();
     let bytes = content.len();
-    let created = run_blocking(move || target.write(content.as_bytes())).await?;
+    let session = target.into_session();
+    let created = run_blocking(move || session.write(content.as_bytes())).await?;
     let verb = if created { "created" } else { "replaced" };
     Ok(format!("{verb} {path} ({bytes} bytes)"))
 }
 
-async fn edit_file(target: WriteTarget, arguments: &Value) -> Result<String> {
+async fn edit_file(target: PreparedWrite, arguments: &Value) -> Result<String> {
     let old = required_string(arguments, "old_string")?.to_owned();
     let new = required_string(arguments, "new_string")?.to_owned();
     let replace_all = arguments
@@ -1104,34 +1110,35 @@ async fn edit_file(target: WriteTarget, arguments: &Value) -> Result<String> {
     }
     let path = required_string(arguments, "path")?.to_owned();
     let shown = path.clone();
+    let mut session = target.into_session();
     let count = run_blocking(move || {
-        target.edit(|text| {
-            let count = text.matches(old.as_str()).count();
-            if count == 0 {
-                bail!(
-                    "old_string was not found in {shown}; it must match exactly, including \
+        let text = session.read_existing()?;
+        let count = text.matches(old.as_str()).count();
+        if count == 0 {
+            bail!(
+                "old_string was not found in {shown}; it must match exactly, including \
 whitespace and indentation"
-                );
-            }
-            if count > 1 && !replace_all {
-                bail!(
-                    "old_string occurs {count} times in {shown}; include more surrounding text to \
+            );
+        }
+        if count > 1 && !replace_all {
+            bail!(
+                "old_string occurs {count} times in {shown}; include more surrounding text to \
 make it unique, or set replace_all"
-                );
-            }
-            // Bound the result before building it: a short old_string with
-            // many matches and a long new_string could otherwise ask for more
-            // memory than the host has.
-            let size = (text.len() as u128 + count as u128 * new.len() as u128)
-                - count as u128 * old.len() as u128;
-            if size > prepared::MAX_EDIT_BYTES as u128 {
-                bail!(
-                    "the edit would make {shown} {size} bytes, over the {}-byte limit",
-                    prepared::MAX_EDIT_BYTES
-                );
-            }
-            Ok((text.replace(old.as_str(), &new), count))
-        })
+            );
+        }
+        // Bound the result before building it: a short old_string with many
+        // matches and a long new_string could otherwise ask for more memory
+        // than the host has.
+        let size = (text.len() as u128 + count as u128 * new.len() as u128)
+            - count as u128 * old.len() as u128;
+        if size > prepared::MAX_EDIT_BYTES as u128 {
+            bail!(
+                "the edit would make {shown} {size} bytes, over the {}-byte limit",
+                prepared::MAX_EDIT_BYTES
+            );
+        }
+        session.replace_existing(&text.replace(old.as_str(), &new))?;
+        Ok(count)
     })
     .await?;
     let noun = if count == 1 {
@@ -1623,6 +1630,22 @@ mod tests {
                 anyhow::bail!("no executor answers");
             }
             crate::open_confined(root, requested, kind)
+        }
+
+        fn prepare_write(
+            &self,
+            root: &Path,
+            requested: &str,
+            must_exist: bool,
+        ) -> Result<Box<dyn crate::WriteSession>> {
+            self.opened
+                .lock()
+                .unwrap()
+                .push((format!("write {requested}"), crate::ObjectKind::File));
+            if self.refuse {
+                anyhow::bail!("no executor answers");
+            }
+            crate::prepare_write_session(root, requested, must_exist)
         }
     }
 

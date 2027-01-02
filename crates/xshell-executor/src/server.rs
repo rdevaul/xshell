@@ -221,6 +221,15 @@ fn serve_connection(
             };
             return open_object(&stream, &request);
         }
+        Ok(Some(Frame::PrepareWrite(request))) => {
+            let Some(_slot) = Slot::take(active, config.max_commands) else {
+                return refuse(&stream, "this executor is doing as much as it may");
+            };
+            // A prepared write waits for a person's decision for as long as
+            // that takes.
+            stream.set_read_timeout(None)?;
+            return write_file(&stream, &request);
+        }
         Ok(Some(_)) => return refuse(&stream, "the first frame must be a request"),
         Ok(None) => return Ok(()),
         Err(error) => return refuse(&stream, &format!("{error:#}")),
@@ -310,6 +319,82 @@ fn open_object(stream: &UnixStream, request: &crate::OpenRequest) -> Result<()> 
     xshell_platform::passing::send_with_descriptor(stream, &frame, opened.descriptor.as_fd())
         .context("cannot hand over the descriptor")?;
     Ok(())
+}
+
+/// The most bytes of content a write may be sent: the session host's own
+/// limit, with room for a chunk more so that it is the one to say so.
+const MAX_WRITE_BYTES: usize = xshell_execution::MAX_EDIT_BYTES + crate::protocol::MAX_FRAME_BYTES;
+
+/// Resolve where a write would land, report it, and hold it until this
+/// connection says to write or closes. The write is carried out here, as
+/// this account, by the same code the session host uses for itself, so the
+/// file is the person's and what is written is what was resolved. No rule
+/// about what may be written is applied here: the session host decides
+/// that, from the report, before it says to write.
+fn write_file(stream: &UnixStream, request: &crate::WriteRequest) -> Result<()> {
+    if request.version != PROTOCOL_VERSION {
+        return refuse(
+            stream,
+            &format!(
+                "request speaks executor protocol {}, this executor speaks {PROTOCOL_VERSION}",
+                request.version
+            ),
+        );
+    }
+    if !request.root.is_absolute() {
+        return refuse(stream, "the root must be an absolute path");
+    }
+    let mut session = match xshell_execution::prepare_write_session(
+        &request.root,
+        &request.path,
+        request.must_exist,
+    ) {
+        Ok(session) => session,
+        // The message is the tool's own error, and is shown as it is.
+        Err(error) => return refuse(stream, &format!("{error:#}")),
+    };
+    Frame::WritePrepared(session.report().clone()).write(stream)?;
+
+    let mut content = Vec::new();
+    loop {
+        match Frame::read(stream)? {
+            Some(Frame::Input(bytes)) => {
+                if content.len() + bytes.len() > MAX_WRITE_BYTES {
+                    return refuse(stream, "the content is larger than a write may be");
+                }
+                content.extend_from_slice(&bytes);
+            }
+            Some(Frame::WriteAll) => {
+                return match session.write(&content) {
+                    Ok(created) => Frame::Written { created }.write(stream),
+                    Err(error) => refuse(stream, &format!("{error:#}")),
+                };
+            }
+            Some(Frame::ReadExisting) => match session.read_existing() {
+                Ok(text) => {
+                    for chunk in text.as_bytes().chunks(64 * 1024) {
+                        Frame::Output(chunk.to_vec()).write(stream)?;
+                    }
+                    Frame::ExistingEnd.write(stream)?;
+                    content.clear();
+                }
+                Err(error) => return refuse(stream, &format!("{error:#}")),
+            },
+            Some(Frame::ReplaceAll) => {
+                let Ok(text) = std::str::from_utf8(&content) else {
+                    return refuse(stream, "the replacement is not UTF-8 text");
+                };
+                return match session.replace_existing(text) {
+                    Ok(()) => Frame::Written { created: false }.write(stream),
+                    Err(error) => refuse(stream, &format!("{error:#}")),
+                };
+            }
+            // The session host decided against the write, or went away:
+            // nothing was changed.
+            None => return Ok(()),
+            Some(_) => return refuse(stream, "unexpected frame while a write is held"),
+        }
+    }
 }
 
 fn refuse(stream: &UnixStream, message: &str) -> Result<()> {
