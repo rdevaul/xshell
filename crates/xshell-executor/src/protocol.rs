@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 /// The protocol this build speaks. A request with another version is
 /// refused.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// The most bytes one frame may carry.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -41,6 +41,29 @@ pub struct Request {
     /// The session host's id for this call, for the executor's records.
     #[serde(default)]
     pub call_id: Option<String>,
+}
+
+/// An object to open for a read-only tool. Sent first, in place of a
+/// [`Request`]. The executor opens it by the confined walk and answers with
+/// [`Frame::Opened`], the open descriptor travelling with that frame.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OpenRequest {
+    pub version: u32,
+    /// The directory the path must stay beneath.
+    pub root: PathBuf,
+    /// The path as the tool call gave it.
+    pub path: String,
+    pub kind: xshell_execution::ObjectKind,
+}
+
+/// What the executor opened: the path the walk took and the identities it
+/// passed. The descriptor itself comes with the frame.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OpenedReport {
+    pub path: PathBuf,
+    pub identities: Vec<(u64, u64)>,
 }
 
 /// How a command ended.
@@ -100,6 +123,11 @@ pub enum Frame {
     /// Executor to relay, after a lingering exit: nothing holds the
     /// command's output any longer, so no more will come.
     OutputEnd,
+    /// Session host to executor: an object to open.
+    Open(OpenRequest),
+    /// Executor to session host: the object is open. The descriptor is
+    /// attached to this frame's first byte.
+    Opened(OpenedReport),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -123,6 +151,8 @@ impl Frame {
             Self::Error(bytes) => (b'E', bytes.clone()),
             Self::Exit(report) => (b'X', serde_json::to_vec(report)?),
             Self::OutputEnd => (b'D', Vec::new()),
+            Self::Open(request) => (b'P', serde_json::to_vec(request)?),
+            Self::Opened(report) => (b'Q', serde_json::to_vec(report)?),
             Self::Refused(message) => (
                 b'F',
                 serde_json::to_vec(&RefusedBody {
@@ -132,7 +162,8 @@ impl Frame {
         })
     }
 
-    pub fn write(&self, mut writer: impl Write) -> Result<()> {
+    /// The frame as it goes on the wire.
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let (tag, body) = self.parts()?;
         if body.len() > MAX_FRAME_BYTES {
             bail!("a frame of {} bytes is over the limit", body.len());
@@ -141,7 +172,11 @@ impl Frame {
         frame.push(tag);
         frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
         frame.extend_from_slice(&body);
-        writer.write_all(&frame)?;
+        Ok(frame)
+    }
+
+    pub fn write(&self, mut writer: impl Write) -> Result<()> {
+        writer.write_all(&self.encode()?)?;
         writer.flush()?;
         Ok(())
     }
@@ -181,6 +216,8 @@ impl Frame {
             b'E' => Self::Error(body),
             b'X' => Self::Exit(serde_json::from_slice(&body)?),
             b'D' => Self::OutputEnd,
+            b'P' => Self::Open(serde_json::from_slice(&body).context("invalid open request")?),
+            b'Q' => Self::Opened(serde_json::from_slice(&body)?),
             b'F' => {
                 let refused: RefusedBody = serde_json::from_slice(&body)?;
                 Self::Refused(refused.message)
@@ -220,6 +257,16 @@ mod tests {
                 lingering: true,
             }),
             Frame::OutputEnd,
+            Frame::Open(OpenRequest {
+                version: PROTOCOL_VERSION,
+                root: "/work".into(),
+                path: "notes/a.txt".into(),
+                kind: xshell_execution::ObjectKind::File,
+            }),
+            Frame::Opened(OpenedReport {
+                path: "/work/notes/a.txt".into(),
+                identities: vec![(1, 2), (1, u64::MAX)],
+            }),
             Frame::Refused("no".into()),
         ];
         let mut wire = Vec::new();
@@ -242,7 +289,7 @@ mod tests {
         assert!(Frame::read([b'?', 0, 0, 0, 0].as_slice()).is_err());
         // A request with a field this build does not know is refused, not
         // run without it.
-        let body = br#"{"version":2,"shell":"/bin/sh","command":"true","cwd":"/","uid":0}"#;
+        let body = br#"{"version":3,"shell":"/bin/sh","command":"true","cwd":"/","uid":0}"#;
         let mut frame = vec![b'R'];
         frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
         frame.extend_from_slice(body);

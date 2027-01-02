@@ -15,6 +15,8 @@ use xshell_session::{
     ModelBinding, PersistenceMode, SessionCreation, SessionEventKind, TurnInput, Visibility,
 };
 
+static NEXT_SESSION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 struct Daemon(Child);
 
 impl Drop for Daemon {
@@ -65,18 +67,14 @@ fn daemon(temporary: &TempDir, executor: &str) -> (Child, PathBuf) {
     (child, socket)
 }
 
-/// Run `commands` as one agent turn's `run_shell` calls, one response
-/// each, and return their results in order.
-fn run_turn(socket: &Path, cwd: &Path, commands: &[&str]) -> Vec<String> {
-    let mut responses: Vec<String> = commands
+/// Run `calls` (a tool name and its arguments each) as one agent turn,
+/// one response per call, and return their results in order.
+fn run_calls(socket: &Path, cwd: &Path, calls: &[(&str, serde_json::Value)]) -> Vec<String> {
+    let mut responses: Vec<String> = calls
         .iter()
         .enumerate()
-        .map(|(index, command)| {
-            sse_tool_call(
-                &format!("call_{}", index + 1),
-                "run_shell",
-                serde_json::json!({ "command": command }),
-            )
+        .map(|(index, (tool, arguments))| {
+            sse_tool_call(&format!("call_{}", index + 1), tool, arguments.clone())
         })
         .collect();
     responses.push(sse_text("done"));
@@ -84,7 +82,11 @@ fn run_turn(socket: &Path, cwd: &Path, commands: &[&str]) -> Vec<String> {
     let mut client = connect_when_ready(socket);
     let session = client
         .create(SessionCreation {
-            name: "executor".into(),
+            // One name per turn: a test may run several on one daemon.
+            name: format!(
+                "executor-{}",
+                NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ),
             model: ModelBinding {
                 profile_name: Some("fake".into()),
                 provider: "openai".into(),
@@ -135,7 +137,7 @@ fn run_turn(socket: &Path, cwd: &Path, commands: &[&str]) -> Vec<String> {
                 SessionEventKind::TurnFailed { message, .. } => panic!("turn failed: {message}"),
                 SessionEventKind::TurnCompleted => {
                     model_server.join().unwrap();
-                    assert_eq!(results.len(), commands.len(), "{results:?}");
+                    assert_eq!(results.len(), calls.len(), "{results:?}");
                     return results;
                 }
                 _ => {}
@@ -145,8 +147,79 @@ fn run_turn(socket: &Path, cwd: &Path, commands: &[&str]) -> Vec<String> {
     panic!("the turn did not complete");
 }
 
+/// Run `commands` as one agent turn's `run_shell` calls.
+fn run_turn(socket: &Path, cwd: &Path, commands: &[&str]) -> Vec<String> {
+    let calls: Vec<_> = commands
+        .iter()
+        .map(|command| ("run_shell", serde_json::json!({ "command": command })))
+        .collect();
+    run_calls(socket, cwd, &calls)
+}
+
 fn run_shell(socket: &Path, cwd: &Path, command: &str) -> String {
     run_turn(socket, cwd, &[command]).remove(0)
+}
+
+/// The read-only tools read what an executor opened for them, and nothing
+/// else opens it: with the executor gone a read fails, where a daemon
+/// opening files itself would have gone on reading.
+#[test]
+fn read_only_tools_read_through_the_executor_and_fail_without_it() {
+    if !runnable() {
+        return;
+    }
+    let temporary = TempDir::new().unwrap();
+    let work = temporary.path().canonicalize().unwrap();
+    std::fs::create_dir(work.join("notes")).unwrap();
+    std::fs::write(work.join("notes/a.txt"), "first line\nsecond line\n").unwrap();
+    std::fs::write(work.join(".env"), "TOKEN=1\n").unwrap();
+    let (child, socket) = daemon(&temporary, "");
+    let _daemon = Daemon(child);
+
+    let results = run_calls(
+        &socket,
+        &work,
+        &[
+            ("read_file", serde_json::json!({"path": "notes/a.txt"})),
+            ("list_directory", serde_json::json!({"path": "notes"})),
+            ("read_file", serde_json::json!({"path": "../outside"})),
+            (
+                "run_shell",
+                serde_json::json!({"command": "echo \"executor=$PPID\""}),
+            ),
+        ],
+    );
+    assert!(results[0].contains("second line"), "{results:?}");
+    assert!(results[1].contains("a.txt"), "{results:?}");
+    assert!(
+        results[2].contains("outside the current xshell working directory"),
+        "{results:?}"
+    );
+    let executor: i32 = results[3]
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("executor="))
+        .expect("the command's parent pid")
+        .parse()
+        .unwrap();
+
+    // End the executor and read again.
+    let status = Command::new("kill")
+        .args(["-KILL", &executor.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while alive(executor) {
+        assert!(Instant::now() < deadline, "the executor did not end");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let after = run_calls(
+        &socket,
+        &work,
+        &[("read_file", serde_json::json!({"path": "notes/a.txt"}))],
+    );
+    assert!(after[0].contains("no executor answers"), "{after:?}");
+    assert!(!after[0].contains("second line"), "{after:?}");
 }
 
 /// What a command leaves running is a job, as when the daemon starts the

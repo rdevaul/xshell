@@ -57,6 +57,22 @@ pub enum Mode {
         /// The command line, run as `SHELL -c COMMAND`.
         command: String,
     },
+    /// Have an executor open a file and print it: what a session host does
+    /// for a read-only tool, for trying by hand.
+    #[command(hide = true)]
+    Open {
+        /// The executor's socket.
+        #[arg(long)]
+        socket: PathBuf,
+        /// The account that must be serving the socket.
+        #[arg(long)]
+        expect_uid: u32,
+        /// The directory the path must stay beneath.
+        #[arg(long)]
+        root: PathBuf,
+        /// The file to open.
+        path: String,
+    },
     /// Started by `relay` when a command exits leaving processes running:
     /// holds the connection given as standard input until they have gone.
     #[command(hide = true)]
@@ -82,6 +98,27 @@ pub fn run(mode: Mode, own: Vec<OsString>) -> Result<i32> {
                 exit_with_parent,
             })?
             .run()?;
+            Ok(0)
+        }
+        Mode::Open {
+            socket,
+            expect_uid,
+            root,
+            path,
+        } => {
+            let opened = crate::open(
+                &socket,
+                expect_uid,
+                &crate::OpenRequest {
+                    version: PROTOCOL_VERSION,
+                    root,
+                    path,
+                    kind: xshell_execution::ObjectKind::File,
+                },
+            )?;
+            eprintln!("opened {}", opened.path.display());
+            let mut file = std::fs::File::from(opened.descriptor);
+            std::io::copy(&mut file, &mut std::io::stdout())?;
             Ok(0)
         }
         Mode::Hold => {

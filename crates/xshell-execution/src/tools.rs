@@ -573,6 +573,11 @@ pub fn requires_approval(
     gate(call, &preparation)
 }
 
+/// The opener for calls made outside a turn's policy: this process.
+fn direct() -> Arc<dyn crate::FileOpener> {
+    Arc::new(crate::DirectOpener)
+}
+
 /// A tool call made ready to run: for the read-only tools, the object they
 /// will read, opened and classified; for every other tool, nothing.
 #[derive(Debug)]
@@ -596,6 +601,7 @@ pub(crate) async fn prepare_call(
     root: &Path,
     sensitive: &SensitivePaths,
     blocked: &SensitivePaths,
+    files: &Arc<dyn crate::FileOpener>,
 ) -> Preparation {
     if let Some(request) = write_request(call) {
         let (path, must_exist) = match request {
@@ -628,7 +634,16 @@ pub(crate) async fn prepare_call(
     };
     let root = root.to_owned();
     let sensitive = sensitive.clone();
-    match run_blocking(move || prepared::prepare(&root, &path, kind, &sensitive)).await {
+    let files = Arc::clone(files);
+    // Whoever opens it, the object is classified here, from the path and
+    // identities the walk reports, and read from the descriptor it holds.
+    match run_blocking(move || {
+        files
+            .open(&root, &path, kind)
+            .map(|opened| PreparedObject::classify(opened, &sensitive))
+    })
+    .await
+    {
         // A blocked path is never read, whatever the approval policy says.
         Ok(object) if blocked.matches(object.path()) || blocked.protects(object.identities()) => {
             Preparation::Blocked(format!(
@@ -835,8 +850,14 @@ pub(crate) async fn execute_tool_cancellable(
     root: &Path,
     cancellation: CancellationFlag,
 ) -> String {
-    let preparation =
-        prepare_call(call, root, &SensitivePaths::none(), &SensitivePaths::none()).await;
+    let preparation = prepare_call(
+        call,
+        root,
+        &SensitivePaths::none(),
+        &SensitivePaths::none(),
+        &direct(),
+    )
+    .await;
     let jobs = ShellJobs::new();
     let output = execute_prepared(
         call,
@@ -1580,6 +1601,113 @@ mod tests {
         }
     }
 
+    /// An opener that counts what it is asked for, and can refuse.
+    #[derive(Debug, Default)]
+    struct CountingOpener {
+        opened: std::sync::Mutex<Vec<(String, crate::ObjectKind)>>,
+        refuse: bool,
+    }
+
+    impl crate::FileOpener for CountingOpener {
+        fn open(
+            &self,
+            root: &Path,
+            requested: &str,
+            kind: crate::ObjectKind,
+        ) -> Result<crate::Opened> {
+            self.opened
+                .lock()
+                .unwrap()
+                .push((requested.to_owned(), kind));
+            if self.refuse {
+                anyhow::bail!("no executor answers");
+            }
+            crate::open_confined(root, requested, kind)
+        }
+    }
+
+    /// The read-only tools open through the policy's opener and nothing
+    /// else; what it opens is classified and blocked here, by this process;
+    /// and when it cannot open, the call fails rather than being opened
+    /// some other way.
+    #[tokio::test]
+    async fn read_only_tools_open_through_the_policys_opener() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("notes.txt"), "hello").unwrap();
+        std::fs::write(root.join(".env"), "TOKEN=1").unwrap();
+        std::fs::create_dir(root.join("state")).unwrap();
+        std::fs::write(root.join("state/own"), "daemon").unwrap();
+        let sensitive = SensitivePaths::default();
+        let blocked = SensitivePaths::none().with_protected([root.join("state")]);
+        let call = |tool_name: &str, path: &str| tool(tool_name, json!({"path": path}));
+
+        let counting = Arc::new(CountingOpener::default());
+        let files: Arc<dyn crate::FileOpener> = counting.clone();
+        let plain = prepare_call(
+            &call("read_file", "notes.txt"),
+            &root,
+            &sensitive,
+            &blocked,
+            &files,
+        )
+        .await;
+        assert!(matches!(&plain, Preparation::Read(object) if !object.sensitive()));
+        let secret = prepare_call(
+            &call("read_file", ".env"),
+            &root,
+            &sensitive,
+            &blocked,
+            &files,
+        )
+        .await;
+        assert!(matches!(&secret, Preparation::Read(object) if object.sensitive()));
+        let own = prepare_call(
+            &call("read_file", "state/own"),
+            &root,
+            &sensitive,
+            &blocked,
+            &files,
+        )
+        .await;
+        assert!(matches!(own, Preparation::Blocked(_)));
+        let listed = prepare_call(
+            &call("list_directory", "."),
+            &root,
+            &sensitive,
+            &blocked,
+            &files,
+        )
+        .await;
+        assert!(matches!(listed, Preparation::Read(_)));
+        assert_eq!(
+            *counting.opened.lock().unwrap(),
+            [
+                ("notes.txt".to_owned(), crate::ObjectKind::File),
+                (".env".to_owned(), crate::ObjectKind::File),
+                ("state/own".to_owned(), crate::ObjectKind::File),
+                (".".to_owned(), crate::ObjectKind::Directory),
+            ]
+        );
+
+        let refusing: Arc<dyn crate::FileOpener> = Arc::new(CountingOpener {
+            refuse: true,
+            ..Default::default()
+        });
+        let failed = prepare_call(
+            &call("read_file", "notes.txt"),
+            &root,
+            &sensitive,
+            &blocked,
+            &refusing,
+        )
+        .await;
+        assert!(
+            matches!(&failed, Preparation::Failed(message) if message.contains("no executor answers")),
+            "{failed:?}"
+        );
+    }
+
     #[tokio::test]
     async fn blocks_paths_outside_root() {
         let root = &manifest_dir();
@@ -2026,7 +2154,7 @@ print $f $$; close $f; sleep 1000000' & sleep 1000000",
             SensitivePaths::none().with_protected([state.clone(), root.join("config.toml")]);
         let read = |path: &str| tool("read_file", json!({"path": path}));
         let blocked_at = async |call: ToolCall, root: &Path| {
-            let preparation = prepare_call(&call, root, &sensitive, &blocked).await;
+            let preparation = prepare_call(&call, root, &sensitive, &blocked, &direct()).await;
             matches!(preparation, Preparation::Blocked(_))
         };
         for path in [
@@ -2102,7 +2230,8 @@ print $f $$; close $f; sleep 1000000' & sleep 1000000",
             ".SSH/ID_ED25519",
             ".ssh/ID_ed25519",
         ] {
-            let preparation = prepare_call(&read(path), &root, &sensitive, &blocked).await;
+            let preparation =
+                prepare_call(&read(path), &root, &sensitive, &blocked, &direct()).await;
             assert!(
                 matches!(preparation, Preparation::Blocked(_)),
                 "f13: {path} must be blocked, got {preparation:?}"
@@ -2125,8 +2254,14 @@ print $f $$; close $f; sleep 1000000' & sleep 1000000",
             overlay: None,
         };
         for path in ["secrets/token", "SECRETS/token", "Secrets/TOKEN"] {
-            let preparation =
-                prepare_call(&read(path), &root, &sensitive, &SensitivePaths::none()).await;
+            let preparation = prepare_call(
+                &read(path),
+                &root,
+                &sensitive,
+                &SensitivePaths::none(),
+                &direct(),
+            )
+            .await;
             let facts = CallFacts {
                 tool: "read_file",
                 command: None,
@@ -2205,8 +2340,14 @@ print $f $$; close $f; sleep 1000000' & sleep 1000000",
 
     /// Run `call` the way the engine does, with `jobs` shared across calls.
     async fn run_with(call: &ToolCall, root: &Path, jobs: &Arc<ShellJobs>) -> String {
-        let preparation =
-            prepare_call(call, root, &SensitivePaths::none(), &SensitivePaths::none()).await;
+        let preparation = prepare_call(
+            call,
+            root,
+            &SensitivePaths::none(),
+            &SensitivePaths::none(),
+            &direct(),
+        )
+        .await;
         execute_prepared(
             call,
             preparation,

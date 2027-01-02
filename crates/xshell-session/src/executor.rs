@@ -86,6 +86,35 @@ impl ShellRunner for ExecutorRunner {
     }
 }
 
+/// Opens a session's read-only tools' objects through an executor: the
+/// executor opens the path as the person and hands over the descriptor, and
+/// the daemon decides whether to read from it.
+#[derive(Debug, Clone)]
+pub struct ExecutorFiles {
+    socket: PathBuf,
+    owner_uid: u32,
+}
+
+impl xshell_execution::FileOpener for ExecutorFiles {
+    fn open(
+        &self,
+        root: &Path,
+        requested: &str,
+        kind: xshell_execution::ObjectKind,
+    ) -> Result<xshell_execution::Opened> {
+        xshell_executor::open(
+            &self.socket,
+            self.owner_uid,
+            &xshell_executor::OpenRequest {
+                version: xshell_executor::PROTOCOL_VERSION,
+                root: root.to_owned(),
+                path: requested.to_owned(),
+                kind,
+            },
+        )
+    }
+}
+
 /// An executor the daemon started, ended with it.
 #[derive(Debug)]
 pub struct ManagedExecutor {
@@ -129,6 +158,8 @@ fn deprecated(reason: &str, remedy: &str) {
 pub struct Prepared {
     /// How its sessions' shell commands are started.
     pub runner: Arc<dyn ShellRunner>,
+    /// Who opens what its sessions' read-only tools read.
+    pub files: Arc<dyn xshell_execution::FileOpener>,
     /// The executor the daemon started, if none was already answering. It
     /// is ended when this is dropped.
     pub managed: Option<ManagedExecutor>,
@@ -192,10 +223,15 @@ pub fn prepare(
         socket: socket.clone(),
         owner_uid: own,
     });
+    let files: Arc<dyn xshell_execution::FileOpener> = Arc::new(ExecutorFiles {
+        socket: socket.clone(),
+        owner_uid: own,
+    });
     // An executor this account already runs is used as it is.
     if answers(&socket, own) {
         return Ok(Some(Prepared {
             runner,
+            files,
             managed: None,
         }));
     }
@@ -233,6 +269,7 @@ pub fn prepare(
     }
     Ok(Some(Prepared {
         runner,
+        files,
         managed: Some(ManagedExecutor { child }),
     }))
 }

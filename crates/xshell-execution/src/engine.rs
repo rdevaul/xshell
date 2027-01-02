@@ -570,6 +570,9 @@ pub struct TurnPolicy {
     /// inside whatever contains the session's commands. Subagents inherit
     /// it.
     pub shell: Arc<dyn ShellRunner>,
+    /// Who opens the objects this agent's read-only tools read: this
+    /// process, or an executor running as the person. Subagents inherit it.
+    pub files: Arc<dyn crate::FileOpener>,
     /// Text appended to the system prompt of this turn's provider requests
     /// and never written to history (see [`crate::ContextProvider`]).
     /// Subagents do not inherit it.
@@ -640,6 +643,7 @@ impl std::fmt::Debug for TurnPolicy {
             .field("agent_scope", &self.agent_scope)
             .field("session_id", &self.session_id)
             .field("shell", &self.shell)
+            .field("files", &self.files)
             .field(
                 "context",
                 &self.context.as_ref().map(|context| context.sha256()),
@@ -664,6 +668,7 @@ impl Clone for TurnPolicy {
             agent_scope: self.agent_scope.clone(),
             session_id: self.session_id.clone(),
             shell: Arc::clone(&self.shell),
+            files: Arc::clone(&self.files),
             context: self.context.clone(),
             images: self.images.clone(),
             message_images: self.message_images.clone(),
@@ -686,6 +691,7 @@ impl TurnPolicy {
             agent_scope: None,
             session_id: None,
             shell: Arc::new(AmbientRunner),
+            files: Arc::new(crate::DirectOpener),
             context: None,
             images: None,
             message_images: Vec::new(),
@@ -731,6 +737,12 @@ impl TurnPolicy {
 
     pub fn with_shell(mut self, shell: Arc<dyn ShellRunner>) -> Self {
         self.shell = shell;
+        self
+    }
+
+    /// Open the read-only tools' objects through `files`.
+    pub fn with_files(mut self, files: Arc<dyn crate::FileOpener>) -> Self {
+        self.files = files;
         self
     }
 
@@ -1393,8 +1405,14 @@ Continue the task. If it is complete, say so."
             // Read-only tools are prepared here: the object they will read is
             // opened and classified once, the decision below is about that
             // object, and execution reads from it (F5).
-            let preparation =
-                prepare_call(call, cwd, &policy.sensitive_paths, &policy.blocked_paths).await;
+            let preparation = prepare_call(
+                call,
+                cwd,
+                &policy.sensitive_paths,
+                &policy.blocked_paths,
+                &policy.files,
+            )
+            .await;
             // A blocked path is refused whatever the mode and policy say, and
             // recorded as such: the policy never saw this call.
             if let Preparation::Blocked(result) = &preparation {

@@ -7,8 +7,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use xshell_executor::{
-    ExitReport, Frame, PROTOCOL_VERSION, RELAY_REFUSED, RELAY_UNREACHABLE, RelayConfig, Request,
-    ServeConfig, Server, relay, start,
+    ExitReport, Frame, OpenRequest, PROTOCOL_VERSION, RELAY_REFUSED, RELAY_UNREACHABLE,
+    RelayConfig, Request, ServeConfig, Server, relay, start,
 };
 
 fn own_uid() -> u32 {
@@ -605,4 +605,156 @@ fn a_stopping_executor_ends_its_commands() {
         wait_for("the command to end", || !alive(command));
         drop(stream);
     }
+}
+
+fn open_request(root: &Path, path: &str, kind: xshell_execution::ObjectKind) -> OpenRequest {
+    OpenRequest {
+        version: PROTOCOL_VERSION,
+        root: root.into(),
+        path: path.into(),
+        kind,
+    }
+}
+
+/// What opening `path` gives, as text: the resolved path, or the error.
+fn outcome(result: anyhow::Result<xshell_execution::Opened>) -> String {
+    match result {
+        Ok(opened) => format!("opened {}", opened.path.display()),
+        Err(error) => format!("error: {error:#}"),
+    }
+}
+
+/// An executor opens a file by the confined walk and hands over the open
+/// descriptor: the session host reads from it, and is told the path the
+/// walk took.
+#[test]
+fn an_executor_opens_a_file_and_hands_over_the_descriptor() {
+    use xshell_execution::ObjectKind;
+    if root() {
+        return;
+    }
+    let (directory, socket) = executor(own_uid(), 4);
+    let work = directory.path().canonicalize().unwrap();
+    std::fs::create_dir(work.join("notes")).unwrap();
+    std::fs::write(work.join("notes/a.txt"), "first line\n").unwrap();
+    std::os::unix::fs::symlink("notes/a.txt", work.join("link")).unwrap();
+
+    let opened = xshell_executor::open(
+        &socket,
+        own_uid(),
+        &open_request(&work, "link", ObjectKind::File),
+    )
+    .unwrap();
+    // The path is the one the walk took, through the link.
+    assert_eq!(opened.path, work.join("notes/a.txt"));
+    let (kind, identity) = xshell_execution::inspect_descriptor(&opened.descriptor).unwrap();
+    assert_eq!(kind, Some(ObjectKind::File));
+    assert!(opened.identities.contains(&identity));
+    let mut content = String::new();
+    std::fs::File::from(opened.descriptor)
+        .read_to_string(&mut content)
+        .unwrap();
+    assert_eq!(content, "first line\n");
+
+    let listed = xshell_executor::open(
+        &socket,
+        own_uid(),
+        &open_request(&work, "notes", ObjectKind::Directory),
+    )
+    .unwrap();
+    assert_eq!(listed.path, work.join("notes"));
+}
+
+/// Through an executor a path resolves, or fails, exactly as it does when
+/// the session host opens it itself: the same path, or the same message.
+#[test]
+fn opening_through_an_executor_matches_opening_directly() {
+    use xshell_execution::{FileOpener, ObjectKind};
+    if root() {
+        return;
+    }
+    let (directory, socket) = executor(own_uid(), 4);
+    let work = directory.path().canonicalize().unwrap().join("work");
+    std::fs::create_dir_all(work.join("sub")).unwrap();
+    std::fs::write(work.join("sub/file"), "x").unwrap();
+    std::fs::write(work.parent().unwrap().join("outside"), "secret").unwrap();
+    std::os::unix::fs::symlink("../outside", work.join("escape")).unwrap();
+    std::os::unix::fs::symlink(
+        work.parent().unwrap().join("outside"),
+        work.join("absolute"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("sub", work.join("inside")).unwrap();
+    std::os::unix::fs::symlink("loop", work.join("loop")).unwrap();
+
+    for (path, kind) in [
+        ("sub/file", ObjectKind::File),
+        ("inside/file", ObjectKind::File),
+        ("./sub/../sub/file", ObjectKind::File),
+        ("sub", ObjectKind::Directory),
+        // Refused, each for its own reason.
+        ("../outside", ObjectKind::File),
+        ("escape", ObjectKind::File),
+        ("absolute", ObjectKind::File),
+        ("/etc/hostname", ObjectKind::File),
+        ("missing", ObjectKind::File),
+        ("loop", ObjectKind::File),
+        ("sub", ObjectKind::File),
+        ("sub/file", ObjectKind::Directory),
+        ("", ObjectKind::File),
+    ] {
+        let direct = outcome(xshell_execution::DirectOpener.open(&work, path, kind));
+        let through = outcome(xshell_executor::open(
+            &socket,
+            own_uid(),
+            &open_request(&work, path, kind),
+        ));
+        assert_eq!(through, direct, "{path:?} as {kind:?}");
+    }
+    // The escapes above were refused, not opened.
+    let escaped = outcome(xshell_executor::open(
+        &socket,
+        own_uid(),
+        &open_request(&work, "escape", ObjectKind::File),
+    ));
+    assert!(escaped.starts_with("error:"), "{escaped}");
+}
+
+#[test]
+fn an_executor_opens_files_only_for_the_service_account() {
+    use xshell_execution::ObjectKind;
+    if root() {
+        return;
+    }
+    // The executor is told the session host is another account.
+    let (directory, socket) = executor(own_uid().wrapping_add(1), 4);
+    std::fs::write(directory.path().join("file"), "x").unwrap();
+    let refused = xshell_executor::open(
+        &socket,
+        own_uid(),
+        &open_request(directory.path(), "file", ObjectKind::File),
+    );
+    assert!(refused.is_err());
+
+    // And a session host sends nothing to a socket another account serves.
+    let (directory, socket) = executor(own_uid(), 4);
+    let error = xshell_executor::open(
+        &socket,
+        own_uid().wrapping_add(1),
+        &open_request(directory.path(), "file", ObjectKind::File),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("nothing was sent"),
+        "{error:#}"
+    );
+
+    // A request from another protocol version is refused, not guessed at.
+    let mut other = open_request(directory.path(), "file", ObjectKind::File);
+    other.version = PROTOCOL_VERSION + 1;
+    let error = xshell_executor::open(&socket, own_uid(), &other).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("executor protocol"),
+        "{error:#}"
+    );
 }

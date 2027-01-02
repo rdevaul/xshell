@@ -215,6 +215,12 @@ fn serve_connection(
     stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
     let request = match Frame::read(&stream) {
         Ok(Some(Frame::Request(request))) => request,
+        Ok(Some(Frame::Open(request))) => {
+            let Some(_slot) = Slot::take(active, config.max_commands) else {
+                return refuse(&stream, "this executor is doing as much as it may");
+            };
+            return open_object(&stream, &request);
+        }
         Ok(Some(_)) => return refuse(&stream, "the first frame must be a request"),
         Ok(None) => return Ok(()),
         Err(error) => return refuse(&stream, &format!("{error:#}")),
@@ -270,6 +276,40 @@ fn serve_connection(
         }
     };
     supervise(stream, child, running)
+}
+
+/// Open the object a read-only tool asked for, as this account, by the
+/// same confined walk the session host uses for itself, and hand over the
+/// open descriptor with the path the walk took. Nothing is read here and
+/// no rule about what may be read is applied here: the session host decides
+/// that, from what is reported, before it reads from the descriptor.
+fn open_object(stream: &UnixStream, request: &crate::OpenRequest) -> Result<()> {
+    use std::os::fd::AsFd;
+    if request.version != PROTOCOL_VERSION {
+        return refuse(
+            stream,
+            &format!(
+                "request speaks executor protocol {}, this executor speaks {PROTOCOL_VERSION}",
+                request.version
+            ),
+        );
+    }
+    if !request.root.is_absolute() {
+        return refuse(stream, "the root must be an absolute path");
+    }
+    let opened = match xshell_execution::open_confined(&request.root, &request.path, request.kind) {
+        Ok(opened) => opened,
+        // The message is the tool's own error, and is shown as it is.
+        Err(error) => return refuse(stream, &format!("{error:#}")),
+    };
+    let frame = Frame::Opened(crate::OpenedReport {
+        path: opened.path,
+        identities: opened.identities,
+    })
+    .encode()?;
+    xshell_platform::passing::send_with_descriptor(stream, &frame, opened.descriptor.as_fd())
+        .context("cannot hand over the descriptor")?;
+    Ok(())
 }
 
 fn refuse(stream: &UnixStream, message: &str) -> Result<()> {

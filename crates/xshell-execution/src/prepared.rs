@@ -53,10 +53,59 @@ const MAX_SYMLINK_HOPS: usize = 40;
 
 pub(crate) const OUTSIDE_ROOT: &str = "path is outside the current xshell working directory";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ObjectKind {
+/// What a read-only tool expects a path to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectKind {
     File,
     Directory,
+}
+
+/// An object the confined walk opened: the descriptor, the path the walk
+/// took, and the identities it passed. Not yet classified. A [`FileOpener`]
+/// produces one, in this process or in an executor running as the person.
+#[derive(Debug)]
+pub struct Opened {
+    /// The open object. Reads use it, so what is read is what was opened.
+    pub descriptor: OwnedFd,
+    /// The canonical absolute path the walk resolved.
+    pub path: PathBuf,
+    /// The device and inode of the object, of every directory the walk
+    /// passed through to reach it, and of the root's own ancestors.
+    pub identities: Vec<(u64, u64)>,
+}
+
+/// Opens the objects a session's read-only tools read. The opener decides
+/// who does the opening; whether the result may be read is decided
+/// afterwards, on the path and identities the walk reports.
+pub trait FileOpener: Send + Sync + std::fmt::Debug {
+    /// Open `requested` beneath `root` as an object of `kind` by the
+    /// confined walk (see the module documentation).
+    fn open(&self, root: &Path, requested: &str, kind: ObjectKind) -> Result<Opened>;
+}
+
+/// Opens in this process, as the account it runs under.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DirectOpener;
+
+impl FileOpener for DirectOpener {
+    fn open(&self, root: &Path, requested: &str, kind: ObjectKind) -> Result<Opened> {
+        open_confined(root, requested, kind)
+    }
+}
+
+/// The kind of the open object `descriptor`, if it is one a read-only tool
+/// reads, and its device and inode. For checking a descriptor received from
+/// elsewhere against what was asked for.
+pub fn inspect_descriptor(descriptor: &OwnedFd) -> Result<(Option<ObjectKind>, (u64, u64))> {
+    let status =
+        stat_descriptor(descriptor.as_raw_fd()).context("cannot inspect the descriptor")?;
+    let kind = match file_type(&status) {
+        libc::S_IFREG => Some(ObjectKind::File),
+        libc::S_IFDIR => Some(ObjectKind::Directory),
+        _ => None,
+    };
+    Ok((kind, identity(&status)))
 }
 
 /// An object opened for a read-only tool and classified from the path the
@@ -157,6 +206,19 @@ impl PreparedObject {
     }
 }
 
+impl PreparedObject {
+    /// Classify what an opener opened against `sensitive`.
+    pub(crate) fn classify(opened: Opened, sensitive: &SensitivePaths) -> Self {
+        let sensitive = sensitive.matches(&opened.path);
+        Self {
+            descriptor: opened.descriptor,
+            path: opened.path,
+            sensitive,
+            identities: opened.identities,
+        }
+    }
+}
+
 /// Open `requested` beneath `root` as an object of `kind`, without following
 /// symlinks outside the walk, and classify it against `sensitive`.
 pub(crate) fn prepare(
@@ -175,6 +237,19 @@ fn prepare_path(
     kind: ObjectKind,
     sensitive: &SensitivePaths,
 ) -> Result<PreparedObject> {
+    Ok(PreparedObject::classify(
+        open_confined_path(root, requested, kind)?,
+        sensitive,
+    ))
+}
+
+/// Open `requested` beneath `root` as an object of `kind` by the confined
+/// walk, without classifying it.
+pub fn open_confined(root: &Path, requested: &str, kind: ObjectKind) -> Result<Opened> {
+    open_confined_path(root, Path::new(requested), kind)
+}
+
+fn open_confined_path(root: &Path, requested: &Path, kind: ObjectKind) -> Result<Opened> {
     let spelled_root = root;
     let root = root
         .canonicalize()
@@ -271,11 +346,9 @@ fn prepare_path(
         (ObjectKind::File, _) => bail!("{} is not a regular file", path.display()),
         (ObjectKind::Directory, _) => bail!("{} is not a directory", path.display()),
     }
-    let sensitive = sensitive.matches(&path);
-    Ok(PreparedObject {
+    Ok(Opened {
         descriptor,
         path,
-        sensitive,
         identities,
     })
 }

@@ -17,6 +17,8 @@ mod client;
 mod protocol;
 mod server;
 
-pub use client::{RELAY_REFUSED, RELAY_UNREACHABLE, RelayConfig, hold, relay, start};
-pub use protocol::{ExitReport, Frame, PROTOCOL_VERSION, Request, permitted_variable};
+pub use client::{RELAY_REFUSED, RELAY_UNREACHABLE, RelayConfig, hold, open, relay, start};
+pub use protocol::{
+    ExitReport, Frame, OpenRequest, OpenedReport, PROTOCOL_VERSION, Request, permitted_variable,
+};
 pub use server::{DEFAULT_MAX_COMMANDS, ServeConfig, Server, stop_on_termination};

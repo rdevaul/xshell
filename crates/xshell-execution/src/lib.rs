@@ -58,6 +58,9 @@ pub use policy::{
     ApprovalRules, CallFacts, DecisionBasis, Policy, PolicyConfig, PolicyDecision, PolicyLayer,
     PolicyList, RuledDecision, default_decision, policy_identity,
 };
+pub use prepared::{
+    DirectOpener, FileOpener, ObjectKind, Opened, inspect_descriptor, open_confined,
+};
 pub use provider::{
     MAX_PROVIDED_TOOLS, ProvidedTool, RegisteredTool, ToolAccess, ToolApproval, ToolContext,
     ToolProvider, ToolRegistry, ToolRegistryBuilder,

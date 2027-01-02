@@ -277,7 +277,7 @@ fn run(
     let executor = crate::executor::prepare(&config.executor, &state_directory, reenterable)?;
     if let Some(executor) = &executor {
         println!(
-            "executor: agent shell commands run through an executor ({})",
+            "executor: agent shell commands and file reads go through an executor ({})",
             if executor.managed.is_some() {
                 "started by this daemon"
             } else {
@@ -288,6 +288,9 @@ fn run(
     let runner = executor
         .as_ref()
         .map(|executor| Arc::clone(&executor.runner));
+    let files = executor
+        .as_ref()
+        .map(|executor| Arc::clone(&executor.files));
     let (rules, warnings) = config.approval_policy()?;
     for warning in warnings {
         eprintln!("xshelld: approval policy: {warning}");
@@ -310,6 +313,7 @@ fn run(
             .collect(),
             skills: skills.clone(),
             runner: runner.unwrap_or_else(|| Arc::new(xshell_execution::AmbientRunner)),
+            files: files.unwrap_or_else(|| Arc::new(xshell_execution::DirectOpener)),
             ..daemon_policy(
                 &config,
                 rules,
@@ -509,6 +513,7 @@ fn daemon_policy(
         skills: None,
         // Set by the caller when executors are on.
         runner: Arc::new(xshell_execution::AmbientRunner),
+        files: Arc::new(xshell_execution::DirectOpener),
     })
 }
 
