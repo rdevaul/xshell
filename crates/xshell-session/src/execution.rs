@@ -212,6 +212,12 @@ impl ExecutionCoordinator {
         }
     }
 
+    /// Who opens the files of this daemon's sessions: the daemon itself, or
+    /// an executor.
+    pub fn files(&self) -> Arc<dyn xshell_execution::FileOpener> {
+        Arc::clone(&self.inner.policy.files)
+    }
+
     pub fn max_approval(&self) -> ApprovalPolicy {
         self.inner.policy.max_approval
     }
@@ -487,8 +493,10 @@ on its model profile to attach images"
         // An agent runs only in a directory that is there (F33). A shell
         // command is still accepted, so `cd` can move the session.
         if matches!(input, TurnInput::Agent { .. })
-            && let Err(error) =
-                xshell_execution::validate_working_directory(&snapshot.descriptor.cwd)
+            && let Err(error) = xshell_execution::validate_working_directory_through(
+                self.inner.policy.files.as_ref(),
+                &snapshot.descriptor.cwd,
+            )
         {
             execution.finish(&turn_id);
             return Err(error.context(

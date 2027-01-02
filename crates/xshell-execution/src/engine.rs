@@ -2316,6 +2316,33 @@ pub fn validate_working_directory(path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
+/// As [`validate_working_directory`], for a directory that `files` can
+/// reach and this process perhaps cannot: an executor resolves and opens
+/// it, as the person, and the path it reports is the session's directory.
+pub fn validate_working_directory_through(
+    files: &dyn crate::FileOpener,
+    path: &Path,
+) -> Result<PathBuf> {
+    if files.is_direct() {
+        return validate_working_directory(path);
+    }
+    let requested = path
+        .to_str()
+        .filter(|_| path.is_absolute())
+        .with_context(|| {
+            format!(
+                "working directory {} is not an absolute path",
+                path.display()
+            )
+        })?;
+    // Opened for reading from the top, so it is a directory, and one that
+    // can be listed.
+    let opened = files
+        .open(Path::new("/"), requested, crate::ObjectKind::Directory)
+        .with_context(|| format!("cannot resolve working directory {}", path.display()))?;
+    Ok(opened.path)
+}
+
 pub fn captured_cd_destination(command: &str, cwd: &Path) -> Result<Option<PathBuf>> {
     let trimmed = command.trim();
     if trimmed != "cd" && (!trimmed.starts_with("cd ") || has_unquoted_shell_operator(trimmed)) {

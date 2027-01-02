@@ -92,6 +92,13 @@ pub trait FileOpener: Send + Sync + std::fmt::Debug {
         requested: &str,
         must_exist: bool,
     ) -> Result<Box<dyn WriteSession>>;
+
+    /// Whether this opens in the calling process, as its own account. Code
+    /// that has its own way to open a file uses it then, and goes through
+    /// the opener otherwise.
+    fn is_direct(&self) -> bool {
+        false
+    }
 }
 
 /// Where a write will land, as resolved when it was prepared. Whether it
@@ -241,6 +248,10 @@ impl FileOpener for DirectOpener {
         must_exist: bool,
     ) -> Result<Box<dyn WriteSession>> {
         prepare_write_session(root, requested, must_exist)
+    }
+
+    fn is_direct(&self) -> bool {
+        true
     }
 }
 
