@@ -19,7 +19,7 @@ use clap::{Parser, Subcommand};
 use serde::Deserialize;
 use std::ffi::CStr;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -54,6 +54,8 @@ const SERVICE_SETTLE_ATTEMPTS: usize = 20;
 const SERVICE_SETTLE_INTERVAL: Duration = Duration::from_millis(100);
 /// Bounded wait for a started daemon to begin accepting connections.
 const DAEMON_READY_ATTEMPTS: usize = 30;
+/// Bounded wait for a daemon running outside the service to finish its work.
+const OUTSIDE_DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -656,6 +658,7 @@ fn run_service_command(
     match command {
         ServiceCommand::Install => {
             definition.validate().map_err(anyhow::Error::msg)?;
+            make_way_for_service(manager, uid, &unit_path, socket)?;
             let plan = manager.install_plan(&home, uid, &definition);
             if let Some(parent) = plan.unit_path.parent() {
                 fs::create_dir_all(parent).with_context(|| {
@@ -709,7 +712,12 @@ fn run_service_command(
         }
         ServiceCommand::Status => {
             let state = report_service_state(manager, uid, &unit_path, Expect::Settled)?;
-            if matches!(state, ServiceState::Running { .. }) {
+            if let Some(pid) = socket.and_then(|socket| outside_daemon(socket, &state)) {
+                println!(
+                    "note: another xshelld (process {pid}) is running outside the service; \
+                     `xshelld service restart` offers to replace it"
+                );
+            } else if matches!(state, ServiceState::Running { .. }) {
                 report_daemon_readiness(socket);
             }
             Ok(())
@@ -727,6 +735,9 @@ fn run_service_command(
                     unit_path.display()
                 );
             }
+            if expect == Expect::Running {
+                make_way_for_service(manager, uid, &unit_path, socket)?;
+            }
             for spec in &manager.verb_commands(verb, uid, &unit_path) {
                 ServiceManager::run(spec)?;
             }
@@ -737,6 +748,78 @@ fn run_service_command(
             Ok(())
         }
     }
+}
+
+/// The process serving `socket` when it is not the service's own daemon: one
+/// started by hand, say. It holds the state directory, so the service's
+/// daemon exits each time it starts.
+fn outside_daemon(socket: &Path, state: &ServiceState) -> Option<u32> {
+    let stream = UnixStream::connect(socket).ok()?;
+    xshell_platform::require_same_user(&stream, "session").ok()?;
+    let serving = xshell_platform::peer_pid(&stream).ok()?;
+    match state {
+        // Without the service's process there is nothing to compare with.
+        ServiceState::Running { pid: None } => None,
+        ServiceState::Running { pid: Some(pid) } if *pid == serving => None,
+        // The service's daemon, finishing its work.
+        ServiceState::Starting { detail } if detail == "deactivating" => None,
+        _ => Some(serving),
+    }
+}
+
+/// Before the service starts, stop a daemon running outside it, if the person
+/// agrees. With nobody to ask, say what is in the way and change nothing.
+fn make_way_for_service(
+    manager: ServiceManager,
+    uid: u32,
+    unit_path: &Path,
+    socket: Option<&Path>,
+) -> Result<()> {
+    let Some(socket) = socket else {
+        return Ok(());
+    };
+    let (success, output) = ServiceManager::run(&manager.status_command(uid))?;
+    let state = manager.parse_state(unit_path.exists(), success, &output);
+    let Some(pid) = outside_daemon(socket, &state) else {
+        return Ok(());
+    };
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        println!("Another xshelld (process {pid}) is running outside the service.");
+        print!("Stop it and use the service? Chats that are working are interrupted. [y/N] ");
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+            return stop_outside_daemon(pid, OUTSIDE_DAEMON_STOP_TIMEOUT);
+        }
+    }
+    bail!(
+        "another xshelld (process {pid}) is running outside the service; stop it with \
+         `kill {pid}`, then run this again"
+    )
+}
+
+/// Ask the daemon `pid` to finish its work and exit, and wait until it has.
+fn stop_outside_daemon(pid: u32, timeout: Duration) -> Result<()> {
+    let target = libc::pid_t::try_from(pid).context("invalid process ID")?;
+    // SAFETY: kill(2) takes two integers and has no memory-safety
+    // preconditions.
+    if unsafe { libc::kill(target, libc::SIGTERM) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error).with_context(|| format!("cannot stop process {pid}"));
+        }
+    }
+    let started = Instant::now();
+    // SAFETY: as above; signal 0 only asks whether the process exists.
+    while unsafe { libc::kill(target, 0) } == 0 {
+        if started.elapsed() >= timeout {
+            bail!("xshelld (process {pid}) was asked to stop and is still running");
+        }
+        thread::sleep(SERVICE_SETTLE_INTERVAL);
+    }
+    println!("stopped process {pid}");
+    Ok(())
 }
 
 /// What a caller is waiting for the service manager to report.
@@ -2350,6 +2433,66 @@ mod tests {
         ] {
             assert!(Expect::NotRunning.satisfied_by(&stopped), "{stopped}");
         }
+    }
+
+    /// A daemon started by hand holds the state directory, and the service's
+    /// own then exits at every start until systemd gives up on it.
+    #[test]
+    fn a_daemon_outside_the_service_is_told_from_the_services_own() {
+        let temporary = tempfile::TempDir::new().unwrap();
+        let socket = temporary.path().join("x.sock");
+        let failed = ServiceState::Failed {
+            detail: "boom".to_owned(),
+        };
+        let settling = |detail: &str| ServiceState::Starting {
+            detail: detail.to_owned(),
+        };
+        assert_eq!(outside_daemon(&socket, &failed), None, "nobody serves it");
+
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let own = std::process::id();
+        for state in [
+            ServiceState::Running { pid: Some(own) },
+            ServiceState::Running { pid: None },
+            settling("deactivating"),
+        ] {
+            assert_eq!(outside_daemon(&socket, &state), None, "{state}");
+        }
+        for state in [
+            ServiceState::Running { pid: Some(own + 1) },
+            settling("activating"),
+            ServiceState::NotInstalled,
+            ServiceState::Stopped,
+            failed,
+        ] {
+            assert_eq!(outside_daemon(&socket, &state), Some(own), "{state}");
+        }
+    }
+
+    #[test]
+    fn stopping_an_outside_daemon_waits_until_it_is_gone() {
+        let spawn = |script: &str| {
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            // The script says when it is ready for the signal.
+            let mut ready = [0; 1];
+            child.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+            child
+        };
+        let mut child = spawn("trap 'sleep 0.3; exit' TERM; echo; while :; do sleep 0.05; done");
+        let pid = child.id();
+        let reaper = thread::spawn(move || child.wait().unwrap());
+        stop_outside_daemon(pid, Duration::from_secs(20)).unwrap();
+        reaper.join().unwrap();
+
+        let mut stubborn = spawn("trap '' TERM; echo; while :; do sleep 0.05; done");
+        let error = stop_outside_daemon(stubborn.id(), Duration::from_millis(200)).unwrap_err();
+        assert!(error.to_string().contains("still running"), "{error:#}");
+        stubborn.kill().unwrap();
+        stubborn.wait().unwrap();
     }
 
     #[test]

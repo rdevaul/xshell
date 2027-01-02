@@ -832,6 +832,11 @@ silently run the daemon against different settings than the user's own
 invocations. Reinstall after moving the binary or changing which configuration
 file is active.
 
+Only one daemon can use a state directory. When one is already running outside
+the service, started by hand for instance, `install`, `start` and `restart` name
+its process and offer to stop it; without a terminal to ask on they change
+nothing and say how to stop it. `status` mentions it too.
+
 `restart` asks the service manager to signal the running daemon rather than
 start a second one, so the daemon performs its own graceful drain — the SIGTERM
 path that stops admission, finishes agent, shell, and PTY work within a
