@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,10 @@ use xshell_execution::{ImageStore, ImageStoreLimits, validate_working_directory_
 struct SessionRecord {
     snapshot: SessionSnapshot,
     attachments: HashSet<String>,
+    /// The account the session belongs to: that of the connection that
+    /// made it, as the kernel reported it, never a value a client sent.
+    /// Only this account sees, attaches to or closes the session.
+    owner_uid: u32,
 }
 
 #[derive(Debug)]
@@ -33,6 +37,8 @@ pub struct SessionRegistry {
     /// Who resolves a session's working directory: this process, or an
     /// executor that can reach what the person can.
     files: Arc<dyn xshell_execution::FileOpener>,
+    /// The account this process runs as.
+    own_uid: u32,
     /// Tests: make the next `persist` fail at this step.
     #[cfg(test)]
     fail_next_persist: std::cell::Cell<Option<PersistStep>>,
@@ -71,6 +77,11 @@ struct DurableState {
     sessions: Vec<SessionSnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     in_flight: Vec<DurableInFlight>,
+    /// Each session's owner, by session ID. A session with no entry was
+    /// stored before sessions had owners, when the daemon served only its
+    /// own account, and belongs to the account the daemon runs as.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    owners: BTreeMap<String, u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +89,12 @@ struct DurableInFlight {
     session_id: String,
     operation_id: String,
     route: String,
+}
+
+/// The account this process runs as.
+fn own_uid() -> u32 {
+    // SAFETY: geteuid(2) takes no arguments and cannot fail.
+    unsafe { libc::geteuid() }
 }
 
 impl SessionRegistry {
@@ -110,6 +127,7 @@ impl SessionRegistry {
         let mut sessions = HashMap::new();
         let mut names = HashSet::new();
         let mut recovered_in_flight = false;
+        let own_uid = own_uid();
         if state_path.exists() {
             let source = fs::read_to_string(&state_path)
                 .with_context(|| format!("cannot read session state {}", state_path.display()))?;
@@ -150,12 +168,18 @@ unavailable ({error:#}); agent turns are refused until it returns or another is 
                 snapshot.descriptor.status = SessionStatus::Detached;
                 snapshot.descriptor.activity = SessionActivity::Idle;
                 snapshot.descriptor.attached_clients = 0;
+                let owner_uid = state
+                    .owners
+                    .get(&snapshot.descriptor.id)
+                    .copied()
+                    .unwrap_or(own_uid);
                 if sessions
                     .insert(
                         snapshot.descriptor.id.clone(),
                         SessionRecord {
                             snapshot,
                             attachments: HashSet::new(),
+                            owner_uid,
                         },
                     )
                     .is_some()
@@ -206,6 +230,7 @@ longer exists",
             image_limits: ImageStoreLimits::default(),
             max_sessions: crate::DEFAULT_MAX_SESSIONS,
             files,
+            own_uid,
             #[cfg(test)]
             fail_next_persist: std::cell::Cell::new(None),
         };
@@ -238,10 +263,17 @@ longer exists",
         &self.user
     }
 
+    /// The sessions of the account this process runs as.
     pub fn list(&self) -> Vec<SessionDescriptor> {
+        self.list_as(self.own_uid)
+    }
+
+    /// The sessions `owner` owns, and no others.
+    pub fn list_as(&self, owner: u32) -> Vec<SessionDescriptor> {
         let mut sessions = self
             .sessions
             .values()
+            .filter(|record| record.owner_uid == owner)
             .map(descriptor_with_status)
             .collect::<Vec<_>>();
         sessions.sort_by(|left, right| left.name.cmp(&right.name));
@@ -262,6 +294,18 @@ longer exists",
     pub fn create_with_skills(
         &mut self,
         client_id: &str,
+        creation: SessionCreation,
+        skills: Vec<crate::SessionSkill>,
+    ) -> Result<SessionSnapshot> {
+        self.create_as(self.own_uid, client_id, creation, skills)
+    }
+
+    /// Create a session that belongs to `owner`: the account of the
+    /// connection asking, from its peer credentials.
+    pub fn create_as(
+        &mut self,
+        owner: u32,
+        client_id: &str,
         mut creation: SessionCreation,
         skills: Vec<crate::SessionSkill>,
     ) -> Result<SessionSnapshot> {
@@ -277,11 +321,11 @@ close one to create another",
             }
             .into());
         }
-        if self
-            .sessions
-            .values()
-            .any(|record| record.snapshot.descriptor.name == creation.name)
-        {
+        // Names are unique among one owner's sessions. Another account's
+        // session of the same name is not an obstacle, and is not revealed.
+        if self.sessions.values().any(|record| {
+            record.owner_uid == owner && record.snapshot.descriptor.name == creation.name
+        }) {
             bail!(
                 "a session named {:?} already exists on this host",
                 creation.name
@@ -321,6 +365,7 @@ close one to create another",
         let record = SessionRecord {
             snapshot: snapshot.clone(),
             attachments: HashSet::from([client_id.to_owned()]),
+            owner_uid: owner,
         };
         self.commit(&id.clone(), |registry| {
             registry.sessions.insert(id, record);
@@ -335,10 +380,22 @@ close one to create another",
         selector: &str,
         role: AttachmentRole,
     ) -> Result<SessionSnapshot> {
+        self.attach_as(self.own_uid, client_id, selector, role)
+    }
+
+    /// Attach to a session of `owner`'s. Another account's session is
+    /// unknown to it.
+    pub fn attach_as(
+        &mut self,
+        owner: u32,
+        client_id: &str,
+        selector: &str,
+        role: AttachmentRole,
+    ) -> Result<SessionSnapshot> {
         if role != AttachmentRole::Owner {
             bail!("operator and viewer roles are reserved for future multi-user sessions");
         }
-        let id = self.resolve(selector)?;
+        let id = self.resolve_as(owner, selector)?;
         let record = self.sessions.get_mut(&id).expect("resolved session exists");
         if !record.attachments.is_empty() && !record.attachments.contains(client_id) {
             bail!(
@@ -522,11 +579,10 @@ close one to create another",
                 record.snapshot.descriptor.name
             );
         }
-        if self
-            .sessions
-            .iter()
-            .any(|(id, record)| id != session_id && record.snapshot.descriptor.name == name)
-        {
+        let owner = record.owner_uid;
+        if self.sessions.iter().any(|(id, other)| {
+            id != session_id && other.owner_uid == owner && other.snapshot.descriptor.name == name
+        }) {
             bail!("a session named {name:?} already exists on this host");
         }
         self.commit(session_id, |registry| {
@@ -540,7 +596,13 @@ close one to create another",
     }
 
     pub fn close(&mut self, client_id: &str, selector: &str) -> Result<String> {
-        let id = self.resolve(selector)?;
+        self.close_as(self.own_uid, client_id, selector)
+    }
+
+    /// Close a session of `owner`'s. Another account's session is unknown
+    /// to it.
+    pub fn close_as(&mut self, owner: u32, client_id: &str, selector: &str) -> Result<String> {
+        let id = self.resolve_as(owner, selector)?;
         let record = self.sessions.get(&id).expect("resolved session exists");
         if record
             .attachments
@@ -652,6 +714,52 @@ close one to create another",
         ))
     }
 
+    /// The account the session `session_id` belongs to.
+    pub fn owner_of(&self, session_id: &str) -> Result<u32> {
+        self.sessions
+            .get(session_id)
+            .map(|record| record.owner_uid)
+            .with_context(|| format!("unknown session {session_id:?}"))
+    }
+
+    /// Fail unless `owner` owns the session `session_id`. Another
+    /// account's session is reported exactly as one that does not exist,
+    /// so nothing is learnt by asking.
+    pub fn require_owner(&self, owner: u32, session_id: &str) -> Result<()> {
+        match self.sessions.get(session_id) {
+            Some(record) if record.owner_uid == owner => Ok(()),
+            _ => bail!("unknown session {session_id:?}"),
+        }
+    }
+
+    /// The ID of the session `selector` names, by ID or by name, among the
+    /// sessions of `owner`.
+    fn resolve_as(&self, owner: u32, selector: &str) -> Result<String> {
+        if self
+            .sessions
+            .get(selector)
+            .is_some_and(|record| record.owner_uid == owner)
+        {
+            return Ok(selector.to_owned());
+        }
+        let matches = self
+            .sessions
+            .iter()
+            .filter(|(_, record)| {
+                record.owner_uid == owner && record.snapshot.descriptor.name == selector
+            })
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        match matches.as_slice() {
+            [id] => Ok(id.clone()),
+            [] => bail!("unknown session {selector:?}"),
+            _ => bail!("ambiguous session selector {selector:?}"),
+        }
+    }
+
+    /// The ID of the session `selector` names, whoever owns it: for the
+    /// daemon's own use, with an ID it already holds. A name may belong to
+    /// a session of each of several accounts.
     fn resolve(&self, selector: &str) -> Result<String> {
         if self.sessions.contains_key(selector) {
             return Ok(selector.to_owned());
@@ -744,8 +852,19 @@ close one to create another",
             })
             .collect::<Vec<_>>();
         sessions.sort_by(|left, right| left.descriptor.name.cmp(&right.descriptor.name));
+        // Owners other than this process's own account. A session without
+        // an entry is this account's, which keeps the file of a daemon
+        // that serves only itself as it was.
+        let owners = sessions
+            .iter()
+            .filter_map(|snapshot| {
+                let owner = self.sessions.get(&snapshot.descriptor.id)?.owner_uid;
+                (owner != self.own_uid).then(|| (snapshot.descriptor.id.clone(), owner))
+            })
+            .collect();
         let encoded = serde_json::to_vec_pretty(&DurableState {
             format_version: SESSION_STATE_FORMAT_VERSION,
+            owners,
             sessions,
             in_flight: {
                 let mut operations = self.in_flight.values().cloned().collect::<Vec<_>>();
