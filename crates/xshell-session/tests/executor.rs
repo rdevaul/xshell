@@ -112,7 +112,7 @@ fn open_session(
             subagents: None,
         },
         cwd: cwd.into(),
-        persistence: PersistenceMode::Daemon,
+        persistence: PersistenceMode::Durable,
         visibility: Visibility::Fabric,
         history: vec![ChatMessage::system("test")],
         tools: Default::default(),
@@ -346,6 +346,90 @@ fn read_only_tools_read_through_the_executor_and_fail_without_it() {
             .unwrap_err(),
     );
     gone(open_session(&socket, &work, &[]).map(|_| ()).unwrap_err());
+}
+
+/// A session belongs to an account, and the daemon answers for it only to
+/// that account. Here a stored session is given to another account, as if
+/// that account had made it: this one does not see it, cannot reach it by
+/// name or by ID, and is told of it what it is told of a session that never
+/// was.
+#[test]
+fn a_session_of_another_account_does_not_exist_for_this_one() {
+    if !runnable() {
+        return;
+    }
+    let temporary = TempDir::new().unwrap();
+    let work = temporary.path().canonicalize().unwrap();
+    let state = temporary.path().join("state/sessions.json");
+    let (mut first, socket) = daemon(&temporary, "");
+    let (client, theirs) = open_session(&socket, &work, &[]).unwrap();
+    let (other, ours) = open_session(&socket, &work, &[]).unwrap();
+    drop((client, other));
+    first.kill().unwrap();
+    first.wait().unwrap();
+
+    // Give one of the two stored sessions to another account.
+    let own = xshell_platform::effective_uid();
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    assert_eq!(saved["sessions"].as_array().unwrap().len(), 2);
+    saved["owners"] = serde_json::json!({ theirs.clone(): own + 1000 });
+    std::fs::write(&state, serde_json::to_vec_pretty(&saved).unwrap()).unwrap();
+
+    let (child, socket) = daemon(&temporary, "");
+    let _second = Daemon(child);
+    let mut client = connect_when_ready(&socket);
+    // Listed: this account's session, and not the other.
+    let listed: Vec<String> = client.list().unwrap().into_iter().map(|s| s.id).collect();
+    assert_eq!(listed, std::slice::from_ref(&ours));
+    let unknown = |error: anyhow::Error, what: &str| {
+        let text = format!("{error:#}");
+        assert!(text.contains("unknown session"), "{what}: {text}");
+    };
+    let never = "00000000-0000-4000-8000-000000000000".to_owned();
+    for id in [&theirs, &never] {
+        unknown(client.attach(id.clone()).unwrap_err(), "attach");
+        unknown(client.switch(id.clone()).unwrap_err(), "switch");
+        unknown(client.close(Some(id.clone())).unwrap_err(), "close");
+        unknown(client.snapshot(id.clone()).unwrap_err(), "snapshot");
+        unknown(client.events(id.clone(), 0, 0).unwrap_err(), "events");
+        unknown(
+            client
+                .submit(
+                    id.clone(),
+                    TurnInput::Agent {
+                        message: "run it".into(),
+                        images: Vec::new(),
+                    },
+                    ApprovalPolicy::Auto,
+                )
+                .unwrap_err(),
+            "submit",
+        );
+        unknown(
+            client.view_source(id.clone(), "a.txt".into()).unwrap_err(),
+            "view",
+        );
+        unknown(
+            client.rename(id.clone(), "taken".into()).unwrap_err(),
+            "rename",
+        );
+        unknown(client.pty_close(id.clone()).unwrap_err(), "pty close");
+        unknown(
+            client
+                .complete_shell(id.clone(), "ls ".into(), 3)
+                .unwrap_err(),
+            "complete",
+        );
+    }
+    // Its own session is there as ever.
+    assert_eq!(client.attach(ours.clone()).unwrap().descriptor.id, ours);
+    // And the other account's is untouched in the store.
+    drop(client);
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    assert_eq!(saved["owners"][theirs.as_str()], own + 1000);
+    assert_eq!(saved["sessions"].as_array().unwrap().len(), 2);
 }
 
 /// A daemon that is killed leaves its executor behind for a moment, still

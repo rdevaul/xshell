@@ -193,6 +193,48 @@ pub enum ClientRequest {
 pub const MAX_UPLOAD_IMAGE_BYTES: u64 = xshell_execution::MAX_SOURCE_BYTES;
 
 impl ClientRequest {
+    /// The session a request names by its ID, if it names one. A request
+    /// that names a session by selector (`Attach`, `Switch`, `Close`) or
+    /// names none is `None`.
+    ///
+    /// Every variant is listed, so that a new request has to say which it
+    /// is: the session host checks that the connection's account owns the
+    /// session before it does anything with such a request.
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Update { session_id, .. }
+            | Self::Snapshot { session_id }
+            | Self::Submit { session_id, .. }
+            | Self::Events { session_id, .. }
+            | Self::Approve { session_id, .. }
+            | Self::Cancel { session_id, .. }
+            | Self::Steer { session_id, .. }
+            | Self::CompleteShell { session_id, .. }
+            | Self::ViewSource { session_id, .. }
+            | Self::PtyStart { session_id, .. }
+            | Self::PtyAttach { session_id, .. }
+            | Self::PtyClose { session_id }
+            | Self::Rename { session_id, .. }
+            | Self::UploadImage { session_id, .. }
+            | Self::AttachImage { session_id, .. }
+            | Self::ViewImage { session_id, .. } => Some(session_id),
+            Self::Open { .. }
+            | Self::List
+            | Self::Create { .. }
+            | Self::Attach { .. }
+            | Self::Switch { .. }
+            | Self::LocateTurn { .. }
+            | Self::PtyClaim { .. }
+            | Self::Detach
+            | Self::Close { .. }
+            | Self::SkillInspect { .. }
+            | Self::SkillInstall { .. }
+            | Self::SkillList
+            | Self::SkillVerify { .. }
+            | Self::SkillRemove { .. } => None,
+        }
+    }
+
     /// An open request without a token: enough to probe the daemon.
     pub fn open(client_version: impl Into<String>) -> Self {
         Self::Open {
