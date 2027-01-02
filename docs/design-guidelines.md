@@ -38,7 +38,7 @@ grey.
 | Red | `#ec2a1e` (236, 42, 30) | 160 / 197 | The `xshell` word, the model dot when it answers, the prompt `›`, ✓, `current` in pickers. Warm, toward fire, in 24-bit colour |
 | Red gradient | `#fc5414` → `#e81e28` | 197 → 160 | The `xshell` word and the model name: orange-red into red |
 | Fire orange | `#ff7a0c` | 208 | The mark when it first takes colour, before the red wave crosses it |
-| Gold | `#ffaf00` (255, 175, 0) | 214 | What waits on the person: `$` commands, Approve, `[y/N/q]`, "did you mean //…", "name this session", waiting for xshelld, and the `›` of every question xshell asks |
+| Gold | `#ffaf00` (255, 175, 0) | 214 | What waits on the person or is for xshell: `$` commands, the `›` while a `//` command is typed, Approve, `[y/N/q]`, "did you mean //…", "name this session", waiting for xshelld, and the `›` of every question xshell asks |
 | Orange | `#ff8700` | 208 | The galaxy's arms; secondary accents in the audit browser |
 | Grey | `#928e89` (146, 142, 137) | 245 | Descriptions, status, tool output, key meanings |
 | Dim | `#736f6b` (115, 111, 107) | 242 | The unchosen answer, faint notes |
@@ -57,7 +57,7 @@ for a selection.
 | Glyph | Meaning |
 |---|---|
 | `●` | The model: red when it answers, grey otherwise |
-| `›` | The prompt (red), and wherever xshell asks for something: an approval, a question, the chosen item in a list or answer (gold) |
+| `›` | The prompt (red, or gold while a `//` command is typed), and wherever xshell asks for something: an approval, a question, the chosen item in a list or answer (gold) |
 | `▌` | The input marker in the margin, and the caret in a text field |
 | `✓` | Done |
 | `⏎` `esc` `←→` `↑↓` `tab` `ctrl-c` | Key names in hints, always lower case |
@@ -114,8 +114,10 @@ Bold is for the chosen answer and for problems only. Italics are for asides
   touch of gold every thirteen seconds or so, hurrying and dawdling, never
   the same way twice. It fades to gold and stays there while xshell waits on
   the person (a picker, a question, an approval) and back to red after, in
-  0.9 s. Red is the model's side; gold is xshell's own
-  questions and security. The cursor itself is steady.
+  0.9 s. Typing `//` strikes it: it flares almost white and settles to gold
+  in under a second, and stays gold while the line is a command. Red is the
+  model's side; gold is xshell's own commands, questions and security. The
+  cursor itself is steady.
 - Pixels fade between frames (eased) rather than switch.
 - In the chat, the `xshell` word glitches into a six-cell pixel galaxy while
   the model thinks, and a gold scanner runs on a grey bar while an approval

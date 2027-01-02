@@ -1,7 +1,8 @@
 //! The glow on the chat's `›`: at the prompt it wanders through xshell's
 //! red, orange and pink, with now and then a touch of gold, hurrying and
 //! dawdling, without repeating itself. While xshell waits on the person (a list to choose from, a
-//! question) it fades to gold, and at the next prompt back to red. See
+//! question) it fades to gold, and at the next prompt back to red. Typing
+//! `//` strikes it: it flares almost white and settles to gold. See
 //! docs/design-guidelines.md.
 //!
 //! The line editor blocks while it waits for a key, so a thread recolours
@@ -27,6 +28,14 @@ const YELLOW: Colour = [255.0, 200.0, 48.0];
 /// How long the change between red and gold takes.
 const FADE_SECONDS: f32 = 0.9;
 
+/// The flare as `//` is typed: nearly white, and the change to gold under it
+/// is quicker. It peaks late enough to be seen: the `›` is left alone for
+/// `SETTLE` after a key.
+const FLARE: Colour = [255.0, 244.0, 205.0];
+const STRIKE_SECONDS: f32 = 0.4;
+const FLARE_PEAK: f32 = 0.18;
+const FLARE_SECONDS: f32 = 0.85;
+
 /// How long the line must have been left alone before the `›` is
 /// recoloured: the editor says where the cursor goes just before it moves
 /// it there. A key press draws the prompt in the current colour anyway.
@@ -39,6 +48,9 @@ pub(crate) enum Tone {
     Model,
     /// xshell waits on the person: gold.
     Person,
+    /// The person types a `//` command, which is for xshell: gold, after a
+    /// flare.
+    Command,
 }
 
 struct State {
@@ -106,6 +118,13 @@ fn gold_glow(seconds: f64) -> Colour {
     chat::super_lerp(GOLD, YELLOW, along as f32)
 }
 
+/// How strongly the flare shows, `seconds` after `//` was typed.
+fn flare(seconds: f32) -> f32 {
+    let up = chat::ease(seconds / FLARE_PEAK);
+    let down = chat::ease((seconds - FLARE_PEAK) / (FLARE_SECONDS - FLARE_PEAK));
+    0.9 * up * (1.0 - down)
+}
+
 impl State {
     fn new() -> Self {
         Self {
@@ -119,22 +138,24 @@ impl State {
         if still {
             return match self.tone {
                 Tone::Model => RED,
-                Tone::Person => GOLD,
+                Tone::Person | Tone::Command => GOLD,
             };
         }
         let since = |then: Instant| now.saturating_duration_since(then);
         let seconds = since(self.began).as_secs_f64();
         let target = match self.tone {
             Tone::Model => red_glow(seconds),
-            Tone::Person => gold_glow(seconds),
+            Tone::Person | Tone::Command => gold_glow(seconds),
         };
-        match self.turned {
-            Some((at, from)) => chat::super_lerp(
-                from,
-                target,
-                chat::ease(since(at).as_secs_f32() / FADE_SECONDS),
-            ),
-            None => target,
+        let Some((at, from)) = self.turned else {
+            return target;
+        };
+        let turning = since(at).as_secs_f32();
+        if self.tone == Tone::Command {
+            let colour = chat::super_lerp(from, target, chat::ease(turning / STRIKE_SECONDS));
+            chat::super_lerp(colour, FLARE, flare(turning))
+        } else {
+            chat::super_lerp(from, target, chat::ease(turning / FADE_SECONDS))
         }
     }
 
@@ -142,6 +163,16 @@ impl State {
         if self.tone != tone {
             self.turned = Some((now, self.colour(now, false)));
             self.tone = tone;
+        }
+    }
+
+    /// Typing a command only takes the place of the model's red: a question
+    /// stays gold until it is answered.
+    fn command(&mut self, typing: bool, now: Instant) {
+        match (self.tone, typing) {
+            (Tone::Model, true) => self.turn(Tone::Command, now),
+            (Tone::Command, false) => self.turn(Tone::Model, now),
+            _ => {}
         }
     }
 }
@@ -152,6 +183,27 @@ pub(crate) fn turn(tone: Tone) {
         state
             .get_or_insert_with(State::new)
             .turn(tone, Instant::now());
+    }
+}
+
+/// The line being typed is now `line`: gold while it is a `//` command.
+pub(crate) fn typing(line: &str) {
+    if let Ok(mut state) = STATE.lock() {
+        state
+            .get_or_insert_with(State::new)
+            .command(line.trim_start().starts_with("//"), Instant::now());
+    }
+}
+
+/// A prompt is about to be drawn: nothing is asked of the person any more.
+/// A command typed during the turn may be carried over to it, so that is
+/// left for the line to say.
+pub(crate) fn prompting() {
+    if let Ok(mut state) = STATE.lock() {
+        let state = state.get_or_insert_with(State::new);
+        if state.tone == Tone::Person {
+            state.turn(Tone::Model, Instant::now());
+        }
     }
 }
 
@@ -219,11 +271,9 @@ fn rows_above(prompt: usize, line: &str, pos: usize, columns: usize, rows: usize
     Some((prompt + pos.min(line.len())) / columns)
 }
 
-/// Recolour the marked `›` while the chat screen is up.
+/// Recolour the marked `›` while the chat screen is up. Held still, it still
+/// has to change between red and gold.
 pub(crate) fn start() {
-    if still() {
-        return;
-    }
     // One cell, some forty bytes: over SSH it goes as often.
     let every = Duration::from_millis(crate::util::frame_ms(66, 66));
     std::thread::spawn(move || {
@@ -338,10 +388,43 @@ mod tests {
     }
 
     #[test]
+    fn typing_a_command_flares_and_settles_to_gold() {
+        let mut state = State::new();
+        let start = state.began;
+        let at = |seconds: f32| start + Duration::from_secs_f32(seconds);
+        let before = state.colour(at(2.0), false);
+        state.command(true, at(2.0));
+        // It starts from the colour that shows, and peaks nearly white.
+        assert_eq!(state.colour(at(2.0), false), before);
+        let peak = state.colour(at(2.0 + FLARE_PEAK), false);
+        assert!(peak[1] > 200.0 && peak[2] > 150.0, "{peak:?}");
+        // Typing on does not strike it again; it is gold like a question.
+        state.command(true, at(2.5));
+        assert_eq!(state.colour(at(3.0), false), gold_glow(3.0));
+        // The slashes deleted, it fades back to red from there.
+        state.command(false, at(3.0));
+        assert_eq!(state.colour(at(3.0), false), gold_glow(3.0));
+        assert_eq!(state.colour(at(4.0), false), red_glow(4.0));
+    }
+
+    #[test]
+    fn typing_leaves_a_question_gold() {
+        let mut state = State::new();
+        let now = state.began;
+        state.turn(Tone::Person, now);
+        for typing in [true, false] {
+            state.command(typing, now);
+            assert_eq!(state.tone, Tone::Person);
+        }
+    }
+
+    #[test]
     fn held_still_it_is_plain_red_or_gold() {
         let mut state = State::new();
         let later = state.began + Duration::from_secs(3);
         assert_eq!(state.colour(later, true), RED);
+        state.command(true, later);
+        assert_eq!(state.colour(later, true), GOLD);
         state.turn(Tone::Person, later);
         assert_eq!(state.colour(later, true), GOLD);
     }

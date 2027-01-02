@@ -385,6 +385,7 @@ pub(crate) fn live_show(view: LiveView) {
     }
     let before = bar_rows();
     let choosing = view.selector.is_some();
+    let line = view.line.clone();
     let (changed, chose) = LIVE
         .lock()
         .map(|mut live| {
@@ -401,6 +402,7 @@ pub(crate) fn live_show(view: LiveView) {
             crate::glow::Tone::Model
         });
     }
+    crate::glow::typing(&line);
     let after = bar_rows();
     if after != before {
         relayout();
@@ -1371,7 +1373,7 @@ pub(crate) fn before_prompt(first: bool) {
     out.push_str("\x1b[?25h");
     out.push_str(STEADY_CURSOR);
     out.push_str(&frame_text());
-    crate::glow::turn(crate::glow::Tone::Model);
+    crate::glow::prompting();
     // One blank row before the next input; a reply already ends with one,
     // so it gets two.
     SPACED.store(false, Ordering::Relaxed);
@@ -2871,6 +2873,9 @@ pub(crate) fn after_approval() {
     }
     if active() {
         crate::glow::turn(crate::glow::Tone::Model);
+        if let Some(view) = LIVE.lock().ok().and_then(|live| live.clone()) {
+            crate::glow::typing(&view.line);
+        }
         recolour_live();
         write_transcript("\n\n");
     }
@@ -3065,6 +3070,7 @@ pub(crate) fn painted_input(prompt: &str, line: &str) -> String {
 /// another prompt, without one.
 pub(crate) fn input_drawn(prompt: &str, line: &str, pos: usize) {
     if active() && styled() && prompt.starts_with(PROMPT) {
+        crate::glow::typing(line);
         crate::glow::mark_line(PROMPT.chars().count(), MARGIN.len(), line, pos);
     } else {
         crate::glow::unmark();

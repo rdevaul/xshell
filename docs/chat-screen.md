@@ -46,7 +46,8 @@ tool approvals, interactive processes and sessions are as before. The code is
   with a blank line above and below, so your messages can be found by looking
   down the left edge. The input being typed has a `›` that glows through red,
   orange, pink and a touch of gold ([motion](design-guidelines.md#motion)), and
-  a leading `$` turns gold in its place as it is typed. Replies are plain text in the
+  a leading `$` turns gold in its place as it is typed. Typing `//` makes the
+  `›` flare and settle to gold, since the line is for xshell. Replies are plain text in the
   terminal's own colour, with the Markdown renderer's colours removed (bold
   and italic stay), wrapped inside the margin. Tool requests, approvals and results
   sit one column further in than replies, in one grey, the command's `$` in
