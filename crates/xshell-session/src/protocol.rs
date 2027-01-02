@@ -231,6 +231,12 @@ impl ClientRequest {
             | Self::SkillVerify { .. }
             | Self::SkillRemove { .. } => crate::SKILLS_PROTOCOL_VERSION,
             Self::Rename { .. } => crate::RENAME_PROTOCOL_VERSION,
+            // An older daemon rejects a policy with a list it does not
+            // know, which is the right answer but not a clear one.
+            Self::Submit {
+                policy: Some(policy),
+                ..
+            } if !policy.always_ask.is_empty() => crate::ALWAYS_ASK_PROTOCOL_VERSION,
             Self::Open { .. }
             | Self::List
             | Self::Attach { .. }

@@ -1321,3 +1321,59 @@ fn a_configuration_that_does_not_load_stops_the_run() {
     let message = events[0]["message"].as_str().unwrap_or_default();
     assert!(message.contains("invalid configuration file"), "{message}");
 }
+
+/// A command the session host's policy says to always ask about is put to
+/// a person even in `auto`. With nobody to answer, it is denied and does
+/// not run; a command the list does not name runs unattended as before.
+#[test]
+fn an_always_ask_command_is_not_run_unattended_in_auto() {
+    let directory = TempDir::new().unwrap();
+    let asked = directory.path().join("asked");
+    let free = directory.path().join("free");
+    let provider = serve(vec![
+        sse_tool_call(
+            "call_1",
+            "run_shell",
+            serde_json::json!({"command": format!("touch {}", free.display())}),
+        ),
+        sse_tool_call(
+            "call_2",
+            "run_shell",
+            // Spelled to dodge a naive match on the command's first word.
+            serde_json::json!({"command": format!("true && /bin/cp /dev/null {}", asked.display())}),
+        ),
+        sse_text("One ran and one was refused."),
+    ]);
+    let fabric = Fabric::with_config(
+        &provider,
+        true,
+        true,
+        "max_approval = \"auto\"",
+        "[session_fabric.approval_policy]\nalways_ask = [\"run_shell: cp *\"]\n",
+    );
+    let output = fabric.run(&[
+        "--approval",
+        "auto",
+        "--output",
+        "jsonl",
+        "--ephemeral",
+        "do both",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let events = events(&output);
+    assert_eq!(
+        applied_approval(&output),
+        "auto-run all tools except writes to sensitive paths"
+    );
+    let needed: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "approval_needed")
+        .collect();
+    assert_eq!(needed.len(), 1, "{events:?}");
+    assert_eq!(events.last().unwrap()["approvals_denied"], 1);
+    assert!(
+        free.exists(),
+        "the command the list does not name did not run"
+    );
+    assert!(!asked.exists(), "an always-ask command ran unattended");
+}

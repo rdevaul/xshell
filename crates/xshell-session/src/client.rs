@@ -1421,6 +1421,28 @@ mod tests {
         assert_eq!(rename.since_protocol(), crate::RENAME_PROTOCOL_VERSION);
         assert!(check_request_protocol(rename.since_protocol(), 43, "old-host").is_err());
         assert!(check_request_protocol(rename.since_protocol(), 44, "new-host").is_ok());
+        // A policy with an `always_ask` list is sent only to a daemon that
+        // knows the list; one without goes to any.
+        let submit = |policy: xshell_execution::PolicyConfig| ClientRequest::Submit {
+            session_id: "s".into(),
+            input: crate::TurnInput::Agent {
+                message: "m".into(),
+                images: Vec::new(),
+            },
+            approval: xshell_execution::ApprovalPolicy::Auto,
+            limits: None,
+            policy: Some(policy),
+        };
+        let asking = submit(xshell_execution::PolicyConfig {
+            always_ask: vec!["run_shell: git push *".into()],
+            ..Default::default()
+        });
+        assert_eq!(asking.since_protocol(), crate::ALWAYS_ASK_PROTOCOL_VERSION);
+        let plain = submit(xshell_execution::PolicyConfig {
+            denied: vec!["run_shell: rm *".into()],
+            ..Default::default()
+        });
+        assert_eq!(plain.since_protocol(), crate::MIN_SESSION_PROTOCOL_VERSION);
     }
 
     #[test]

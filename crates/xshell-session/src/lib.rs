@@ -37,8 +37,8 @@ pub use credentials::{
 pub use execution::{ContextSource, DaemonPolicy, ExecutionCoordinator};
 pub use executor::{ExecutorConfig, ExecutorFiles, ExecutorRunner, ManagedExecutor};
 pub use model::{
-    AccessMode, AgentTurnPhase, ApprovalReply, ApprovalUnauthorized, AttachmentRole,
-    CapacityExhausted, DAEMON_PROBE_SCHEMA_VERSION, DEFAULT_MAX_CONCURRENT_TURNS,
+    ALWAYS_ASK_PROTOCOL_VERSION, AccessMode, AgentTurnPhase, ApprovalReply, ApprovalUnauthorized,
+    AttachmentRole, CapacityExhausted, DAEMON_PROBE_SCHEMA_VERSION, DEFAULT_MAX_CONCURRENT_TURNS,
     DEFAULT_MAX_SESSIONS, DaemonProbeReport, DaemonProbeStatus, EventBatch, ImageResource,
     MIN_SESSION_PROTOCOL_VERSION, ModelBinding, OPENAI_SETTINGS_PROTOCOL_VERSION, PersistenceMode,
     PtySize, PtyTicket, RENAME_PROTOCOL_VERSION, SESSION_PROTOCOL_VERSION, SKILLS_PROTOCOL_VERSION,

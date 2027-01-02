@@ -142,14 +142,15 @@ whether shell tools may run without a prompt there.
 ## Approval policy
 
 `[session_fabric.approval_policy]` decides, call by call, which agent tool
-calls run, which need a human decision, and which are refused. It has three
+calls run, which need a human decision, and which are refused. It has four
 optional lists:
 
 ```toml
 [session_fabric.approval_policy]
 always_allowed = ["read_file", "list_directory", "run_shell: yapcad export *"]
 allowed        = ["run_shell: yapcad *", "run_shell: f3d *", "run_shell: git status"]
-denied         = ["run_shell: rm *", "run_shell: git push *"]
+denied         = ["run_shell: rm *", "run_shell: git push --force *"]
+always_ask     = ["run_shell: git push *", "run_shell: sudo *"]
 ```
 
 An entry names a tool, `run_shell` with a pattern matched word for word
@@ -163,6 +164,7 @@ first rule that matches:
 |---|---|---|---|
 | matches `denied` | deny | deny | deny |
 | matches no list while an `allowed` list exists | deny | deny | deny |
+| matches `always_ask` | deny | prompt | prompt |
 | matches `always_allowed` | deny | run | run |
 | matches `allowed` | deny | prompt | run |
 | is unlisted, with no `allowed` list | default | default | default |
@@ -174,6 +176,20 @@ first rule that matches:
   [tool provider](tool-providers.md) that needs no approval.
 - **Denied wins:** a `denied` entry overrides an `always_allowed` or `allowed`
   entry it covers, and xshelld reports each override when it starts.
+- **Always ask:** a call matching an `always_ask` entry is put to a person in
+  every mode that can ask, `auto` and `auto-sensitive` included, whatever an
+  allow entry says. It is how `auto` keeps a person in the loop for the
+  commands that matter: pushes, deployments, privilege escalation. With
+  nobody to answer, as in a headless run without an approval channel, the
+  call is denied. Entries are matched as `denied` entries are, against every
+  program a command would run, so `/bin/rm`, `command rm` and `true && rm`
+  all match `run_shell: rm *`; and a command that cannot be read reliably
+  enough to know it does not match is asked about too. These are patterns,
+  not an understanding of what a command does: `python deploy.py` matches no
+  entry for the programs that script runs. A client's own policy may add
+  `always_ask` entries, since asking is a restriction. The list is part of
+  session protocol 45: a client does not send one to an older daemon, and
+  an older client is shown the prompt without the entry that caused it.
 - **Allow patterns** match one simple command as written: no pipeline, `;`,
   `&&`, redirection, substitution or brace expansion, and a plain command
   word compared literally (`./make` and `FOO=1 make` are not `make`). `*`
