@@ -283,6 +283,7 @@ impl ServiceManager {
                     "systemctl",
                     &["--user".into(), "enable".into(), SYSTEMD_UNIT.into()],
                 ),
+                Self::reset_failed(),
                 CommandSpec::new(
                     "systemctl",
                     &["--user".into(), "restart".into(), SYSTEMD_UNIT.into()],
@@ -357,11 +358,29 @@ impl ServiceManager {
                     )],
                 }
             }
-            Self::Systemd => vec![CommandSpec::new(
-                "systemctl",
-                &["--user".into(), verb.to_string(), SYSTEMD_UNIT.into()],
-            )],
+            Self::Systemd => {
+                let command = CommandSpec::new(
+                    "systemctl",
+                    &["--user".into(), verb.to_string(), SYSTEMD_UNIT.into()],
+                );
+                match verb {
+                    ServiceVerb::Stop => vec![command],
+                    ServiceVerb::Start | ServiceVerb::Restart => {
+                        vec![Self::reset_failed(), command]
+                    }
+                }
+            }
         }
+    }
+
+    /// Clear systemd's count of failed starts. Once a daemon has failed too
+    /// often, systemd refuses to start it even after the cause is fixed.
+    /// Tolerated because it fails for a unit that was never loaded.
+    fn reset_failed() -> CommandSpec {
+        CommandSpec::tolerant(
+            "systemctl",
+            &["--user".into(), "reset-failed".into(), SYSTEMD_UNIT.into()],
+        )
     }
 
     /// Command whose output [`Self::parse_state`] interprets.
@@ -775,6 +794,7 @@ mod tests {
             [
                 "systemctl --user daemon-reload",
                 "systemctl --user enable xshelld.service",
+                "systemctl --user reset-failed xshelld.service",
                 "systemctl --user restart xshelld.service",
             ]
         );
@@ -798,8 +818,12 @@ mod tests {
             ServiceManager::Systemd.verb_commands(ServiceVerb::Restart, 1000, Path::new("/unused"));
         assert_eq!(
             systemd.iter().map(CommandSpec::display).collect::<Vec<_>>(),
-            ["systemctl --user restart xshelld.service"]
+            [
+                "systemctl --user reset-failed xshelld.service",
+                "systemctl --user restart xshelld.service",
+            ]
         );
+        assert!(systemd[0].tolerate_failure);
     }
 
     #[test]
