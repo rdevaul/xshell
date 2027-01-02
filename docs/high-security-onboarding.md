@@ -5,7 +5,9 @@ when they turn on the high-security profile, and what that needs from setup
 (stage E8 of [per-user executors](fabric-executor-design.md)). It adds no
 enforcement of its own: the daemon's start-up checks (§12 there) decide
 whether a deployment is high security, whatever this flow did.
-**Updated:** 1 January 2027.
+**Updated:** 1 January 2027, after the review on #238.
+**Written by:** Claude (Opus 5.6, working for Garrett as the xshell UI
+session), https://claude.ai/code/session_01T1qhiaHm86jveTLf5GDB2p
 
 ## 1. Summary
 
@@ -18,8 +20,11 @@ whether a deployment is high security, whatever this flow did.
 - The switch happens only after the new deployment passes its test. Until
   then the person's existing setup is stopped but unchanged, and a failure
   starts it again.
-- High security is not offered until E7 and E8 work. An option that looks
-  like protection and is not is worse than none.
+- High security is not offered until E5, E7 and E8 work. An option that looks
+  like protection and is not is worse than none, and before E5 a
+  high-security daemon refuses `$` commands and interactive programs, which
+  would look broken.
+- "Standard" is the name for the other profile everywhere a person sees one.
 
 ## 2. Model API keys
 
@@ -74,13 +79,38 @@ This will:
   1  install xshell's services where the agent can't replace them
   2  create two accounts: one for xshelld, one for the log
   3  stop the xshell you have now, and anything it left running
-  4  run a test, then switch over
+  4  start a command runner in your account, for what the agent runs
+  5  run a test, then switch this xshell over
 
 Your files stay where they are, and the agent still works as you.
+Your chats so far stay in your account. High security starts with none.
 If a step fails, you go back to the setup you have now.
 
 ⏎ continue   esc cancel
 ```
+
+The command runner is the person's [executor](fabric-executor-design.md). In
+high security the daemon never starts one, and refuses a turn without it, so
+the test in step 5 depends on step 4. Running setup also enables the person
+who ran it: their executor directory, and their account on the daemon's and
+the auditor's lists.
+
+Setup stops before this screen, having changed nothing, if it finds a way
+around the separate accounts. It names the one thing to fix:
+
+```
+High security won't protect this machine yet.
+
+Your account is in the docker group, which can do anything an
+administrator can, so the agent could too.
+
+Use rootless Docker, or remove your account from the group, then
+try again.
+```
+
+People who run local models are often in that group, so this message needs as
+much care as the screens for when it works. Passwordless `sudo` gets the same
+treatment.
 
 With keys to move, a step before the test says which: `move your model API
 keys: OpenRouter`.
@@ -102,6 +132,7 @@ Password: ▌
 ✓ Services installed
 ✓ Accounts created
 ✓ Log running
+✓ Command runner started
 ● Running a test command…
 ```
 
@@ -114,9 +145,24 @@ High security is on.
 
   The agent can't change   its rules, the log
   The agent can reach      your own files, as before
-  Auto mode                on; sensitive actions still ask
+  Auto mode                on, and set to ask before sensitive actions
+
+Asking is a safety net, not a lock: the agent's commands run as you.
 
 Turn it off any time:  xshelld setup --undo
+```
+
+The line about asking is there because a command running as the person might
+answer its own prompt. The per-turn approval key is what stops that, and the
+executor design accepts the remaining risk for now (§11 there, decision 1),
+so the screen must not promise more. The auto mode line is shown only to
+someone who uses `auto`.
+
+For a person who is an administrator, one more line:
+
+```
+You are an administrator here. Don't type that password into
+anything the agent started.
 ```
 
 With keys, two lines are added:
@@ -131,6 +177,31 @@ optional.
 "The agent can reach" matters as much as the line above it. Until
 [contained commands](shell-sandbox.md) are enforced, an approved command can
 read and change anything the person can.
+
+### 3.6 Adding a model later
+
+The daemon's configuration and keys belong to the service account after the
+switch, so the "add a model" form cannot save them itself. The form stays the
+same. Its last step runs the setup command, which asks:
+
+```
+Adding a model changes xshell's protected settings.
+
+Administrator password: ▌
+```
+
+A model with a key has the key typed into that command too, not into the form
+(§4). Switching between models that are already set up needs no password.
+
+### 3.7 More than one person
+
+Each person on a host is enabled once, by an administrator. The model API keys
+belong to the host, so that step says what it grants:
+
+```
+Sam will be able to use this machine's models, including
+OpenRouter, with its key.
+```
 
 ## 4. Handling the keys
 
@@ -152,8 +223,9 @@ read and change anything the person can.
 High security does not mean answering more questions. Setup keeps the
 person's approval choice:
 
-- `ask` and `auto` carry over. `auto` keeps the always-ask rules the
-  high-security profile requires.
+- `ask` and `auto` carry over. `auto` gets the baseline `always_ask` list the
+  high-security profile requires. The list itself exists (A1); the baseline
+  comes with the start-up checks (E7).
 - `auto-sensitive` is not accepted by the profile. Setup lowers it to `auto`
   and says so in the plan.
 
@@ -166,8 +238,10 @@ person's approval choice:
   fixes it. xshell does not fall back to Standard by itself: the person would
   believe they were protected when they were not.
 - **Undo** needs the administrator password, so an agent cannot do it alone.
-  It keeps the audit logs and moves the model API keys back, so Standard works
-  straight away.
+  It keeps the audit logs, moves the model API keys back and restores the
+  client's configuration, so Standard works straight away. Chats made in high
+  security stay with the service account, and are there again if it is turned
+  back on. Undo says so.
 
 Each start-up check needs a message in this shape:
 
@@ -187,6 +261,11 @@ result. `xshelld setup` is a provisional name.
 | `--progress json`: one line per step with an identifier, a state and, on failure, a reason and a fix. Never a credential | §3.4 |
 | `--check`: run the start-up checks against a live deployment | §6 |
 | `--undo` | §6 |
+| A form that asks nothing, for provisioning | Hosts set up by script |
+| Enables the person who ran it, and others later | §3.2, §3.7 |
+| Writes the client's configuration: the service account and the daemon's socket | The client must use the new daemon, and never run turns locally |
+| Adds a model, and its key | §3.6 |
+| Upgrades: the same command, since an administrator owns the programs | §6 |
 | Repeatable: a second run finishes an interrupted one or changes nothing | §6 |
 | Takes the terminal for the password, and for a key it cannot find | §3.3, §4 |
 
@@ -194,50 +273,54 @@ The active profile is reported by `xshelld`. A client shows what the daemon
 says and never infers it from a configuration file, which would repeat the
 problem with the removed `[agent] high_security`.
 
-**Checks to consider adding to the profile.** Writing the flow turned up
-three ways the person's account could still reach the service account. The
-start-up checks in the executor design do not list them:
+**Ways around the separate accounts.** These are in the executor design (§12
+there):
 
-1. **Programs the person can replace.** If the service runs an `xshelld`
-   from a directory the person can write, such as `~/.local/bin`, an agent
-   command can replace it and get the keys at the next restart. The
-   binaries, their directories, the service definitions and the
-   configuration need an owner other than any client account. Setup itself
-   must not be run as root from such a directory either.
-2. **Passwordless administrator rights.** If the person can use `sudo`
-   without a password, so can the agent, and the accounts separate nothing.
-   Setup should detect this and stop with an explanation. It should also
-   drop its own cached `sudo` authorization when it finishes.
-3. **Groups equivalent to root**, such as `docker` on Linux. Same problem,
-   same treatment.
+| | Checked by |
+|---|---|
+| Programs the person could replace | The daemon, each time it starts |
+| Groups equivalent to root, such as `docker` | The daemon, each time it starts |
+| `sudo` without a password | Setup and `--check` only. The daemon cannot see it, and it can change afterwards; the documentation says so |
+
+Setup must not be run as root from a directory the person can write, and drops
+its own cached `sudo` authorization when it finishes.
 
 Setup cannot prove that the person's account was clean to begin with. It
 starts from an account the agent has been using, and the documentation
 should say so.
 
-## 8. Open questions
+## 8. Decisions and open questions
 
-1. **Existing sessions.** The agent could have changed their history, and it
-   may contain secrets. Proposed: start empty and leave the old sessions in
-   the person's account, readable from Standard. The alternative is an
-   explicit import that marks them as older than the switch.
-2. **Passwordless `sudo`:** refuse, or allow with the status showing
-   "incomplete"? Proposed: refuse.
-3. **More than one person on a host.** Each runs their own executor, but whose
-   model API keys does the daemon use? Proposed: those of the person who ran
-   setup; `adduser` then involves no keys.
+Agreed in review on #238:
+
+1. **Existing sessions:** start empty, and leave the old ones in the person's
+   account, readable from Standard.
+2. **Passwordless `sudo`:** setup refuses.
+3. **More than one person:** the model API keys are the host's (§3.7).
+
+Open:
+
+1. **The folder check on macOS.** §12 of the executor design wants every
+   directory above the daemon's program owned by no group a client is in.
+   `/Library/Application Support` is `root:admin`, and the first account on a
+   Mac is in `admin`, so a strict reading refuses it although the group cannot
+   write there. Proposed: test whether a client can write, not which group
+   owns it, or install under `/usr/local`, which is `root:wheel` by default.
 
 ## 9. Order of work
 
-1. Agree on §2, §7 and the open questions.
-2. `--plan`, `--check` and the progress format, which change nothing on the
+1. `--plan`, `--check` and the progress format, which change nothing on the
    machine and can be built against the E7 checks.
+2. The screens in §3, against a stand-in that prints the same plan and
+   progress. This needs only the format from step 1, so it can go on while
+   the rest is built.
 3. Setup and undo (E8), with the key move in §4.
-4. The screens in §3, on top of the welcome screen.
-5. Offer the choice in §3.1 once 1 to 4 pass on macOS and Linux.
+4. The screens on the real command.
+5. Offer the choice in §3.1 once E5, E7 and 1 to 4 pass on macOS and Linux.
 
 Tests to have before step 5: a key setup can find, in each form in §2, is moved
 without a question; no credential appears in output, logs, arguments or
-progress lines; a failure at each step returns to a working Standard setup,
+progress lines; a person in `docker` or with passwordless `sudo` is stopped
+before anything changes; a failure at each step returns to a working Standard setup,
 and so does undo; and, from the person's account, the moved key cannot be read, and the policy,
 the log and the service binaries cannot be changed.
